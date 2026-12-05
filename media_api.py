@@ -1507,7 +1507,7 @@ def _is_media_dir(path):
         for child in path.iterdir():
             if child.is_file() and child.suffix.lower() in VIDEO_EXT:
                 return True
-            if child.is_dir() and re.match(r"(?i)^(season|сезон)\s*\d+", child.name):
+            if child.is_dir() and SEASON_DIR_RE.match(child.name):
                 return True
     except OSError:
         pass
@@ -1932,6 +1932,9 @@ JUNK_DIR_RE = re.compile(
     r"(?i)^(?:extras?|featurettes?|behind[\s._-]*the[\s._-]*scenes|"
     r"deleted[\s._-]*scenes?|interviews?|samples?|trailers?|bonus)$"
 )
+SEASON_DIR_RE = re.compile(
+    r"(?i)^(?:(?:season|сезон|s)\s*\d{1,2}|\d{1,2}\s*(?:season|сезон))$"
+)
 
 
 def naming_presets(kind):
@@ -2086,6 +2089,8 @@ def plan_rename_media(kind, name, template):
     src, _canonical = resolve_library_item(kind, name)
     root, _canonical = library_root(kind)
     videos = [video for video in _video_files(src) if not _is_junk_video(video)]
+    if not videos:
+        videos = _video_files(src)
     if not videos:
         raise ValueError("в папке нет видеофайлов для переименования")
 
@@ -2600,6 +2605,10 @@ def library_identify(kind, name, target_type, title, year, tmdb_id="", imdb_id="
     _update_jobs_metadata(title_dir, target_canonical, title, year, tmdb_id, imdb_id)
 
     videos = [video for video in _video_files(title_dir) if not _is_junk_video(video)]
+    if not videos:
+        # If a folder contains only sample/trailer-looking names, still
+        # identify and rename it rather than reporting "video not found".
+        videos = _video_files(title_dir)
     if videos:
         rel_name = _rel_to_root(title_dir, target_root)
         try:
