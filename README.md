@@ -98,8 +98,11 @@ The stack is deliberately small:
 
 ### Local playback (own player)
 
-* Local files open in a dedicated player page (`/player`) inside a fullscreen
-  iframe overlay, so Lampa's hls.js timeouts and the
+* Local files open in a dedicated player (`/player`), which the plugin mounts
+  directly in the Lampa page through a Shadow DOM root. Rendering it in the
+  page (instead of a cross-origin iframe) keeps the video visible in Lampa
+  Desktop (Electron), where iframe video can play audio without painting a
+  picture. Lampa's hls.js timeouts and the
   `Cannot redefine property: enabled` bug never affect local playback.
 * The player picks the best mode automatically:
   * **direct** — raw `/stream` for MP4/M4V/WebM with one AAC/MP3/Opus audio
@@ -584,8 +587,8 @@ The main menu contains **Медиатека / Library**:
 http://YOUR_LAN_IP:8099/player?type=series&name=<relative path>&token=<token>
 ```
 
-The plugin shows it in a fullscreen iframe overlay; the × button or `Esc`
-closes it. The player asks `/probe` and chooses a mode:
+The plugin mounts it in a fullscreen Shadow DOM root inside the Lampa page;
+the × button or `Esc` closes it. The player asks `/probe` and chooses a mode:
 
 * **direct** — `GET /stream?type=…&name=…&token=…` for MP4/M4V/WebM with one
   AAC/MP3/Opus track the browser can decode. Range requests make seeking

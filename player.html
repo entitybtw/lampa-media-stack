@@ -9,7 +9,8 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden; }
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }
-  #app { position: fixed; inset: 0; background: #000; }
+  #app { position: fixed; inset: 0; background: #000; color: #fff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }
   video { position: absolute; inset: 0; width: 100%; height: 100%; background: #000; }
   video::-webkit-media-controls { display: none !important; }
 
@@ -86,9 +87,9 @@
   #menu .item .mark { width: 16px; color: #9fe6b0; }
   #menu .item small { display: block; color: #9a9a9a; font-size: 11px; margin-top: 2px; }
 
-  body.idle { cursor: none; }
-  body.idle .bar { opacity: 0; pointer-events: none; }
-  body.idle #controls { transform: translateY(8px); }
+  #app.idle { cursor: none; }
+  #app.idle .bar { opacity: 0; pointer-events: none; }
+  #app.idle #controls { transform: translateY(8px); }
   video::cue { background: rgba(0,0,0,.62); color: #fff; font-size: 1.02em;
     text-shadow: 0 1px 2px #000; }
   @media (max-width: 560px) {
@@ -143,7 +144,17 @@
 (function () {
   'use strict';
 
-  var params = new URLSearchParams(location.search);
+  // The same player is used two ways:
+  //   * standalone at /player (an iframe or a browser tab), and
+  //   * embedded directly in the Lampa page through a Shadow DOM root.
+  // Lampa Desktop (Electron) does not paint cross-origin iframe video, so
+  // the plugin injects this markup and runs this script inside the page.
+  // EMBED is null in standalone mode.
+  var EMBED = window.__mediaPlayerEmbed || null;
+  var root = (EMBED && EMBED.root) || document;
+  var apiBase = (EMBED && EMBED.apiBase) || '';
+  var eventTarget = (EMBED && EMBED.eventTarget) || document;
+  var params = new URLSearchParams((EMBED && EMBED.query) || location.search);
   var type = params.get('type') || 'movies';
   var name = params.get('name') || '';
   var token = params.get('token') || '';
@@ -151,24 +162,25 @@
   var requestedAudio = params.get('audio');
   var forceCopy = params.get('copy');
 
-  var video = document.getElementById('video');
-  var titleEl = document.getElementById('title');
-  var badgeEl = document.getElementById('badge');
-  var spinner = document.getElementById('spinner');
-  var spinnerText = document.getElementById('spinnerText');
-  var message = document.getElementById('message');
-  var messageText = document.getElementById('messageText');
-  var retryBtn = document.getElementById('retry');
-  var menu = document.getElementById('menu');
-  var playBtn = document.getElementById('play');
-  var muteBtn = document.getElementById('mute');
-  var volumeEl = document.getElementById('volume');
-  var progressWrap = document.getElementById('progressWrap');
-  var progressEl = document.getElementById('progress');
-  var bufferedEl = document.getElementById('buffered');
-  var knobEl = document.getElementById('knob');
-  var timeEl = document.getElementById('time');
-  var statusChip = document.getElementById('statusChip');
+  var video = root.getElementById('video');
+  var appEl = root.getElementById('app');
+  var titleEl = root.getElementById('title');
+  var badgeEl = root.getElementById('badge');
+  var spinner = root.getElementById('spinner');
+  var spinnerText = root.getElementById('spinnerText');
+  var message = root.getElementById('message');
+  var messageText = root.getElementById('messageText');
+  var retryBtn = root.getElementById('retry');
+  var menu = root.getElementById('menu');
+  var playBtn = root.getElementById('play');
+  var muteBtn = root.getElementById('mute');
+  var volumeEl = root.getElementById('volume');
+  var progressWrap = root.getElementById('progressWrap');
+  var progressEl = root.getElementById('progress');
+  var bufferedEl = root.getElementById('buffered');
+  var knobEl = root.getElementById('knob');
+  var timeEl = root.getElementById('time');
+  var statusChip = root.getElementById('statusChip');
 
   var hls = null;
   var info = null;
@@ -193,6 +205,26 @@
   var blackCheckTimer = null;
   var seekTimer = null;
   var retryAt = 0;
+  var globalBindings = [];
+
+  // Global listeners are tracked so the plugin can tear the player down
+  // completely when it is embedded in the Lampa page.  A leaked keydown
+  // handler would keep swallowing Lampa's remote-control keys.
+  function onGlobal(target, type, handler, options) {
+    if (!target) return;
+    target.addEventListener(type, handler, options);
+    globalBindings.push({ target: target, type: type, handler: handler, options: options });
+  }
+
+  function removeGlobalBindings() {
+    for (var i = 0; i < globalBindings.length; i++) {
+      var binding = globalBindings[i];
+      try {
+        binding.target.removeEventListener(binding.type, binding.handler, binding.options);
+      } catch (error) {}
+    }
+    globalBindings = [];
+  }
 
   function pad2(value) {
     value = parseInt(value || 0, 10) || 0;
@@ -214,7 +246,7 @@
   }
 
   function api(path, callback) {
-    var url = path + (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(token);
+    var url = apiBase + path + (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(token);
     fetch(url, { headers: { Authorization: 'Bearer ' + token } })
       .then(function (response) {
         return response.json().catch(function () { return { ok: false, error: 'bad response' }; })
@@ -286,14 +318,14 @@
   }
 
   function showControls() {
-    document.body.classList.remove('idle');
+    appEl.classList.remove('idle');
     clearTimeout(idleTimer);
     idleTimer = setTimeout(function () {
       // Keep the controls (and the title bar) visible while the decoder has
       // not produced a single video frame.  A black screen with hidden
       // controls looks like "the player did not open", even though audio is
       // already playing.
-      if (!video.paused && video.videoWidth > 0) document.body.classList.add('idle');
+      if (!video.paused && video.videoWidth > 0) appEl.classList.add('idle');
     }, 3000);
   }
 
@@ -314,8 +346,11 @@
   function toggleFullscreen() {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(function () {});
-    } else if (document.documentElement.requestFullscreen) {
-      document.documentElement.requestFullscreen().catch(function () {});
+      return;
+    }
+    var target = (EMBED && EMBED.fullscreenEl) || document.documentElement;
+    if (target && target.requestFullscreen) {
+      target.requestFullscreen().catch(function () {});
     }
   }
 
@@ -339,7 +374,7 @@
   }
 
   function streamUrl() {
-    return '/stream?type=' + encodeURIComponent(type) +
+    return apiBase + '/stream?type=' + encodeURIComponent(type) +
       '&name=' + encodeURIComponent(name) +
       '&token=' + encodeURIComponent(token);
   }
@@ -403,6 +438,27 @@
       try { hls.destroy(); } catch (error) {}
       hls = null;
     }
+  }
+
+  // hls.js is loaded by the plugin host page when the player is embedded.
+  // Standalone /player already includes it through a <script> tag.
+  function loadHlsScript(callback) {
+    if (window.Hls) {
+      callback(true);
+      return;
+    }
+    var existing = document.getElementById('media-dl-hlsjs');
+    if (existing) {
+      existing.addEventListener('load', function () { callback(!!window.Hls); }, { once: true });
+      existing.addEventListener('error', function () { callback(false); }, { once: true });
+      return;
+    }
+    var script = document.createElement('script');
+    script.id = 'media-dl-hlsjs';
+    script.src = (EMBED && EMBED.hlsUrl) || (apiBase + '/hls.js');
+    script.onload = function () { callback(!!window.Hls); };
+    script.onerror = function () { callback(false); };
+    document.head.appendChild(script);
   }
 
   function startHls(at, audio, forceMode, isRetry) {
@@ -479,11 +535,21 @@
   }
 
   function attachHls(key, at) {
+    if (!window.Hls && EMBED) {
+      loadHlsScript(function (ok) {
+        if (!ok) {
+          showMessage('Не удалось загрузить hls.js', true);
+          return;
+        }
+        attachHls(key, at);
+      });
+      return;
+    }
     if (!window.Hls) {
       showMessage('Не удалось загрузить hls.js', true);
       return;
     }
-    var source = '/hls/index.m3u8?key=' + encodeURIComponent(key) +
+    var source = apiBase + '/hls/index.m3u8?key=' + encodeURIComponent(key) +
       '&token=' + encodeURIComponent(token);
     var startPosition = Math.max(0, (at || 0) - base);
     hls = new Hls({
@@ -732,7 +798,7 @@
     activeSub = index;
     if (index < 0 || !subList[index]) return;
     var sub = subList[index];
-    var url = '/stream?type=' + encodeURIComponent(type) +
+    var url = apiBase + '/stream?type=' + encodeURIComponent(type) +
       '&name=' + encodeURIComponent(sub.rel) +
       '&token=' + encodeURIComponent(token);
     showSpinner('Загружаю субтитры…');
@@ -852,15 +918,15 @@
   function bindEvents() {
     playBtn.addEventListener('click', function (event) { event.stopPropagation(); togglePlay(); });
     muteBtn.addEventListener('click', function (event) { event.stopPropagation(); toggleMute(); });
-    document.getElementById('fs').addEventListener('click', function (event) { event.stopPropagation(); toggleFullscreen(); });
-    document.getElementById('back').addEventListener('click', function (event) { event.stopPropagation(); close(); });
-    document.getElementById('audioBtn').addEventListener('click', function (event) {
+    root.getElementById('fs').addEventListener('click', function (event) { event.stopPropagation(); toggleFullscreen(); });
+    root.getElementById('back').addEventListener('click', function (event) { event.stopPropagation(); close(); });
+    root.getElementById('audioBtn').addEventListener('click', function (event) {
       event.stopPropagation();
       if (!menu.classList.contains('hidden') && menu.dataset.kind === 'audio') { closeMenu(); return; }
       menu.dataset.kind = 'audio';
       openAudioMenu();
     });
-    document.getElementById('subsBtn').addEventListener('click', function (event) {
+    root.getElementById('subsBtn').addEventListener('click', function (event) {
       event.stopPropagation();
       if (!menu.classList.contains('hidden') && menu.dataset.kind === 'subs') { closeMenu(); return; }
       menu.dataset.kind = 'subs';
@@ -949,11 +1015,16 @@
       progressWrap.classList.remove('dragging');
     });
 
-    document.addEventListener('mousemove', showControls);
-    document.addEventListener('touchstart', showControls, { passive: true });
-    document.addEventListener('keydown', function (event) {
+    onGlobal(eventTarget, 'mousemove', showControls);
+    onGlobal(eventTarget, 'touchstart', showControls, { passive: true });
+    // Capture on window so the player gets keys before Lampa's global
+    // keydown handler (registered on window in the bubble phase).  While the
+    // embedded player is open it is modal: unhandled keys must not move the
+    // Lampa controller behind the overlay.
+    onGlobal(window, 'keydown', function (event) {
       if (event.target && /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)) return;
       var key = event.key;
+      var handled = true;
       if (key === ' ' || key === 'k' || key === 'K') { event.preventDefault(); togglePlay(); }
       else if (key === 'ArrowLeft') { event.preventDefault(); seekBy(-10); }
       else if (key === 'ArrowRight') { event.preventDefault(); seekBy(10); }
@@ -961,11 +1032,13 @@
       else if (key === 'ArrowDown') { event.preventDefault(); video.volume = Math.max(0, video.volume - 0.1); }
       else if (key === 'f' || key === 'F') { toggleFullscreen(); }
       else if (key === 'm' || key === 'M') { toggleMute(); }
-      else if (key === 'Escape') { close(); }
+      else if (key === 'Escape' || key === 'Backspace' || key === 'BrowserBack') { event.preventDefault(); close(); }
+      else handled = false;
+      if (handled || EMBED) event.stopPropagation();
       showControls();
-    });
-    document.addEventListener('fullscreenchange', function () {
-      document.getElementById('fs').innerHTML = document.fullscreenElement ? '&#10005;' : '&#9974;';
+    }, true);
+    onGlobal(document, 'fullscreenchange', function () {
+      root.getElementById('fs').innerHTML = document.fullscreenElement ? '&#10005;' : '&#9974;';
     });
   }
 
@@ -980,6 +1053,13 @@
   function close() {
     try { destroyHls(); } catch (error) {}
     try { video.pause(); video.removeAttribute('src'); video.load(); } catch (error) {}
+    try { removeGlobalBindings(); } catch (error) {}
+    if (EMBED) {
+      if (typeof EMBED.closeHook === 'function') {
+        try { EMBED.closeHook(); } catch (error) {}
+      }
+      return;
+    }
     if (window.parent && window.parent !== window) {
       window.parent.postMessage({ type: 'media-player-close' }, '*');
     } else {
@@ -994,7 +1074,7 @@
 
   function start() {
     titleEl.textContent = fileName(name);
-    document.title = fileName(name);
+    if (!EMBED) document.title = fileName(name);
     bindEvents();
     updatePlayButton();
     showControls();
@@ -1037,7 +1117,10 @@
         paused: video.paused,
         readyState: video.readyState,
         error: video.error && video.error.code,
-        source: video.currentSrc || video.src || ''
+        source: video.currentSrc || video.src || '',
+        videoWidth: video.videoWidth,
+        videoHeight: video.videoHeight,
+        embedded: !!EMBED
       };
     },
     seek: seekTo,
@@ -1046,9 +1129,20 @@
     play: function () { wantPlay = true; video.play().catch(function () {}); },
     pause: function () { wantPlay = false; video.pause(); },
     close: close,
+    teardown: function () {
+      try { destroyHls(); } catch (error) {}
+      try { removeGlobalBindings(); } catch (error) {}
+    },
+    video: function () { return video; },
     tracks: function () { return audioTracks; },
     subtitles: function () { return subList; }
   };
+  if (EMBED) {
+    EMBED.instance = window.__mediaPlayer;
+    if (typeof EMBED.readyHook === 'function') {
+      try { EMBED.readyHook(window.__mediaPlayer); } catch (error) {}
+    }
+  }
 
   start();
 })();

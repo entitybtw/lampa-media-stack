@@ -1724,6 +1724,32 @@
     return parts.join(' · ');
   }
 
+  var PLAYER_STYLE_ID = 'media-dl-player-style';
+
+  // The player can be opened straight from an online card, before the
+  // library (and injectDownloadsStyle) was ever visited.  Its overlay must
+  // therefore carry its own stylesheet.
+  function injectPlayerStyle() {
+    if (document.getElementById(PLAYER_STYLE_ID)) return;
+    var style = document.createElement('style');
+    style.id = PLAYER_STYLE_ID;
+    style.textContent = [
+      '.media-dl-player-overlay{position:fixed;inset:0;z-index:2147483000;background:#000;display:flex;align-items:stretch;justify-content:stretch}',
+      '.media-dl-player-host{position:absolute;inset:0;background:#000;display:block;overflow:hidden}',
+      '.media-dl-player-host:focus{outline:none}',
+      '.media-dl-player-error{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:30px;text-align:center;color:#f0f0f0;font-size:15px;line-height:1.5}',
+      '.media-dl-player-error button{background:#e50914;border:0;border-radius:8px;color:#fff;padding:10px 22px;font:inherit;font-weight:600;cursor:pointer}',
+      '.media-dl-player-close{position:fixed;top:10px;right:12px;z-index:2147483002;width:38px;height:38px;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;font-size:26px;line-height:36px;text-align:center;cursor:pointer;user-select:none;opacity:.55;transition:opacity .15s,background .15s}',
+      '.media-dl-player-close:hover{opacity:1;background:rgba(0,0,0,.8)}',
+      '.media-dl-player-loading{position:fixed;inset:0;z-index:2147483001;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:#000;color:#e8e8e8;font-size:15px;pointer-events:none}',
+      '.media-dl-player-loading.hide{display:none}',
+      '.media-dl-entry-status{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147482000;display:flex;align-items:center;gap:14px;padding:18px 24px;border-radius:14px;background:rgba(16,16,16,.94);color:#eee;font-size:15px;box-shadow:0 16px 50px rgba(0,0,0,.55)}',
+      '.media-dl-entry-ring{width:30px;height:30px;border-radius:50%;border:3px solid rgba(255,255,255,.22);border-top-color:#fff;animation:media-dl-spin 1s linear infinite}',
+      '@keyframes media-dl-spin{to{transform:rotate(360deg)}}'
+    ].join('\n');
+    document.head.appendChild(style);
+  }
+
   function injectDownloadsStyle() {
     if (document.getElementById(DOWNLOADS_STYLE_ID)) return;
     var style = document.createElement('style');
@@ -1791,16 +1817,7 @@
       '.media-rename__arrow{flex:0 0 auto;opacity:.45}',
       '.media-rename__to{flex:1 1 0;min-width:0;font-size:.86em;word-break:break-all}',
       '.media-rename__note{font-size:.8em;opacity:.5;margin-top:.4em;word-break:break-all}',
-      '.media-rename__warn{font-size:.86em;color:#ff9b95;margin-top:.6em}',
-      '.media-dl-player-overlay{position:fixed;inset:0;z-index:2147483000;background:#000;display:flex;align-items:stretch;justify-content:stretch}',
-      '.media-dl-player-frame{flex:1 1 auto;width:100%;height:100%;border:0;background:#000}',
-      '.media-dl-player-close{position:fixed;top:10px;right:12px;z-index:2147483002;width:38px;height:38px;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;font-size:26px;line-height:36px;text-align:center;cursor:pointer;user-select:none;opacity:.55;transition:opacity .15s,background .15s}',
-      '.media-dl-player-close:hover{opacity:1;background:rgba(0,0,0,.8)}',
-      '.media-dl-player-loading{position:fixed;inset:0;z-index:2147483001;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:#000;color:#e8e8e8;font-size:15px;pointer-events:none}',
-      '.media-dl-player-loading.hide{display:none}',
-      '.media-dl-entry-status{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147482000;display:flex;align-items:center;gap:14px;padding:18px 24px;border-radius:14px;background:rgba(16,16,16,.94);color:#eee;font-size:15px;box-shadow:0 16px 50px rgba(0,0,0,.55)}',
-      '.media-dl-entry-ring{width:30px;height:30px;border-radius:50%;border:3px solid rgba(255,255,255,.22);border-top-color:#fff;animation:media-dl-spin 1s linear infinite}',
-      '@keyframes media-dl-spin{to{transform:rotate(360deg)}}'
+      '.media-rename__warn{font-size:.86em;color:#ff9b95;margin-top:.6em}'
     ].join('\n');
     document.head.appendChild(style);
   }
@@ -2631,11 +2648,11 @@
     return 0;
   }
 
-  // Local playback uses our own player page instead of Lampa's player.  It
+  // Local playback uses our own player instead of Lampa's player.  It
   // gives direct play for compatible MP4/WebM files, copy-mode HLS for HEVC
   // the browser can decode, and a seek-aware software transcode otherwise.
-  // Keeping it in an iframe means Lampa's hls.js timeouts and its
-  // "Cannot redefine property: enabled" bug never touch local playback.
+  // The player is mounted in the Lampa page, so Lampa's hls.js timeouts and
+  // its "Cannot redefine property: enabled" bug never touch it.
   function libraryPlayerUrl(kind, videoRel, token, start) {
     return API_BASE + '/player?type=' + encodeURIComponent(kind) +
       '&name=' + encodeURIComponent(videoRel) +
@@ -2645,7 +2662,20 @@
 
   function closePlayerOverlay() {
     var overlay = document.querySelector('.media-dl-player-overlay');
-    if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    if (overlay) {
+      var host = overlay.querySelector('.media-dl-player-host');
+      if (host) {
+        try {
+          if (host.__mediaDlPlayer && host.__mediaDlPlayer.teardown) host.__mediaDlPlayer.teardown();
+        } catch (e) {}
+      }
+      try {
+        if (window.__mediaPlayer && window.__mediaPlayer.teardown) window.__mediaPlayer.teardown();
+      } catch (e) {}
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    }
+    window.__mediaPlayerEmbed = null;
+    window.__mediaPlayer = null;
     try { Lampa.Controller.toggle('content'); } catch (e) {}
   }
 
@@ -2653,6 +2683,7 @@
   // own loader is not visible for custom sources, so without this the user
   // sees a frozen screen for several seconds.
   function showEntryStatus(text) {
+    injectPlayerStyle();
     hideEntryStatus();
     var el = $(
       '<div class="media-dl-entry-status">' +
@@ -2674,7 +2705,7 @@
   }
 
   function stopLampaPlayer() {
-    // Local playback runs in our own iframe.  Any Lampa player that is still
+    // Local playback runs in our own player.  Any Lampa player that is still
     // running (a torrent, a trailer, a previous source) keeps playing audio
     // behind the overlay, which looks like "sound only, no player".
     try {
@@ -2692,14 +2723,60 @@
     } catch (e) {}
   }
 
-  function onPlayerMessage(event) {
-    if (!event || !event.data || event.data.type !== 'media-player-close') return;
-    closePlayerOverlay();
+  var playerHtmlCache = '';
+
+  function fetchPlayerHtml(callback) {
+    fetch(API_BASE + '/player', { cache: 'no-cache' })
+      .then(function (response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.text();
+      })
+      .then(function (html) {
+        playerHtmlCache = html;
+        callback(null, html);
+      })
+      .catch(function (error) {
+        // A cached copy still works when the API is restarting.
+        if (playerHtmlCache) callback(null, playerHtmlCache);
+        else callback(error);
+      });
   }
 
+  function playerEmbedParts(html) {
+    var doc = new DOMParser().parseFromString(html, 'text/html');
+    var styles = '';
+    var styleNodes = doc.querySelectorAll('style');
+    for (var i = 0; i < styleNodes.length; i++) styles += styleNodes[i].textContent + '\n';
+    var scripts = '';
+    var scriptNodes = doc.querySelectorAll('script');
+    for (var j = 0; j < scriptNodes.length; j++) {
+      if (!scriptNodes[j].getAttribute('src')) scripts += scriptNodes[j].textContent + '\n';
+    }
+    var app = doc.getElementById('app');
+    return { style: styles, app: app ? app.outerHTML : '', script: scripts };
+  }
+
+  function showPlayerError(loading, text) {
+    loading.addClass('hide');
+    var overlay = loading.parent();
+    if (!overlay.length) return;
+    var box = $('<div class="media-dl-player-error"></div>');
+    box.append($('<div></div>').text(text));
+    var button = $('<button type="button">Закрыть</button>');
+    button.on('click', function () { closePlayerOverlay(); });
+    box.append(button);
+    overlay.append(box);
+  }
+
+  // Lampa Desktop runs in Electron.  Cross-origin iframes play audio but the
+  // video surface is not painted there, which looked like "sound only, no
+  // player".  Render the player directly in the Lampa page instead: fetch the
+  // player page, mount its markup in a Shadow DOM root and run its script.
   function openPlayerOverlay(url) {
+    injectPlayerStyle();
     closePlayerOverlay();
     stopLampaPlayer();
+    var query = url.indexOf('?') >= 0 ? url.slice(url.indexOf('?') + 1) : '';
     var overlay = $('<div class="media-dl-player-overlay"></div>');
     var loading = $(
       '<div class="media-dl-player-loading">' +
@@ -2707,13 +2784,10 @@
         '<div>Открываю локальный плеер…</div>' +
       '</div>'
     );
-    var frame = $('<iframe class="media-dl-player-frame" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe>');
-    frame.attr('src', url);
-    frame.on('load', function () {
-      loading.addClass('hide');
-      try { frame[0].focus(); } catch (e) {}
-    });
-    overlay.append(frame);
+    var host = document.createElement('div');
+    host.className = 'media-dl-player-host';
+    host.tabIndex = -1;
+    overlay.append(host);
     overlay.append(loading);
 
     var close = $('<div class="media-dl-player-close" title="Закрыть">×</div>');
@@ -2724,13 +2798,45 @@
     overlay.append(close);
 
     $('body').append(overlay);
-    // Never leave the "opening" message up forever if the iframe never
-    // fires load (e.g. the API is restarting).
-    setTimeout(function () { loading.addClass('hide'); }, 15000);
-    if (!window.__mediaDlPlayerMessageBound) {
-      window.__mediaDlPlayerMessageBound = true;
-      window.addEventListener('message', onPlayerMessage);
-    }
+    try { host.focus(); } catch (e) {}
+
+    fetchPlayerHtml(function (error, html) {
+      // The overlay may have been closed while the HTML was loading.
+      if (!host.isConnected) return;
+      if (error) {
+        showPlayerError(loading, 'Не удалось открыть плеер: ' + (error.message || error));
+        return;
+      }
+      try {
+        var parts = playerEmbedParts(html);
+        if (!parts.app || !parts.script) throw new Error('player.html повреждён');
+        var shadow = host.attachShadow({ mode: 'open' });
+        var styleEl = document.createElement('style');
+        styleEl.textContent = parts.style;
+        shadow.appendChild(styleEl);
+        var holder = document.createElement('div');
+        holder.innerHTML = parts.app;
+        shadow.appendChild(holder);
+
+        window.__mediaPlayerEmbed = {
+          root: shadow,
+          query: query ? '?' + query : '',
+          apiBase: API_BASE,
+          hlsUrl: API_BASE + '/hls.js',
+          fullscreenEl: host,
+          eventTarget: document,
+          closeHook: closePlayerOverlay
+        };
+        // Indirect eval runs in the page's global scope, but player.html
+        // wraps everything in an IIFE, so nothing leaks into Lampa.
+        (0, eval)(parts.script);
+        host.__mediaDlPlayer = window.__mediaPlayer;
+        loading.addClass('hide');
+        try { host.focus(); } catch (e) {}
+      } catch (err) {
+        showPlayerError(loading, 'Не удалось запустить плеер: ' + (err.message || err));
+      }
+    });
   }
 
   function openLibraryPlayer(kind, item, videoRel, subtitles, token, useHls) {
