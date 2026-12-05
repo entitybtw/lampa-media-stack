@@ -19,6 +19,9 @@
   if (window.__mediaHelperLoaded) return;
   window.__mediaHelperLoaded = true;
 
+  // hls.js is loaded lazily; install the tuning hook before that happens.
+  installHlsTuning();
+
   var API_BASE = (location.protocol === 'https:' ? 'https:' : 'http:') + '//' + (location.hostname || 'localhost') + ':8099';
   var TOKEN_KEY = 'media_dl_token';
   var TOKEN_EXP_KEY = 'media_dl_token_exp';
@@ -69,6 +72,143 @@
   function shortText(text, length) {
     text = String(text || '');
     return text.length > length ? text.slice(0, length - 1) + '…' : text;
+  }
+
+  // ------------------------------------------------------------------
+  // player: tolerate on-demand HLS stalls
+  //
+  // The local HLS playlist is produced on demand.  hls.js reports a
+  // bufferStalledError whenever the buffer briefly runs dry while ffmpeg is
+  // still writing the next fragment.  Lampa treats every hls.js error as a
+  // player error, which pollutes the info panel and, after a few nudges,
+  // replaces the video with the fatal error screen.  These are informational
+  // for a VOD stream, so keep them away from Lampa and nudge the playhead
+  // instead when hls.js really gives up.
+  // ------------------------------------------------------------------
+
+  var hlsTuned = false;
+  var bufferStallRecoveries = 0;
+
+  function isLocalPlayerUrl() {
+    try {
+      var data = window.Lampa && Lampa.Player && Lampa.Player.playdata && Lampa.Player.playdata();
+      return Boolean(data && String(data.url || '').indexOf(API_BASE) === 0);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function recoverBufferStall() {
+    var player = window.Lampa && Lampa.PlayerVideo;
+    var video = player && player.video && player.video();
+    if (!video) return;
+    if (bufferStallRecoveries >= 3) return;
+    bufferStallRecoveries++;
+    var current = Number(video.currentTime) || 0;
+    var target = current + 1;
+    try {
+      var ranges = video.buffered;
+      for (var i = 0; i < ranges.length; i++) {
+        if (ranges.start(i) > current + 0.05) {
+          target = ranges.start(i) + 0.05;
+          break;
+        }
+      }
+      if (video.duration && target > video.duration - 1) {
+        target = Math.max(0, video.duration - 1);
+      }
+    } catch (e) {}
+    setTimeout(function () {
+      try {
+        var active = window.Lampa && Lampa.PlayerVideo && Lampa.PlayerVideo.video();
+        if (active) Lampa.PlayerVideo.to(target);
+      } catch (e) {}
+    }, 400);
+  }
+
+  function tuneHls(Hls) {
+    if (!Hls || !Hls.prototype || Hls.__mediaTuned) return Hls;
+    try {
+      var trigger = Hls.prototype.trigger;
+      if (typeof trigger === 'function') {
+        Hls.prototype.trigger = function (event, data) {
+          if (event === (Hls.Events && Hls.Events.ERROR) && data && !data.fatal) {
+            var details = String(data.details || '');
+            // hls.js keeps loading / nudging on its own for these.
+            if (
+              details === 'bufferStalledError' ||
+              details === 'bufferSeekOverHole' ||
+              details === 'bufferNudgeOnStall'
+            ) {
+              return;
+            }
+          }
+          return trigger.apply(this, arguments);
+        };
+      }
+      var config = Hls.DefaultConfig || {};
+      var next = {};
+      for (var key in config) {
+        if (Object.prototype.hasOwnProperty.call(config, key)) next[key] = config[key];
+      }
+      // A larger forward buffer gives ffmpeg more time to stay ahead.
+      next.maxBufferLength = Math.max(Number(next.maxBufferLength) || 30, 60);
+      next.maxMaxBufferLength = Math.max(Number(next.maxMaxBufferLength) || 600, 600);
+      next.backBufferLength = Math.max(Number(next.backBufferLength) || 90, 90);
+      Hls.DefaultConfig = next;
+      Hls.__mediaTuned = true;
+    } catch (e) {}
+    return Hls;
+  }
+
+  function installHlsTuning() {
+    if (!window) return;
+    try {
+      if (window.Hls) window.__mediaHls = tuneHls(window.Hls);
+    } catch (e) {}
+    if (hlsTuned) return;
+    hlsTuned = true;
+    try {
+      // hls.js is loaded lazily on the first play.  Catch it as soon as it
+      // appears so the instance is created with the tuned config.
+      Object.defineProperty(window, 'Hls', {
+        configurable: true,
+        enumerable: true,
+        get: function () { return window.__mediaHls; },
+        set: function (value) { window.__mediaHls = tuneHls(value); }
+      });
+    } catch (e) {}
+  }
+
+  function installPlayerErrorFilter() {
+    if (!window.Lampa || !Lampa.PlayerVideo || !Lampa.PlayerVideo.listener) return;
+    var listener = Lampa.PlayerVideo.listener;
+    if (listener.__mediaErrorFilter) return;
+    listener.__mediaErrorFilter = true;
+    var send = listener.send;
+    listener.send = function (name, data) {
+      if (name === 'error' && data) {
+        var text = String(data.error || '');
+        if (/bufferStalledError/i.test(text)) {
+          // A transient underrun is not an error for an on-demand stream.
+          if (!data.fatal) return;
+          // hls.js gave up nudging: move the playhead past the hole and keep
+          // watching instead of showing the fatal noise screen.
+          if (isLocalPlayerUrl()) {
+            recoverBufferStall();
+            return;
+          }
+        }
+      }
+      return send.apply(this, arguments);
+    };
+    try {
+      if (Lampa.Player && Lampa.Player.listener) {
+        Lampa.Player.listener.follow('start', function () {
+          bufferStallRecoveries = 0;
+        });
+      }
+    } catch (e) {}
   }
 
   // ------------------------------------------------------------------
@@ -3600,25 +3740,97 @@
     );
   }
 
-  function openLocalEpisodes(card, season) {
-    if (!window.Lampa || !Lampa.Activity) return;
-    var number = Number(season) || 0;
-    if (!number) {
-      // Like a torrent, open the newest season when the card has one.
-      var list = (card && card.seasons) || [];
-      for (var i = 0; i < list.length; i++) {
-        var value = Number(list[i] && list[i].season_number) || 0;
-        if (value > number) number = value;
+  function localSeasonNumbers(card, localData) {
+    var numbers = [];
+    var seen = {};
+    function add(value) {
+      var number = Number(value) || 0;
+      if (number > 0 && !seen[number]) {
+        seen[number] = true;
+        numbers.push(number);
       }
     }
+    // Prefer the seasons that actually contain local files; fall back to the
+    // card's season list when the library has not answered yet.
+    var seasons = localData && localData.seasons;
+    if (seasons && Object.keys(seasons).length) {
+      Object.keys(seasons).forEach(function (key) { add(key); });
+    } else {
+      var list = (card && card.seasons) || [];
+      for (var i = 0; i < list.length; i++) add(list[i] && list[i].season_number);
+    }
+    numbers.sort(function (a, b) { return a - b; });
+    return numbers;
+  }
+
+  // Mirrors Lampa's native choiceSeason(): a plain list of "Сезон N" items.
+  // It is shown before the episodes screen so a multi-season local series
+  // does not silently jump to the newest season.
+  function showLocalSeasonSelect(card, numbers) {
+    if (!window.Lampa || !Lampa.Select || !Lampa.Select.show) return false;
+    var label = (Lampa.Lang && Lampa.Lang.translate)
+      ? Lampa.Lang.translate('torrent_serial_season')
+      : 'Сезон';
+    var current = numbers[numbers.length - 1];
+    var items = numbers.slice().sort(function (a, b) { return b - a; }).map(function (number) {
+      return {
+        title: label + ' ' + number,
+        season: number,
+        selected: number === current
+      };
+    });
+    Lampa.Select.show({
+      title: label,
+      items: items,
+      onSelect: function (item) {
+        try { Lampa.Controller.toggle('content'); } catch (e) {}
+        openLocalEpisodes(card, item.season);
+      },
+      onBack: function () {
+        try { Lampa.Controller.toggle('content'); } catch (e) {}
+      }
+    });
+    return true;
+  }
+
+  function pushLocalEpisodes(card, numbers) {
+    var season = numbers.length ? numbers[numbers.length - 1] : 1;
     Lampa.Activity.push({
       url: '',
       title: (card && (card.title || card.name)) || 'Серии',
       component: 'episodes',
       card: card,
-      season: number || 1,
+      season: season,
       page: 1
     });
+  }
+
+  function openLocalEpisodes(card, season) {
+    if (!window.Lampa || !Lampa.Activity) return;
+    var number = Number(season) || 0;
+    var local = card && card._local;
+    if (!number && local && local.kind === 'series' && local.rel) {
+      loadLocalSeasons(local.kind, local.rel, function (data) {
+        var numbers = localSeasonNumbers(card, data);
+        if (numbers.length > 1 && showLocalSeasonSelect(card, numbers)) return;
+        pushLocalEpisodes(card, numbers);
+      });
+      return;
+    }
+    var numbers = localSeasonNumbers(card, null);
+    if (!number && numbers.length > 1 && showLocalSeasonSelect(card, numbers)) return;
+    if (number) {
+      Lampa.Activity.push({
+        url: '',
+        title: (card && (card.title || card.name)) || 'Серии',
+        component: 'episodes',
+        card: card,
+        season: number,
+        page: 1
+      });
+      return;
+    }
+    pushLocalEpisodes(card, numbers);
   }
 
   function sameLocalCard(a, b) {
@@ -6755,6 +6967,8 @@
       return;
     }
     window.__mediaHelperState = state;
+    installHlsTuning();
+    installPlayerErrorFilter();
     window.__mediaHelper = {
       addPlayerUi: addPlayerUi,
       removePlayerUi: removePlayerUi,
