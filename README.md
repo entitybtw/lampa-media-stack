@@ -17,7 +17,7 @@ The stack is deliberately small:
   parser, adds one-click playback, a Downloads screen and a Library screen
   with folder browsing, direct playback, manual re-identification, subtitle
   attachment and whole-season downloads.
-* **Jellyfin** is optional. Direct playback works without it; Jellyfin is only
+* **Jellyfin** is optional. Local playback works without it; Jellyfin is only
   needed if you want a traditional media server UI and metadata scraping.
 
 > **Language:** [Русская версия](README_ru.md)
@@ -820,9 +820,15 @@ of TorrServer and works without it.
 * Enable `torrserver_gts` in Lampa and `TranscodeAVI` in TorrServer.
 * Check the client’s audio track and volume.
 
-### Direct playback says “video not found or damaged”
+### Local playback does not start
 
-* The browser cannot decode the codec/container. Try TorrServer or Jellyfin.
+* Open the player page directly (`/player?type=…&name=…&token=…`) and check
+  `journalctl -u media-api` for `transcode:` messages.
+* `/hls/status?key=…` shows `state`, `error` and how much has been produced.
+* `bufferIncompatibleCodecsError` in the browser console means copy mode is
+  not supported by the client; the player falls back to encode automatically.
+* Encode mode can be slower than realtime for high-bitrate 4K HEVC; a 1080p
+  source is smoother.
 * Confirm the file is reachable:
   `curl -I 'http://127.0.0.1:8099/stream?...'`.
 
