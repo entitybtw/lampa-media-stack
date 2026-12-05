@@ -1794,8 +1794,13 @@
       '.media-rename__warn{font-size:.86em;color:#ff9b95;margin-top:.6em}',
       '.media-dl-player-overlay{position:fixed;inset:0;z-index:2147483000;background:#000;display:flex;align-items:stretch;justify-content:stretch}',
       '.media-dl-player-frame{flex:1 1 auto;width:100%;height:100%;border:0;background:#000}',
-      '.media-dl-player-close{position:fixed;top:10px;right:12px;z-index:2147483001;width:38px;height:38px;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;font-size:26px;line-height:36px;text-align:center;cursor:pointer;user-select:none;opacity:.55;transition:opacity .15s,background .15s}',
-      '.media-dl-player-close:hover{opacity:1;background:rgba(0,0,0,.8)}'
+      '.media-dl-player-close{position:fixed;top:10px;right:12px;z-index:2147483002;width:38px;height:38px;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;font-size:26px;line-height:36px;text-align:center;cursor:pointer;user-select:none;opacity:.55;transition:opacity .15s,background .15s}',
+      '.media-dl-player-close:hover{opacity:1;background:rgba(0,0,0,.8)}',
+      '.media-dl-player-loading{position:fixed;inset:0;z-index:2147483001;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:#000;color:#e8e8e8;font-size:15px;pointer-events:none}',
+      '.media-dl-player-loading.hide{display:none}',
+      '.media-dl-entry-status{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147482000;display:flex;align-items:center;gap:14px;padding:18px 24px;border-radius:14px;background:rgba(16,16,16,.94);color:#eee;font-size:15px;box-shadow:0 16px 50px rgba(0,0,0,.55)}',
+      '.media-dl-entry-ring{width:30px;height:30px;border-radius:50%;border:3px solid rgba(255,255,255,.22);border-top-color:#fff;animation:media-dl-spin 1s linear infinite}',
+      '@keyframes media-dl-spin{to{transform:rotate(360deg)}}'
     ].join('\n');
     document.head.appendChild(style);
   }
@@ -2644,6 +2649,49 @@
     try { Lampa.Controller.toggle('content'); } catch (e) {}
   }
 
+  // A small status box shown while a local card is being opened.  Lampa's
+  // own loader is not visible for custom sources, so without this the user
+  // sees a frozen screen for several seconds.
+  function showEntryStatus(text) {
+    hideEntryStatus();
+    var el = $(
+      '<div class="media-dl-entry-status">' +
+        '<div class="media-dl-entry-ring"></div>' +
+        '<div class="media-dl-entry-text"></div>' +
+      '</div>'
+    );
+    el.find('.media-dl-entry-text').text(text || 'Загрузка…');
+    $('body').append(el);
+    window.__mediaDlEntryStatus = el;
+    window.__mediaDlEntryTimer = setTimeout(hideEntryStatus, 10000);
+  }
+
+  function hideEntryStatus() {
+    clearTimeout(window.__mediaDlEntryTimer);
+    var el = window.__mediaDlEntryStatus;
+    if (el && el.length) el.remove();
+    window.__mediaDlEntryStatus = null;
+  }
+
+  function stopLampaPlayer() {
+    // Local playback runs in our own iframe.  Any Lampa player that is still
+    // running (a torrent, a trailer, a previous source) keeps playing audio
+    // behind the overlay, which looks like "sound only, no player".
+    try {
+      var playerVideo = window.Lampa && Lampa.PlayerVideo && Lampa.PlayerVideo.video
+        ? Lampa.PlayerVideo.video() : null;
+      if (playerVideo) {
+        try { playerVideo.pause(); } catch (e) {}
+        try { playerVideo.removeAttribute('src'); playerVideo.load(); } catch (e) {}
+      }
+    } catch (e) {}
+    try {
+      if (window.Lampa && Lampa.Player && Lampa.Player.opened && Lampa.Player.opened()) {
+        Lampa.Player.close();
+      }
+    } catch (e) {}
+  }
+
   function onPlayerMessage(event) {
     if (!event || !event.data || event.data.type !== 'media-player-close') return;
     closePlayerOverlay();
@@ -2651,13 +2699,22 @@
 
   function openPlayerOverlay(url) {
     closePlayerOverlay();
+    stopLampaPlayer();
     var overlay = $('<div class="media-dl-player-overlay"></div>');
+    var loading = $(
+      '<div class="media-dl-player-loading">' +
+        '<div class="media-dl-entry-ring"></div>' +
+        '<div>Открываю локальный плеер…</div>' +
+      '</div>'
+    );
     var frame = $('<iframe class="media-dl-player-frame" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe>');
     frame.attr('src', url);
     frame.on('load', function () {
+      loading.addClass('hide');
       try { frame[0].focus(); } catch (e) {}
     });
     overlay.append(frame);
+    overlay.append(loading);
 
     var close = $('<div class="media-dl-player-close" title="Закрыть">×</div>');
     close.on('click', function (event) {
@@ -2667,6 +2724,9 @@
     overlay.append(close);
 
     $('body').append(overlay);
+    // Never leave the "opening" message up forever if the iframe never
+    // fires load (e.g. the API is restarting).
+    setTimeout(function () { loading.addClass('hide'); }, 15000);
     if (!window.__mediaDlPlayerMessageBound) {
       window.__mediaDlPlayerMessageBound = true;
       window.addEventListener('message', onPlayerMessage);
@@ -3867,7 +3927,7 @@
           }
 
           function maybeFinish() {
-            if (finished || !onlineReady || !discussReady) return;
+            if (finished || !onlineReady) return;
             if (online) applyDiscuss(online);
             finish(online || libraryLocalData(card));
           }
@@ -3974,10 +4034,10 @@
           }
 
           // A local card must always open, even when TMDB/CUB are slow or
-          // unreachable.  Twelve seconds is a generous upper bound.
+          // unreachable.  Six seconds is a generous upper bound.
           fallbackTimer = setTimeout(function () {
             finish(libraryLocalData(card));
-          }, 12000);
+          }, 6000);
 
           try {
             libraryTmdbResolve(local, startOnline);
@@ -4076,27 +4136,60 @@
     body.data('localMatchPending', true);
     body.data('localMatchFound', false);
 
+    function playMatch(match) {
+      var fresh = getToken();
+      if (!fresh) {
+        ensureAuth(function () { playMatch(match); });
+        return;
+      }
+      var matchKind = kind;
+      if (match.play_rel) {
+        playLibraryItem(matchKind, {
+          kind: 'video',
+          rel: match.play_rel,
+          title: match.title,
+          year: match.year,
+          season: match.season,
+          episode: match.episode,
+          subtitles: match.subtitles || []
+        }, fresh);
+        return;
+      }
+      openLibraryBrowse(matchKind, {
+        rel: match.rel,
+        name: match.name || match.title
+      });
+    }
+
     function apply(match) {
       localMatchFinish(body, Boolean(match));
       if (!match) return;
-      if (body.find('.button--local-match').length) return;
+      if (body.find('.button--local-source').length) return;
+      // This is a real source entry, not a second action button: Lampa
+      // collects .buttons--container children into the Watch source list.
       var button = $(
-        '<div class="full-start__button selector button--local-match">' +
+        '<div class="full-start__button selector button--local-source">' +
           '<svg><use xlink:href="#sprite-play"></use></svg>' +
-          '<span>Смотреть локально</span>' +
+          '<span>Локальный</span>' +
         '</div>'
       );
-      button.on('hover:enter', function () { openLibraryFull(kind, match); });
-      button.on('click', function (event) {
-        event.preventDefault();
-        openLibraryFull(kind, match);
+      button.on('hover:enter', function (event) {
+        if (event && event.preventDefault) event.preventDefault();
+        playMatch(match);
       });
-      // Put it next to the main actions, not inside the source container:
-      // the container may still be hidden while torrents are being searched,
-      // and a source entry there would make Lampa auto-play it.
-      var actions = body.find('.full-start-new__buttons');
-      if (actions.length) actions.append(button);
-      else body.find('.buttons--container').prepend(button);
+      button.on('click', function (event) {
+        if (event) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        playMatch(match);
+      });
+      var container = body.find('.buttons--container');
+      if (container.length) container.append(button);
+      else body.find('.full-start-new__buttons').append(button);
+      // Make sure the Watch button stays available even when the source
+      // buttons were grouped before this lookup finished.
+      body.find('.full-start-new__buttons .button--play').removeClass('hide');
       toast('Найдена локальная копия: ' + (match.title || match.name || ''), 3500);
     }
 
@@ -4124,6 +4217,7 @@
     localFullBound = true;
     Lampa.Listener.follow('full', function (event) {
       if (!event || event.type !== 'complite') return;
+      hideEntryStatus();
       var card = event.data && event.data.movie;
       if (!card) return;
       var body = event.body || $(document);
@@ -4138,27 +4232,32 @@
           '<span>Смотреть локально</span>' +
         '</div>'
       );
-      button.on('hover:enter', function () { playLocalCard(card); });
-      // A local card must have exactly one source.  Otherwise Lampa opens the
-      // source picker (torrent parser, external plugins) instead of playing.
+      button.on('hover:enter', function (event) {
+        if (event && event.preventDefault) event.preventDefault();
+        playLocalCard(card);
+      });
+      button.on('click', function (event) {
+        if (event) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        playLocalCard(card);
+      });
+      // A local card must have exactly one source.  Lampa's Watch handler
+      // triggers a single source directly, so the Watch button becomes the
+      // local player without a fragile click-handler override.
       body.find('.buttons--container > .full-start__button').not('.button--local-play').addClass('hide');
       body.find('.buttons--container').append(button);
-      // Lampa re-binds the main Watch button right after the "complite"
-      // event, so take it over on the next tick.  The visible button then
-      // always plays the local file, even if another plugin adds a source.
+      body.find('.full-start-new__buttons .button--play').removeClass('hide');
+      // Some extensions append their own source buttons after the
+      // "complite" event.  Re-apply the single-source rule on the next
+      // tick so the local action stays the only real choice.
       setTimeout(function () {
-        // Some extensions append their own source buttons after the
-        // "complite" event.  Re-apply the single-source rule on the next
-        // tick so the local action stays the only real choice.
         body.find('.buttons--container > .full-start__button').not('.button--local-play').addClass('hide');
         if (!body.find('.buttons--container > .button--local-play').length) {
           body.find('.buttons--container').append(button);
         }
-        var play = body.find('.full-start-new__buttons .button--play');
-        if (!play.length) return;
-        play.removeClass('hide');
-        play.find('span').text('Смотреть локально');
-        play.off('hover:enter').on('hover:enter', function () { playLocalCard(card); });
+        body.find('.full-start-new__buttons .button--play').removeClass('hide');
       }, 0);
     });
   }
@@ -4171,6 +4270,7 @@
       return;
     }
     var card = libraryLocalCard(kind, item);
+    showEntryStatus('Открываю карточку…');
     Lampa.Activity.push({
       url: '',
       title: card.title,

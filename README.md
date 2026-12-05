@@ -75,12 +75,14 @@ The stack is deliberately small:
   shown as a poster grid with TMDB artwork and localized titles.
 * Selecting a movie opens the full Lampa card with online description,
   poster, reviews and comments (TMDB/CUB). A downloaded file keeps a
-  **«Смотреть локально» / Watch locally** action; if the online services do
+  **«Смотреть локально» / Watch locally** source; if the online services do
   not answer, the card falls back to local data after a few seconds instead
-  of hanging.
-* Online movie and series cards also get a **«Смотреть локально»** button when
-  a matching file is already in the library. The card stays open, so local
-  playback and torrents remain separate choices.
+  of hanging. A small status box shows while the card is opening.
+* Online movie and series cards also get a **«Локальный» / Local** entry in
+  the Watch source list when a matching file is already in the library, next
+  to Torrents and Shots. The card stays open, so local playback and torrents
+  remain separate choices. Local playback never leaves a Lampa player
+  running in the background.
 * Browse folders recursively, play a video directly, or run actions on a
   folder/file with a long press (or right click).
 * Create, rename, move and delete folders and files, including cross-type
@@ -590,14 +592,17 @@ closes it. The player asks `/probe` and chooses a mode:
   instant.
 * **copy** — HLS with `-c:v copy` for HEVC/H.264/AV1/VP9 the browser reports it
   can decode (`MediaSource.isTypeSupported`). Audio is converted to AAC
-  stereo. This is the fastest mode for 4K HEVC and uses almost no CPU.
+  stereo. This is the fastest mode for 4K HEVC and uses almost no CPU. Copy
+  is tried first for these codecs.
 * **encode** — software H.264 HLS for everything else. A seek starts a new
   ffmpeg job at the requested position, so there is no wait for a linear
   encoder to reach far into the movie.
 
 The player waits for the first fragment (“Подготовка…”), then plays. If copy
 mode fails (the browser cannot actually decode the codec), the player
-automatically falls back to encode at the same position.
+automatically falls back to encode at the same position. It also detects the
+“audio plays, video stays black” case: if no video frame appears after a few
+seconds of copy playback, it switches to encode.
 
 ### HLS transcoding
 

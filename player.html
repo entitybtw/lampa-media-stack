@@ -190,6 +190,7 @@
   var dragValue = 0;
   var idleTimer = null;
   var stallTimer = null;
+  var blackCheckTimer = null;
   var seekTimer = null;
   var retryAt = 0;
 
@@ -288,7 +289,11 @@
     document.body.classList.remove('idle');
     clearTimeout(idleTimer);
     idleTimer = setTimeout(function () {
-      if (!video.paused) document.body.classList.add('idle');
+      // Keep the controls (and the title bar) visible while the decoder has
+      // not produced a single video frame.  A black screen with hidden
+      // controls looks like "the player did not open", even though audio is
+      // already playing.
+      if (!video.paused && video.videoWidth > 0) document.body.classList.add('idle');
     }, 3000);
   }
 
@@ -393,6 +398,7 @@
   }
 
   function destroyHls() {
+    clearTimeout(blackCheckTimer);
     if (hls) {
       try { hls.destroy(); } catch (error) {}
       hls = null;
@@ -581,6 +587,24 @@
     var at = currentTime();
     showSpinner('Переключаю на совместимый режим…');
     startHls(at, currentAudio, 'encode');
+  }
+
+  // Copy mode keeps the original video track.  Some browsers accept the
+  // container, play the audio track, but never decode the video frames
+  // (typically HEVC Main10/HDR).  In that case the user hears sound over a
+  // black screen.  If no frame has appeared after a few seconds of real
+  // playback, fall back to the H.264 encode profile automatically.
+  function scheduleBlackCheck() {
+    clearTimeout(blackCheckTimer);
+    if (direct || mode !== 'copy') return;
+    blackCheckTimer = setTimeout(function () {
+      if (direct || mode !== 'copy' || video.paused) return;
+      if (video.videoWidth > 0) return;
+      if ((video.currentTime || 0) < 1) return;
+      if (copyTried) return;
+      copyTried = true;
+      fallbackEncode();
+    }, 7000);
   }
 
   // ------------------------------------------------------------------
@@ -872,6 +896,7 @@
       clearTimeout(stallTimer);
       hideSpinner();
       updatePlayButton();
+      scheduleBlackCheck();
     });
     video.addEventListener('canplay', function () {
       clearTimeout(stallTimer);
@@ -882,6 +907,7 @@
       volumeEl.value = video.muted ? 0 : video.volume;
     });
     video.addEventListener('error', function () {
+      clearTimeout(blackCheckTimer);
       if (direct) {
         startHls(currentTime(), currentAudio);
       } else if (mode === 'copy' && !copyTried) {
