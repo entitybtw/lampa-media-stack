@@ -32,21 +32,33 @@ check "TorrServer search" "http://127.0.0.1:8090/search/?query=%D0%BC%D0%B0%D1%8
 # meta-search.  tracker is intentionally not required: media-api returns as
 # soon as tracker, tracker and Knaben are in hand, so a slower foreign
 # indexer may legitimately be absent from the first page.
-sources=$(curl -fsS --max-time 120 "http://127.0.0.1:8090/torznab/search/?query=%D0%9C%D0%B5%D0%BD%D1%82%D0%B0%D0%BB%D0%B8%D1%81%D1%82" 2>/dev/null || true)
-if [ -z "$sources" ]; then
-  echo "FAIL  Sources  (no answer)"
-  fail=1
-else
+# The aggregator returns as soon as the useful trackers answer, so a single
+# cold query can legitimately miss one source while it is still solving
+# Cloudflare.  Try a few different titles and accumulate the answers before
+# declaring a source broken.
+sources=""
+missing=" tracker tracker.org Knaben"
+for query in \
+  "%D0%9C%D0%B5%D0%BD%D1%82%D0%B0%D0%BB%D0%B8%D1%81%D1%82" \
+  "%D0%9A%D1%83%D1%85%D0%BD%D1%8F" \
+  "%D0%A8%D0%B5%D1%80%D0%BB%D0%BE%D0%BA"; do
+  part=$(curl -fsS --max-time 120 "http://127.0.0.1:8090/torznab/search/?query=$query" 2>/dev/null || true)
+  sources="$sources
+$part"
   missing=""
   for name in tracker tracker.org Knaben; do
     grep -q "$name" <<<"$sources" || missing="$missing $name"
   done
-  if [ -n "$missing" ]; then
-    echo "FAIL  Sources  (missing:$missing)"
-    fail=1
-  else
-    echo "ok    Sources (tracker, tracker, Knaben)"
-  fi
+  [ -z "$missing" ] && break
+done
+if [ -z "$sources" ]; then
+  echo "FAIL  Sources  (no answer)"
+  fail=1
+elif [ -n "$missing" ]; then
+  echo "FAIL  Sources  (missing:$missing)"
+  fail=1
+else
+  echo "ok    Sources (tracker, tracker, Knaben)"
 fi
 
 jackett_key=$(python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "jackett/config/Jackett/ServerConfig.json")))["APIKey"])' 2>/dev/null || true)
