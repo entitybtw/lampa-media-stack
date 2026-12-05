@@ -1,0 +1,14 @@
+# Runtime data and credentials
+secrets/
+*.db
+*.log
+.env
+content/
+jackett/config/
+qbittorrent/config/
+torrserver/
+lampa/html/
+downloads/
+__pycache__/
+*.pyc
+

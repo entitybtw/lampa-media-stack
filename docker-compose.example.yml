@@ -1,0 +1,148 @@
+# Example Docker Compose stack for the Lampa media stack.
+#
+# Copy to docker-compose.yml, copy .env.example to .env, edit both, then:
+#   docker compose up -d
+#
+# media-api itself runs on the host (systemd), not in this compose file.
+# It talks to qBittorrent, Jackett and TorrServer through 127.0.0.1.
+
+name: media
+
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: jellyfin
+    restart: unless-stopped
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-Europe/Moscow}
+      - JELLYFIN_PublishedServerUrl=http://${LAN_HOST:-YOUR_LAN_IP}:8096
+    volumes:
+      - ./jellyfin/config:/config
+      - ${MOVIES_PATH:-./content/movies}:/data/movies:ro
+      - ${SERIES_PATH:-./content/series}:/data/series:ro
+      - ${MUSIC_PATH:-./content/music}:/data/music:ro
+    tmpfs:
+      - /cache:size=3G,mode=1777
+    ports:
+      - "8096:8096"
+    networks:
+      - media-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  torrserver:
+    build: ./torrserver-gst
+    image: local/torrserver-gst:latest
+    container_name: torrserver
+    restart: unless-stopped
+    environment:
+      - TZ=${TZ:-Europe/Moscow}
+      - TS_PORT=8090
+      - TS_DONTKILL=1
+      - TS_HTTPAUTH=0
+      - TS_RDB=0
+    volumes:
+      - ./torrserver:/opt/ts
+    ports:
+      - "8090:8090"
+    networks:
+      - media-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  jackett:
+    image: lscr.io/linuxserver/jackett:latest
+    container_name: jackett
+    restart: unless-stopped
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-Europe/Moscow}
+      - AUTO_UPDATE=true
+    volumes:
+      - ./jackett/config:/config
+      - ./jackett/downloads:/downloads
+    ports:
+      - "9117:9117"
+    networks:
+      - media-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    restart: unless-stopped
+    shm_size: 1gb
+    environment:
+      - LOG_LEVEL=warning
+      - TZ=${TZ:-Europe/Moscow}
+      - LANG=C.UTF-8
+    ports:
+      - "8191:8191"
+    networks:
+      - media-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  lampa:
+    image: nginx:alpine
+    container_name: lampa
+    restart: unless-stopped
+    volumes:
+      - ./lampa/html:/usr/share/nginx/html:ro
+      - ./lampa/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "80:80"
+    networks:
+      - media-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  qbittorrent:
+    image: linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    restart: unless-stopped
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-Europe/Moscow}
+      - WEBUI_PORT=8080
+    volumes:
+      - ./qbittorrent/config:/config
+      - ./content/.incoming:/downloads
+      - ${MOVIES_PATH:-./content/movies}:/movies
+      - ${SERIES_PATH:-./content/series}:/series
+      - ${MUSIC_PATH:-./content/music}:/music
+    ports:
+      - "8080:8080"
+      - "6881:6881"
+      - "6881:6881/udp"
+    networks:
+      - media-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  media-network:
+    driver: bridge
