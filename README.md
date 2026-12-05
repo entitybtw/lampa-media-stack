@@ -107,6 +107,10 @@ The stack is deliberately small:
 * Movies and series use Lampa's native full card and native **episodes**
   screen. Episode names, stills, air dates and resume points come from TMDB
   and match torrent playback; local files are merged into the TMDB seasons.
+* Pressing an episode in that local episode list starts its file immediately;
+  the Torrents/Shots source picker is not shown. The rest of the season becomes
+  a Lampa playlist, so the panel's next/previous buttons and auto-next work the
+  same way as with a torrent.
 * The plugin probes the file and chooses:
   * **direct** — raw `/stream` for MP4/M4V/WebM with one browser-decodable
     audio track; HTTP Range makes seeking instant;
@@ -114,6 +118,11 @@ The stack is deliberately small:
     audio tracks. The playlist lists every fragment up front and ffmpeg
     produces short windows on demand, so a seek starts a job at the target
     instead of waiting for a linear encoder.
+* The quality menu shows the real source resolution (a 704×400 AVI is
+  `400p`, not `720p`) and offers lower encode widths for weak hardware.
+  Switching quality keeps the current position and the selected subtitle.
+  Low-resolution sources use a slower x264 preset and a lower CRF so the
+  re-encode does not look softer than the file.
 * Audio tracks are exposed as Lampa voiceovers; switching recreates the video
   at the same position instead of restarting from zero.
 * Sidecar subtitles (SRT/VTT/ASS/SSA) and embedded text tracks (SRT/ASS/
@@ -590,7 +599,10 @@ The main menu contains **Медиатека / Library**:
 ### Local playback
 
 **Watch** on a local card, or **«Локальный»** in the source list of an online
-card, starts Lampa's native player. The plugin probes the file with `/probe`:
+card, starts Lampa's native player. Inside the local episode list, pressing a
+row starts that episode directly (no source picker) and the whole season is
+loaded as a Lampa playlist for the next/previous panel buttons. The plugin
+probes the file with `/probe`:
 
 * **direct** — `GET /stream?type=…&name=…&token=…` for MP4/M4V/WebM with one
   AAC/MP3/Opus track the browser can decode. Range requests make seeking
@@ -600,11 +612,17 @@ card, starts Lampa's native player. The plugin probes the file with `/probe`:
   Lampa's hls.js. A seek only asks for another fragment; the server starts a
   new ffmpeg window at that position.
 
+The quality menu is built from the file's real size. The original file is the
+top entry (`1080p`, `720p`, `400p`, …), followed by narrower encodes (960,
+640 and 480 px wide). Selecting a quality opens a VOD session at that width,
+restores the position and re-applies the selected subtitle. A 704×400 AVI is
+shown as `400p`; there is no hidden 720p source behind it.
+
 The first fragments are prepared before the player opens (“Готовлю видео…”).
 Audio tracks are Lampa voiceovers: selecting one destroys the video element,
-opens a VOD session with the new audio index, restores the previous position
-and re-applies the selected subtitle. Closing the player stops the Lampa
-player, not the whole app.
+opens a VOD session with the new audio index and the current quality width,
+restores the previous position and re-applies the selected subtitle. Closing
+the player stops the Lampa player, not the whole app.
 
 Subtitles:
 
@@ -619,9 +637,11 @@ legacy copy/encode windows described below; the plugin does not open it.
 
 ### VOD HLS transcoding
 
-* `GET /hls/prepare?vod=1&type=&name=&audio=` creates or reuses a
+* `GET /hls/prepare?vod=1&type=&name=&audio=&width=` creates or reuses a
   full-duration session and returns `key`, `duration`, `segment`,
-  `audio_index`, `mode`, `audio`, `subtitles` and probe metadata.
+  `audio_index`, `mode`, `width`, `audio`, `subtitles` and probe metadata.
+  `width` selects an encode width (quality switching); it is clamped to the
+  source width.
 * `GET /hls/index.m3u8?key=&token=` returns a VOD playlist that lists every
   fragment up front with `#EXT-X-ENDLIST`, so hls.js knows the real duration
   and can seek anywhere immediately.

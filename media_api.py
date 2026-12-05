@@ -3141,6 +3141,7 @@ def media_compatibility(path):
         "ok": True,
         "compatible": True,
         "transcode_available": bool(os.path.exists(FFMPEG) and os.path.exists(FFPROBE)),
+        "transcode_width": TRANSCODE_WIDTH,
         "reasons": [],
         "video": info.get("video"),
         "audio": info.get("audio") or [],
@@ -3186,8 +3187,25 @@ def _pick_audio_index(info):
     return audio[0].get("index")
 
 
-def _hls_profile():
-    return "h264-%d-crf%d-aac" % (TRANSCODE_WIDTH, TRANSCODE_CRF)
+def _encode_settings(width):
+    """Pick x264 settings for an output width.
+
+    Low-resolution sources are cheap to encode, so use a slower preset and a
+    lower CRF: re-encoding a 400p AVI with ultrafast CRF 24 visibly softens it.
+    Big frames keep the fast preset because the host has no GPU.
+    """
+    width = int(width or TRANSCODE_WIDTH)
+    if width <= 900:
+        return "veryfast", min(TRANSCODE_CRF, 20)
+    if width <= 1280:
+        return "veryfast", min(TRANSCODE_CRF, 22)
+    return "ultrafast", TRANSCODE_CRF
+
+
+def _hls_profile(width=None):
+    width = int(width or TRANSCODE_WIDTH)
+    preset, crf = _encode_settings(width)
+    return "h264-%d-%s-crf%d-aac" % (width, preset, crf)
 
 
 def _copy_profile():
@@ -3231,13 +3249,14 @@ def _query_mode(query):
     return "copy" if str(value).lower() in ("1", "true", "yes", "on") else "encode"
 
 
-def hls_key(path, audio_index=None, mode="encode", start=0.0, vod=False):
+def hls_key(path, audio_index=None, mode="encode", start=0.0, vod=False, width=None):
     size, mtime = _file_stamp(path)
+    profile = _copy_profile() if mode == "copy" else _hls_profile(width)
     raw = "%s|%d|%d|%s|%s|%s|%.3f|%s" % (
         Path(path).resolve(),
         size,
         mtime,
-        _mode_profile(mode),
+        profile,
         audio_index,
         TRANSCODE_SEGMENT,
         float(start or 0.0),
@@ -3361,7 +3380,7 @@ def _keyframe_before(path, moment):
     return max(before) if before else 0.0
 
 
-def _hls_meta(path, info=None, audio_index=None, mode="encode", start=0.0):
+def _hls_meta(path, info=None, audio_index=None, mode="encode", start=0.0, width=None):
     """Build (but do not start) the description of one transcode session."""
     path = Path(path)
     info = info or probe_media(path)
@@ -3389,17 +3408,21 @@ def _hls_meta(path, info=None, audio_index=None, mode="encode", start=0.0):
     base = max(0.0, float(base))
     video = info.get("video") or {}
     source_width = int(video.get("width") or 0)
-    width = min(TRANSCODE_WIDTH, source_width) if source_width else TRANSCODE_WIDTH
+    target = int(width or TRANSCODE_WIDTH)
+    width = min(target, source_width) if source_width else target
     width -= width % 2
     width = max(160, width)
     window = HLS_COPY_WINDOW if mode == "copy" else HLS_ENCODE_WINDOW
     if duration > 0:
         window = min(window, max(10.0, duration - base))
     window = max(10.0, float(window))
+    preset, crf = _encode_settings(width)
     meta = {
         "key": "",
         "source": str(path),
         "width": width,
+        "preset": preset,
+        "crf": crf,
         "duration": duration,
         "segment": segment,
         "audio_index": audio_index,
@@ -3410,7 +3433,7 @@ def _hls_meta(path, info=None, audio_index=None, mode="encode", start=0.0):
         "video": video,
         "audio": info.get("audio") or [],
     }
-    meta["key"] = hls_key(path, audio_index, mode, base)
+    meta["key"] = hls_key(path, audio_index, mode, base, width=width)
     return meta
 
 
@@ -3539,8 +3562,9 @@ def _start_hls_job(path, key, meta):
         command += [
             "-vf", "scale=%d:-2:flags=fast_bilinear,format=yuv420p"
             % int(meta.get("width") or TRANSCODE_WIDTH),
-            "-c:v", "libx264", "-preset", "ultrafast",
-            "-crf", str(TRANSCODE_CRF),
+            "-c:v", "libx264",
+            "-preset", str(meta.get("preset") or "ultrafast"),
+            "-crf", str(meta.get("crf") or TRANSCODE_CRF),
             "-g", str(keyframe), "-keyint_min", str(keyframe),
             "-sc_threshold", "0",
             "-force_key_frames", "expr:gte(t,n_forced*%d)" % segment,
@@ -3597,7 +3621,7 @@ def _start_hls_job(path, key, meta):
     return key
 
 
-def _hls_vod_meta(path, info=None, audio_index=None):
+def _hls_vod_meta(path, info=None, audio_index=None, width=None):
     """Describe a full-duration on-demand session for Lampa's own player."""
     path = Path(path)
     info = info or probe_media(path)
@@ -3610,13 +3634,17 @@ def _hls_vod_meta(path, info=None, audio_index=None):
     segment = max(1, int(TRANSCODE_SEGMENT))
     video = info.get("video") or {}
     source_width = int(video.get("width") or 0)
-    width = min(TRANSCODE_WIDTH, source_width) if source_width else TRANSCODE_WIDTH
+    target = int(width or TRANSCODE_WIDTH)
+    width = min(target, source_width) if source_width else target
     width -= width % 2
     width = max(160, width)
+    preset, crf = _encode_settings(width)
     meta = {
         "key": "",
         "source": str(path),
         "width": width,
+        "preset": preset,
+        "crf": crf,
         "duration": duration,
         "segment": segment,
         "audio_index": audio_index,
@@ -3629,7 +3657,7 @@ def _hls_vod_meta(path, info=None, audio_index=None):
         "subtitles": info.get("subtitles") or [],
         "vod": True,
     }
-    meta["key"] = hls_key(path, audio_index, "encode", 0.0, vod=True)
+    meta["key"] = hls_key(path, audio_index, "encode", 0.0, vod=True, width=width)
     return meta
 
 
@@ -3705,8 +3733,9 @@ def _start_vod_job(path, key, meta, start_index):
     command += [
         "-vf", "scale=%d:-2:flags=fast_bilinear,format=yuv420p"
         % int(meta.get("width") or TRANSCODE_WIDTH),
-        "-c:v", "libx264", "-preset", "ultrafast",
-        "-crf", str(TRANSCODE_CRF),
+        "-c:v", "libx264",
+        "-preset", str(meta.get("preset") or "ultrafast"),
+        "-crf", str(meta.get("crf") or TRANSCODE_CRF),
         "-g", str(keyframe), "-keyint_min", str(keyframe),
         "-sc_threshold", "0",
         "-force_key_frames", "expr:gte(t,n_forced*%d)" % segment,
@@ -3837,10 +3866,10 @@ def ensure_vod_segment(key, index):
     return None
 
 
-def ensure_hls_vod_job(path, audio_index=None):
+def ensure_hls_vod_job(path, audio_index=None, width=None):
     """Return (key, meta) for the full-duration VOD session."""
     path = Path(path)
-    meta = _hls_vod_meta(path, None, audio_index)
+    meta = _hls_vod_meta(path, None, audio_index, width)
     key = meta["key"]
     directory = _hls_dir(key)
     directory.mkdir(parents=True, exist_ok=True)
@@ -3906,10 +3935,10 @@ def _stop_hls_job(key):
         pass
 
 
-def ensure_hls_job(path, audio_index=None, mode="encode", start=0.0):
+def ensure_hls_job(path, audio_index=None, mode="encode", start=0.0, width=None):
     """Return (key, meta) and make sure a job for that seek window runs."""
     path = Path(path)
-    meta = _hls_meta(path, None, audio_index, mode, start)
+    meta = _hls_meta(path, None, audio_index, mode, start, width)
     key = meta["key"]
     with _hls_lock:
         directory = _hls_dir(key)
@@ -5007,9 +5036,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not target.is_file() or target.suffix.lower() not in VIDEO_EXT:
                     raise ValueError("not a video file")
                 vod = (query.get("vod") or ["0"])[0].lower() in ("1", "true", "yes", "on")
+                width = _query_int(query, "width")
                 if vod:
                     key, meta = ensure_hls_vod_job(
-                        target, _query_int(query, "audio")
+                        target, _query_int(query, "audio"), width
                     )
                 else:
                     key, meta = ensure_hls_job(
@@ -5017,6 +5047,7 @@ class Handler(BaseHTTPRequestHandler):
                         _query_int(query, "audio"),
                         _query_mode(query),
                         _query_float(query, "start"),
+                        width,
                     )
             except Exception as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)[:300]})
@@ -5062,7 +5093,7 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     if vod:
                         key, meta = ensure_hls_vod_job(
-                            target, _query_int(query, "audio")
+                            target, _query_int(query, "audio"), _query_int(query, "width")
                         )
                     else:
                         key, meta = ensure_hls_job(
@@ -5070,12 +5101,17 @@ class Handler(BaseHTTPRequestHandler):
                             _query_int(query, "audio"),
                             _query_mode(query),
                             _query_float(query, "start"),
+                            _query_int(query, "width"),
                         )
                 if meta.get("vod"):
                     # The VOD playlist is complete before the first fragment
                     # exists; hls.js asks for init and then for the fragment
                     # it needs, so no window wait is necessary here.
-                    ensure_hls_vod_job(meta.get("source"), meta.get("audio_index"))
+                    ensure_hls_vod_job(
+                        meta.get("source"),
+                        meta.get("audio_index"),
+                        meta.get("width"),
+                    )
                 else:
                     # Give ffmpeg a moment to write the first fragment.  The
                     # segment endpoint also waits, but having it ready here

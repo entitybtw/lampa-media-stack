@@ -3022,8 +3022,20 @@
     audioIndex: null,
     audio: [],
     subtitles: [],
+    sidecars: [],
+    voiceovers: null,
+    quality: null,
+    direct: false,
+    originalDirect: false,
+    width: null,
+    sourceWidth: 0,
+    sourceHeight: 0,
+    maxWidth: 0,
     switching: false
   };
+  // Kept in sync with MEDIA_TRANSCODE_WIDTH on the server; /probe also
+  // reports the real value, this is only a fallback.
+  var LOCAL_MAX_WIDTH = 1280;
 
   function localStreamUrl(kind, rel, token) {
     return API_BASE + '/stream?type=' + encodeURIComponent(kind) +
@@ -3141,12 +3153,24 @@
           var original = value;
           onEnter = function (item) {
             var data = (item && item.data) || episode;
+            var active = null;
+            try { active = Lampa.Activity.active(); } catch (e) {}
             state.localEpisode = {
               season: Number(data.season_number || episode.season_number) || 1,
               episode: Number(data.episode_number || episode.episode_number) || 1,
               name: data.name || episode.name || ''
             };
             state.localEpisodeCard = card;
+            // A local episode row plays its own file straight away; the
+            // torrent/Shots source picker must not appear for these rows.
+            if (active && active.local_episodes) {
+              playLocalEpisode(
+                card,
+                state.localEpisode.season,
+                state.localEpisode.episode
+              );
+              return;
+            }
             return original.apply(this, arguments);
           };
         }
@@ -3478,29 +3502,78 @@
     });
   }
 
+  function localCurrentTime() {
+    try {
+      var video = Lampa.PlayerVideo.video();
+      return video ? (video.currentTime || 0) : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  function localSelectedSub() {
+    try {
+      var video = Lampa.PlayerVideo.video();
+      var subs = video && video.customSubs;
+      for (var i = 0; subs && i < subs.length; i++) {
+        if (subs[i] && subs[i].selected && Number(subs[i].index) >= 0) {
+          return Number(subs[i].index);
+        }
+      }
+    } catch (e) {}
+    return -1;
+  }
+
+  function localSelectSub(index) {
+    try {
+      var video = Lampa.PlayerVideo.video();
+      var subs = video && video.customSubs;
+      for (var i = 0; subs && i < subs.length; i++) {
+        if (Number(subs[i].index) === Number(index)) {
+          subs[i].mode = 'showing';
+          subs[i].selected = true;
+          return true;
+        }
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  // Re-applies the position and the selected subtitle after a quality or
+  // audio switch recreates the video element.
+  function localRestoreAfterReload(time, selectedSub) {
+    var done = false;
+    function handler() { restore(); }
+    function restore() {
+      if (done) return;
+      done = true;
+      try { Lampa.PlayerVideo.listener.remove('loadeddata', handler); } catch (e) {}
+      try { if (time > 1) Lampa.PlayerVideo.to(time); } catch (e) {}
+      try {
+        if (localPlayback.subtitles && localPlayback.subtitles.length) {
+          Lampa.Player.subtitles(localPlayback.subtitles);
+          if (selectedSub >= 0) localSelectSub(selectedSub);
+        }
+      } catch (e) {}
+    }
+    try { Lampa.PlayerVideo.listener.follow('loadeddata', handler); } catch (e) {}
+    setTimeout(restore, 15000);
+  }
+
   function switchLocalAudio(index) {
     if (localPlayback.switching) return;
     if (Number(index) === Number(localPlayback.audioIndex)) return;
     localPlayback.switching = true;
-    var time = 0;
-    var selectedSub = -1;
-    try {
-      var video = Lampa.PlayerVideo.video();
-      if (video) time = video.currentTime || 0;
-      var subs = video && video.customSubs;
-      for (var i = 0; subs && i < subs.length; i++) {
-        if (subs[i] && subs[i].selected && Number(subs[i].index) >= 0) {
-          selectedSub = Number(subs[i].index);
-          break;
-        }
-      }
-    } catch (e) {}
+    var time = localCurrentTime();
+    var selectedSub = localSelectedSub();
     var kind = localPlayback.kind;
     var rel = localPlayback.rel;
     var token = localPlayback.token;
+    var query = '/hls/prepare?vod=1&type=' + encodeURIComponent(kind) +
+      '&name=' + encodeURIComponent(rel) + '&audio=' + encodeURIComponent(index);
+    if (localPlayback.width) query += '&width=' + encodeURIComponent(localPlayback.width);
     getApi(
-      '/hls/prepare?vod=1&type=' + encodeURIComponent(kind) +
-        '&name=' + encodeURIComponent(rel) + '&audio=' + encodeURIComponent(index),
+      query,
       token,
       function (err, prep) {
         localPlayback.switching = false;
@@ -3510,161 +3583,376 @@
         }
         localPlayback.audioIndex = Number(index);
         localPlayback.url = localHlsUrl(prep.key, token);
+        localPlayback.audio = (prep && prep.audio) || localPlayback.audio;
         var data = Lampa.Player.playdata();
         if (data) data.url = localPlayback.url;
         try { Lampa.Player.subtitles([]); } catch (e) {}
         try { Lampa.PlayerVideo.destroy(true); } catch (e) {}
-        var applied = false;
-        Lampa.PlayerVideo.listener.follow('loadeddata', function () {
-          if (applied) return;
-          applied = true;
-          try { Lampa.PlayerVideo.to(time); } catch (e) {}
-          try {
-            if (localPlayback.subtitles && localPlayback.subtitles.length) {
-              Lampa.Player.subtitles(localPlayback.subtitles);
-              if (selectedSub >= 0) {
-                var fresh = Lampa.PlayerVideo.video();
-                var freshSubs = fresh && fresh.customSubs;
-                for (var j = 0; freshSubs && j < freshSubs.length; j++) {
-                  if (Number(freshSubs[j].index) === selectedSub) {
-                    freshSubs[j].mode = 'showing';
-                    freshSubs[j].selected = true;
-                    break;
-                  }
-                }
-              }
-            }
-          } catch (e) {}
-        });
+        localRestoreAfterReload(time, selectedSub);
         Lampa.PlayerVideo.url(localPlayback.url, true);
       },
       30000
     );
   }
 
-  function startLocalLampa(options) {
-    var subtitles = buildLocalSubtitles(
-      options.kind,
-      options.rel,
-      options.token,
-      options.sidecars || [],
-      options.embedded || []
-    );
-    var audio = options.audio || [];
-    var voiceovers = buildLocalVoiceovers(audio, options.audioIndex);
-    localPlayback.kind = options.kind;
-    localPlayback.rel = options.rel;
-    localPlayback.token = options.token;
-    localPlayback.url = options.url;
-    localPlayback.audioIndex = options.audioIndex;
-    localPlayback.audio = audio;
-    localPlayback.subtitles = subtitles;
-    localPlayback.switching = false;
+  function localHeightLabel(width, sourceWidth, sourceHeight) {
+    if (!width || !sourceWidth || !sourceHeight) return '';
+    var height = Math.round(width * sourceHeight / sourceWidth);
+    height = Math.max(120, Math.round(height / 10) * 10);
+    return height + 'p';
+  }
 
+  // Build the quality list from the real source size.  The original file is
+  // always the top entry (copy for browser-friendly files, the widest encode
+  // otherwise); lower entries are cheaper encodes for weak hardware.
+  function localQualityPlan(source) {
+    var plan = [];
+    var sourceWidth = Number(source.sourceWidth) || 0;
+    var sourceHeight = Number(source.sourceHeight) || 0;
+    var maxWidth = Number(source.maxWidth) || (sourceWidth ? Math.min(LOCAL_MAX_WIDTH, sourceWidth) : 0);
+    // The plan describes the file, not the quality that is playing right now:
+    // switching to 360p must not hide the original 400p entry.
+    var originalDirect = source.originalDirect !== undefined
+      ? Boolean(source.originalDirect)
+      : Boolean(source.direct);
+    if (originalDirect) {
+      var directLabel = localHeightLabel(sourceWidth, sourceWidth, sourceHeight) || 'Оригинал';
+      plan.push({ label: directLabel, direct: true });
+    }
+    if (maxWidth) {
+      var baseLabel = localHeightLabel(maxWidth, sourceWidth, sourceHeight) || (maxWidth + 'p');
+      var exists = false;
+      for (var i = 0; i < plan.length; i++) {
+        if (plan[i].label === baseLabel) exists = true;
+      }
+      if (!exists) plan.push({ label: baseLabel, width: maxWidth, direct: false });
+    }
+    [960, 640, 480].forEach(function (width) {
+      if (sourceWidth) width = Math.min(width, sourceWidth);
+      if (width < 240 || width >= maxWidth) return;
+      var label = localHeightLabel(width, sourceWidth, sourceHeight);
+      if (!label) return;
+      for (var j = 0; j < plan.length; j++) {
+        if (plan[j].label === label) return;
+      }
+      plan.push({ label: label, width: width, direct: false });
+    });
+    return plan.slice(0, 4);
+  }
+
+  function buildLocalQuality(source) {
+    var plan = localQualityPlan(source);
+    if (plan.length < 2) return null;
+    var quality = {};
+    plan.forEach(function (option) {
+      var entry = {
+        label: option.direct ? 'оригинал' : option.label,
+        call: function (instance, callback) {
+          switchLocalQuality(option, callback);
+        }
+      };
+      var selected = option.direct
+        ? source.direct
+        : (!source.direct && Number(option.width) === Number(source.width));
+      if (selected) entry.url = source.url;
+      quality[option.label] = entry;
+    });
+    return quality;
+  }
+
+  function switchLocalQuality(option, callback) {
+    if (localPlayback.switching) {
+      callback(localPlayback.url);
+      return;
+    }
+    localPlayback.switching = true;
+    var time = localCurrentTime();
+    var selectedSub = localSelectedSub();
+    var kind = localPlayback.kind;
+    var rel = localPlayback.rel;
+    var token = localPlayback.token;
+    resolveLocalSource(kind, rel, token, {
+      width: option.direct ? null : option.width,
+      direct: option.direct === true,
+      forceEncode: option.direct !== true,
+      audioIndex: localPlayback.audioIndex,
+      sidecars: localPlayback.sidecars || []
+    }, function (err, source) {
+      localPlayback.switching = false;
+      if (err) {
+        toast('Не удалось переключить качество: ' + (err.message || 'ошибка'), 5000);
+        callback(localPlayback.url);
+        return;
+      }
+      applyLocalPlaybackSource(source);
+      var data = Lampa.Player.playdata();
+      if (data) {
+        data.url = source.url;
+        data.quality = localPlayback.quality || undefined;
+        data.voiceovers = localPlayback.voiceovers || undefined;
+        data.subtitles = localPlayback.subtitles;
+        try {
+          var list = Lampa.PlayerPlaylist.get();
+          for (var i = 0; i < list.length; i++) {
+            if (Number(list[i].season) === Number(data.season) &&
+                Number(list[i].episode) === Number(data.episode)) {
+              list[i].url = source.url;
+              list[i].quality = localPlayback.quality || undefined;
+              break;
+            }
+          }
+        } catch (e) {}
+      }
+      localRestoreAfterReload(time, selectedSub);
+      callback(source.url);
+    });
+  }
+
+  function applyLocalPlaybackSource(source) {
+    localPlayback.kind = source.kind;
+    localPlayback.rel = source.rel;
+    localPlayback.token = source.token;
+    localPlayback.url = source.url;
+    localPlayback.audio = source.audio || [];
+    localPlayback.audioIndex = source.audioIndex;
+    localPlayback.subtitles = source.subtitles || [];
+    localPlayback.sidecars = source.sidecars || [];
+    localPlayback.direct = Boolean(source.direct);
+    localPlayback.originalDirect = source.originalDirect !== undefined
+      ? Boolean(source.originalDirect)
+      : Boolean(source.direct);
+    localPlayback.width = source.direct ? null : (Number(source.width) || null);
+    localPlayback.sourceWidth = Number(source.sourceWidth) || 0;
+    localPlayback.sourceHeight = Number(source.sourceHeight) || 0;
+    localPlayback.maxWidth = Number(source.maxWidth) || 0;
+    localPlayback.quality = buildLocalQuality(source);
+    localPlayback.voiceovers = buildLocalVoiceovers(source.audio, source.audioIndex);
+    source.quality = localPlayback.quality;
+    source.voiceovers = localPlayback.voiceovers;
+    return localPlayback.quality;
+  }
+
+  function applyLocalPlaylistSource(item, source) {
+    if (!item) return;
+    item.url = source.url;
+    item.audio = source.audio;
+    item.audioIndex = source.audioIndex;
+    item.subtitles = source.subtitles;
+    item.voiceovers = source.voiceovers || buildLocalVoiceovers(source.audio, source.audioIndex);
+    item.quality = source.quality || buildLocalQuality(source);
+    item.direct = source.direct;
+    item._localSource = source;
+  }
+
+  function buildLocalPlaylist(card, season, episodes) {
+    var items = [];
+    (episodes || []).forEach(function (episode) {
+      var local = episode && episode._local;
+      if (!local || !local.play_rel) return;
+      var number = Number(episode.episode_number) || 1;
+      var name = episode.name || ('Серия ' + number);
+      var img = episode.still_path ? Lampa.Api.img(episode.still_path) : localCardImage(card);
+      var item = {
+        title: number + ' / ' + name,
+        fname: name,
+        subtitle: 'Серия: ' + number,
+        card: card,
+        season: Number(season),
+        episode: number,
+        air_date: episode.air_date || '',
+        img: img,
+        thumbnail: img,
+        timeline: localTimeline(card, season, number, local.play_rel),
+        _localKind: 'series',
+        _localRel: local.play_rel,
+        _localSidecars: local.subtitles || []
+      };
+      item.url = function (done) {
+        prepareLocalPlaylistItem(item, done);
+      };
+      items.push(item);
+    });
+    return items;
+  }
+
+  function prepareLocalPlaylistItem(item, done) {
+    var token = getToken();
+    if (!token) {
+      ensureAuth(function () { prepareLocalPlaylistItem(item, done); });
+      return;
+    }
+    resolveLocalSource(item._localKind || 'series', item._localRel, token, {
+      sidecars: item._localSidecars || []
+    }, function (err, source) {
+      if (err || !source) {
+        toast('Не удалось подготовить серию: ' + ((err && err.message) || 'ошибка'), 6000);
+        // Do not leave Lampa waiting on a lazy URL forever.
+        if (localPlayback.url) item.url = localPlayback.url;
+        done();
+        return;
+      }
+      applyLocalPlaylistSource(item, source);
+      done();
+    });
+  }
+
+  function startLocalLampa(source, meta) {
+    meta = meta || {};
+    var quality = applyLocalPlaybackSource(source);
     var data = {
-      url: options.url,
-      title: options.title || options.fname || '',
-      fname: options.fname || options.title || '',
-      subtitle: options.subtitle || '',
-      air_date: options.air_date || '',
-      card: options.card || undefined,
-      img: options.img || undefined,
-      season: options.season || undefined,
-      episode: options.episode || undefined,
-      timeline: options.timeline || undefined,
-      subtitles: subtitles,
+      url: source.url,
+      title: meta.title || meta.fname || '',
+      fname: meta.fname || meta.title || '',
+      subtitle: meta.subtitle || '',
+      air_date: meta.air_date || '',
+      card: meta.card || undefined,
+      img: meta.img || undefined,
+      season: meta.season || undefined,
+      episode: meta.episode || undefined,
+      timeline: meta.timeline || undefined,
+      subtitles: localPlayback.subtitles,
       launch_player: 'inner',
       hls_manifest_timeout: 65000,
       hls_retry_timeout: 120000
     };
-    if (voiceovers) data.voiceovers = voiceovers;
+    if (localPlayback.voiceovers) data.voiceovers = localPlayback.voiceovers;
+    if (quality) data.quality = quality;
+    if (meta.playlist && meta.playlist.length > 1) {
+      data.playlist = meta.playlist;
+      applyLocalPlaylistSource(meta.playlistItem, source);
+    }
     hideEntryStatus();
     stopLampaPlayer();
     Lampa.Player.play(data);
-    warmLocalSubtitles(options.kind, options.rel, options.token, options.embedded || []);
+    warmLocalSubtitles(source.kind, source.rel, source.token, source.embedded || []);
   }
 
-  function prepareLocalHls(kind, rel, token, audioIndex, callback) {
+  function prepareLocalHls(kind, rel, token, audioIndex, width, callback) {
     var query = '/hls/prepare?vod=1&type=' + encodeURIComponent(kind) +
       '&name=' + encodeURIComponent(rel);
     if (audioIndex !== null && audioIndex !== undefined) {
       query += '&audio=' + encodeURIComponent(audioIndex);
     }
+    if (width) query += '&width=' + encodeURIComponent(width);
     getApi(query, token, function (err, prep) {
       if (err || !prep || !prep.key) {
-        hideEntryStatus();
-        toast('Не удалось подготовить видео: ' + ((err && err.message) || 'ошибка'), 6000);
+        callback(err || new Error('prepare failed'));
         return;
       }
-      callback(prep);
+      callback(null, prep);
     }, 30000);
   }
 
-  function localPrepareAndPlay(kind, rel, meta, token) {
-    meta = meta || {};
-    showEntryStatus('Готовлю видео…');
+  // Probe the file and decide whether it can be streamed as-is or needs the
+  // on-demand HLS encode.  `width` asks for a specific encode size (quality
+  // switch); `direct` forces the original file.
+  function resolveLocalSource(kind, rel, token, options, callback) {
+    options = options || {};
     getApi(
       '/probe?type=' + encodeURIComponent(kind) +
         '&name=' + encodeURIComponent(rel),
       token,
       function (err, probe) {
-        if (err) {
-          hideEntryStatus();
-          toast('Не удалось прочитать файл: ' + (err.message || 'ошибка'), 6000);
+        if (err || !probe || !probe.ok) {
+          callback(err || new Error('probe failed'));
           return;
         }
-        var audio = (probe && probe.audio) || [];
-        var embedded = (probe && probe.subtitles) || [];
-        var direct = Boolean(probe && probe.ok && probe.compatible && audio.length <= 1);
-        var timeline = localTimeline(meta.card, meta.season, meta.episode, rel);
-        if (direct) {
-          startLocalLampa({
+        var video = probe.video || {};
+        var sourceWidth = Number(video.width) || 0;
+        var sourceHeight = Number(video.height) || 0;
+        var audio = probe.audio || [];
+        var embedded = probe.subtitles || [];
+        var sidecars = options.sidecars || [];
+        var directPossible = Boolean(probe.compatible) && audio.length <= 1;
+        var wantDirect = Boolean(options.direct) ||
+          (!options.width && !options.forceEncode && directPossible);
+        if (options.forceEncode) wantDirect = false;
+        if (wantDirect && !directPossible) wantDirect = false;
+        var maxWidth = Math.min(
+          Number(probe.transcode_width) || LOCAL_MAX_WIDTH,
+          sourceWidth || LOCAL_MAX_WIDTH
+        );
+        maxWidth -= maxWidth % 2;
+        if (wantDirect) {
+          var directIndex = (options.audioIndex !== null && options.audioIndex !== undefined)
+            ? options.audioIndex
+            : (audio.length ? audio[0].index : null);
+          callback(null, {
             kind: kind,
             rel: rel,
             token: token,
+            direct: true,
+            originalDirect: true,
             url: localStreamUrl(kind, rel, token),
-            card: meta.card,
-            season: meta.season,
-            episode: meta.episode,
-            title: meta.title,
-            fname: meta.fname,
-            subtitle: meta.subtitle,
-            air_date: meta.air_date,
-            img: meta.img,
-            sidecars: meta.sidecars || [],
-            embedded: embedded,
             audio: audio,
-            audioIndex: audio.length ? audio[0].index : null,
-            timeline: timeline
+            audioIndex: directIndex,
+            embedded: embedded,
+            sidecars: sidecars,
+            subtitles: buildLocalSubtitles(kind, rel, token, sidecars, embedded),
+            width: null,
+            encodeWidth: sourceWidth,
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            maxWidth: maxWidth
           });
           return;
         }
-        var audioIndex = pickLocalAudio(audio);
-        prepareLocalHls(kind, rel, token, audioIndex, function (prep) {
-          startLocalLampa({
+        var audioIndex = (options.audioIndex !== null && options.audioIndex !== undefined)
+          ? options.audioIndex
+          : pickLocalAudio(audio);
+        var encodeWidth = Number(options.width) || maxWidth;
+        if (sourceWidth) encodeWidth = Math.min(encodeWidth, sourceWidth);
+        encodeWidth -= encodeWidth % 2;
+        prepareLocalHls(kind, rel, token, audioIndex, encodeWidth, function (err2, prep) {
+          if (err2 || !prep || !prep.key) {
+            callback(err2 || new Error('prepare failed'));
+            return;
+          }
+          var actualWidth = Number(prep.width) || encodeWidth;
+          callback(null, {
             kind: kind,
             rel: rel,
             token: token,
+            direct: false,
+            originalDirect: directPossible,
             url: localHlsUrl(prep.key, token),
-            card: meta.card,
-            season: meta.season,
-            episode: meta.episode,
-            title: meta.title,
-            fname: meta.fname,
-            subtitle: meta.subtitle,
-            air_date: meta.air_date,
-            img: meta.img,
-            sidecars: meta.sidecars || [],
-            embedded: (prep && prep.subtitles) || embedded,
             audio: (prep && prep.audio) || audio,
             audioIndex: prep && prep.audio_index !== undefined ? prep.audio_index : audioIndex,
-            timeline: timeline
+            embedded: (prep && prep.subtitles) || embedded,
+            sidecars: sidecars,
+            subtitles: buildLocalSubtitles(
+              kind, rel, token, sidecars, (prep && prep.subtitles) || embedded
+            ),
+            width: actualWidth,
+            encodeWidth: actualWidth,
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            maxWidth: maxWidth
           });
         });
       },
       30000
     );
   }
+
+  function localPrepareAndPlay(kind, rel, meta, token) {
+    meta = meta || {};
+    showEntryStatus('Готовлю видео…');
+    resolveLocalSource(kind, rel, token, {
+      sidecars: meta.sidecars || [],
+      audioIndex: meta.audioIndex !== undefined ? meta.audioIndex : null,
+      width: meta.width || null,
+      direct: meta.direct === true
+    }, function (err, source) {
+      hideEntryStatus();
+      if (err || !source) {
+        toast('Не удалось подготовить видео: ' + ((err && err.message) || 'ошибка'), 6000);
+        return;
+      }
+      startLocalLampa(source, meta);
+    });
+  }
+
 
   function localCardImage(card) {
     if (!card) return '';
@@ -3701,6 +3989,14 @@
       }
       var title = found.name || ('Серия ' + episode);
       var img = found.still_path ? Lampa.Api.img(found.still_path) : localCardImage(card);
+      var playlist = buildLocalPlaylist(card, season, seasonData.episodes);
+      var currentItem = null;
+      for (var p = 0; p < playlist.length; p++) {
+        if (Number(playlist[p].episode) === episode) {
+          currentItem = playlist[p];
+          break;
+        }
+      }
       localPrepareAndPlay('series', found._local.play_rel, {
         card: card,
         season: season,
@@ -3710,7 +4006,10 @@
         subtitle: 'Серия: ' + episode,
         air_date: found.air_date || '',
         img: img,
-        sidecars: found._local.subtitles || []
+        timeline: localTimeline(card, season, episode, found._local.play_rel),
+        sidecars: found._local.subtitles || [],
+        playlist: playlist,
+        playlistItem: currentItem
       }, token);
     });
   }
@@ -3736,6 +4035,7 @@
           fname: title,
           subtitle: (local && local.year) || '',
           img: localCardImage(card),
+          timeline: localTimeline(card, null, null, rel),
           sidecars: sidecars
         }, token);
       },
@@ -3804,6 +4104,7 @@
       component: 'episodes',
       card: card,
       season: season,
+      local_episodes: true,
       page: 1
     });
   }
@@ -3829,6 +4130,7 @@
         component: 'episodes',
         card: card,
         season: number,
+        local_episodes: true,
         page: 1
       });
       return;
@@ -3868,6 +4170,7 @@
           fname: local.title || card.title || '',
           subtitle: local.episode ? ('Серия: ' + local.episode) : '',
           img: localCardImage(card),
+          timeline: localTimeline(card, Number(local.season) || 1, Number(local.episode) || 1, local.play_rel),
           sidecars: local.subtitles || []
         }, token);
         return;
