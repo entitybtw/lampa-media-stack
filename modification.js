@@ -2393,10 +2393,13 @@
 
   var LIBRARY_COMPONENT = 'media_library';
   var BROWSE_COMPONENT = 'media_library_browse';
+  var LOCAL_FULL_SOURCE = 'media_local';
   var libraryReload = null;
   var browseReload = null;
   var browseNavigate = null;
   var browseRequest = null;
+  var librarySectionsCache = { movies: [], series: [] };
+  var localFullBound = false;
 
   function refreshLibrary() {
     if (typeof libraryReload === 'function') {
@@ -2879,6 +2882,11 @@
     var playable = Boolean(item.play_rel || item.kind === 'video');
     var actions = [];
 
+    actions.push({
+      title: 'Открыть карточку',
+      subtitle: 'Описание, файлы и запуск',
+      action: 'full'
+    });
     if (item.is_dir) {
       actions.push({
         title: 'Открыть содержимое',
@@ -2944,6 +2952,10 @@
       actions,
       function (choice) {
         if (!choice) return;
+        if (choice.action === 'full') {
+          openLibraryFull(kind, item);
+          return;
+        }
         if (choice.action === 'browse') {
           openLibraryBrowse(kind, item);
           return;
@@ -3178,16 +3190,16 @@
         try { scroll.update($(this)); } catch (e) {}
       });
       row.on('hover:enter', function () {
-        if (item.is_dir) openLibraryBrowse(kind, item);
-        else playLibraryItem(kind, item, getToken());
+        if (kind === 'series' && item.is_dir) openLibraryBrowse(kind, item);
+        else openLibraryFull(kind, item);
       });
       row.on('hover:long', function () {
         openLibraryActions(kind, item);
       });
       row.on('click', function (event) {
         event.preventDefault();
-        if (item.is_dir) openLibraryBrowse(kind, item);
-        else playLibraryItem(kind, item, getToken());
+        if (kind === 'series' && item.is_dir) openLibraryBrowse(kind, item);
+        else openLibraryFull(kind, item);
       });
       row.on('contextmenu', function (event) {
         event.preventDefault();
@@ -3273,6 +3285,7 @@
           return;
         }
         sections = (data && data.sections) || { movies: [], series: [] };
+        librarySectionsCache = sections;
         renderList();
       });
     }
@@ -3353,6 +3366,192 @@
       try { scroll.destroy(); } catch (e) {}
       html.remove();
     };
+  }
+
+  function libraryEscape(text) {
+    return String(text == null ? '' : text)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function libraryHash(text) {
+    var hash = 5381;
+    text = String(text || '');
+    for (var i = 0; i < text.length; i++) {
+      hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0;
+    }
+    return (hash >>> 0).toString(36);
+  }
+
+  function libraryLocalCard(kind, item) {
+    item = item || {};
+    var isSeries = kind === 'series';
+    var title = String(item.title || item.name || '').trim();
+    if (!title) title = 'Без названия';
+    var year = String(item.year || '').trim();
+    var lines = ['Локальная медиатека'];
+    if (item.videos) {
+      lines.push('Файлов: ' + item.videos);
+    }
+    if (item.size) {
+      lines.push('Размер: ' + mediaBytes(item.size));
+    }
+    if (item.rel) {
+      lines.push('Путь: ' + item.rel);
+    }
+    var card = {
+      id: 'local-' + kind + '-' + libraryHash(kind + ':' + (item.rel || item.name || title)),
+      source: LOCAL_FULL_SOURCE,
+      media_type: isSeries ? 'tv' : 'movie',
+      title: title,
+      original_title: title,
+      tagline: 'Локальная медиатека',
+      overview: lines.map(libraryEscape).join('<br>'),
+      genres: [],
+      production_companies: [],
+      production_countries: [],
+      keywords: { results: [] },
+      runtime: 0,
+      vote_average: 0,
+      number_of_seasons: 0,
+      number_of_episodes: 0,
+      seasons: [],
+      _local: {
+        kind: kind,
+        rel: item.rel || '',
+        play_rel: item.play_rel || (item.kind === 'video' ? item.rel : ''),
+        is_dir: Boolean(item.is_dir),
+        name: item.name || title,
+        title: title,
+        year: year,
+        season: item.season || 0,
+        episode: item.episode || 0,
+        subtitles: item.subtitles || []
+      }
+    };
+    if (isSeries) {
+      card.name = title;
+      card.original_name = title;
+      if (year) card.first_air_date = year + '-01-01';
+    } else if (year) {
+      card.release_date = year + '-01-01';
+    }
+    return card;
+  }
+
+  function registerLocalFullSource() {
+    if (!window.Lampa || !Lampa.Api || !Lampa.Api.sources) return false;
+    if (Lampa.Api.sources[LOCAL_FULL_SOURCE]) return true;
+    try {
+      Lampa.Api.sources[LOCAL_FULL_SOURCE] = {
+        full: function (params, oncomplete, onerror) {
+          var card = params && params.card;
+          if (!card || !card._local) {
+            if (onerror) onerror();
+            return;
+          }
+          var recomend = [];
+          try {
+            var pool = librarySectionsCache[card._local.kind] || [];
+            for (var i = 0; i < pool.length && recomend.length < 10; i++) {
+              var candidate = pool[i];
+              if (!candidate || candidate.rel === card._local.rel) continue;
+              recomend.push(libraryLocalCard(card._local.kind, candidate));
+            }
+          } catch (e) {}
+          var data = {
+            movie: card,
+            persons: { cast: [], crew: [] },
+            discuss: { result: [] },
+            recomend: { results: recomend },
+            simular: { results: [] },
+            videos: { results: [] },
+            reactions: { result: [] },
+            metadata: {},
+            episodes: null
+          };
+          // Never wait on a network request here: a local card must open
+          // immediately, even when the box is offline.
+          setTimeout(function () {
+            if (oncomplete) oncomplete(data);
+          }, 0);
+        }
+      };
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function playLocalCard(card) {
+    var local = card && card._local;
+    if (!local) return;
+    var token = getToken();
+    if (!token) {
+      ensureAuth(function () { playLocalCard(card); });
+      return;
+    }
+    if (local.play_rel) {
+      playLibraryItem(local.kind, {
+        kind: 'video',
+        rel: local.play_rel,
+        title: local.title,
+        year: local.year,
+        season: local.season,
+        episode: local.episode,
+        subtitles: local.subtitles || []
+      }, token);
+      return;
+    }
+    openLibraryBrowse(local.kind, {
+      rel: local.rel,
+      name: local.name || local.title
+    });
+  }
+
+  function bindLocalFullCard() {
+    if (localFullBound || !window.Lampa || !Lampa.Listener) return;
+    localFullBound = true;
+    Lampa.Listener.follow('full', function (event) {
+      if (!event || event.type !== 'complite') return;
+      var card = event.data && event.data.movie;
+      if (!card || card.source !== LOCAL_FULL_SOURCE || !card._local) return;
+      var body = event.body || $(document);
+      body.find('.button--local-play').remove();
+      var button = $(
+        '<div class="full-start__button selector button--local-play">' +
+          '<svg><use xlink:href="#sprite-play"></use></svg>' +
+          '<span>Смотреть локально</span>' +
+        '</div>'
+      );
+      button.on('hover:enter', function () { playLocalCard(card); });
+      // A local card must have exactly one source.  Otherwise Lampa opens the
+      // source picker (torrent parser, external plugins) instead of playing.
+      body.find('.buttons--container > .full-start__button').not('.button--local-play').addClass('hide');
+      body.find('.buttons--container').append(button);
+    });
+  }
+
+  function openLibraryFull(kind, item) {
+    if (!window.Lampa || !Lampa.Activity) return;
+    if (!registerLocalFullSource()) {
+      if (item && item.is_dir) openLibraryBrowse(kind, item);
+      else playLibraryItem(kind, item, getToken());
+      return;
+    }
+    var card = libraryLocalCard(kind, item);
+    Lampa.Activity.push({
+      url: '',
+      title: card.title,
+      component: 'full',
+      method: card.media_type === 'tv' ? 'tv' : 'movie',
+      id: card.id,
+      card: card,
+      source: LOCAL_FULL_SOURCE,
+      page: 1
+    });
   }
 
   function openLibraryBrowse(kind, item) {
@@ -3501,7 +3700,7 @@
       });
       row.on('hover:enter', function () {
         if (item.is_dir) navigate(item.rel);
-        else playLibraryItem(kind, item, getToken());
+        else openLibraryFull(kind, item);
       });
       row.on('hover:long', function () {
         openLibraryActions(kind, item);
@@ -3509,7 +3708,7 @@
       row.on('click', function (event) {
         event.preventDefault();
         if (item.is_dir) navigate(item.rel);
-        else playLibraryItem(kind, item, getToken());
+        else openLibraryFull(kind, item);
       });
       row.on('contextmenu', function (event) {
         event.preventDefault();
@@ -3746,6 +3945,7 @@
   function installDownloads() {
     registerDownloadsComponent();
     registerLibraryComponent();
+    registerLocalFullSource();
     if (window.appready) addDownloadsMenu();
     try {
       Lampa.Listener.follow('app', function (event) {
@@ -4805,11 +5005,15 @@
     patchParser();
     patchTorserverParse();
     enableTranscoding();
+    bindLocalFullCard();
 
     Lampa.Listener.follow('full', function (event) {
       if (!event || event.type !== 'complite') return;
       var card = event.data && event.data.movie;
       if (!card) return;
+      // Local library cards are rendered from disk only.  Do not start the
+      // online torrent parser for them: that was what made the card hang.
+      if (card.source === LOCAL_FULL_SOURCE) return;
       // Keep the full component card separate: torrent/file elements often
       // carry a trimmed card that would otherwise erase seasons and
       // original_language needed by the whole-series search.
