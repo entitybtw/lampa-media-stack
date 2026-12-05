@@ -3520,7 +3520,11 @@ def _wait_for_segment(key, index, timeout=22.0):
             break
         time.sleep(0.25)
     try:
-        if segment.is_file() and _segment_is_listed(key, name):
+        if (
+            segment.is_file()
+            and segment.stat().st_size > 1024
+            and _segment_is_listed(key, name)
+        ):
             return segment
     except OSError:
         pass
