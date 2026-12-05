@@ -378,7 +378,12 @@ TORRSERVER_BASE=http://127.0.0.1:8090
 ```
 
 `JACKETT_PUBLIC` должен быть доступен из контейнера TorrServer. **Не**
-указывайте там `127.0.0.1`.
+указывайте там `127.0.0.1`. Если переменная не задана (или всё ещё содержит
+`YOUR_LAN_IP`), сервис сам определяет LAN-адрес хоста и использует
+`http://<lan-ip>:9117`. При неверном адресе TorrServer не может скачать
+`.torrent`, и Lampa показывает «Не удалось получить HASH, попробуйте
+перезагрузить TorrServer»; фактическое значение видно в `/health` в поле
+`jackett_public`.
 
 Запуск:
 
@@ -491,7 +496,7 @@ cat /opt/media/api/tracker-warm.json
 | `MEDIA_API_PORT` | `8099` | Порт прослушивания |
 | `QBT_BASE` | `http://127.0.0.1:8080` | qBittorrent WebUI |
 | `JACKETT_BASE` | `http://127.0.0.1:9117` | Jackett API (со стороны сервера) |
-| `JACKETT_PUBLIC` | `http://YOUR_LAN_IP:9117` | Адрес для TorrServer/Lampa |
+| `JACKETT_PUBLIC` | авто: `http://<lan-ip>:9117` | Адрес для TorrServer/Lampa |
 | `TORRSERVER_BASE` | `http://127.0.0.1:8090` | TorrServer API |
 | `TORZNAB_TIMEOUT` | `9` | Таймаут одного индекса, секунды |
 | `TORZNAB_WORKERS` | `6` | Параллельные воркеры |

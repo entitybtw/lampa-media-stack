@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -52,11 +53,47 @@ MAX_BODY = 512 * 1024
 # and returns whatever answered before the deadline, which keeps a one-click
 # search inside Lampa's parse timeout even when one tracker is slow.
 JACKETT_BASE = os.environ.get("JACKETT_BASE", "http://127.0.0.1:9117")
+
+
+def _detect_lan_ip():
+    """Best-effort LAN address that the TorrServer container can reach.
+
+    TorrServer runs in its own container, so ``127.0.0.1`` is useless there.
+    A UDP ``connect`` only selects the outbound interface and sends no
+    packets; it works even when the box has no internet access as long as a
+    default route exists.
+    """
+    for target in ("8.8.8.8", "1.1.1.1"):
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.connect((target, 80))
+                address = sock.getsockname()[0]
+            finally:
+                sock.close()
+            if address and not address.startswith("127."):
+                return address
+        except OSError:
+            continue
+    try:
+        address = socket.gethostbyname(socket.gethostname())
+        if address and not address.startswith("127."):
+            return address
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
 # Jackett builds .torrent download links from the Host header it was queried
 # with, so every item came back as http://127.0.0.1:9117/dl/... which the
 # TorrServer container cannot reach.  Rewrite them to an address both the
-# containers and the LAN can use.
-JACKETT_PUBLIC = os.environ.get("JACKETT_PUBLIC", "http://YOUR_LAN_IP:9117").rstrip("/")
+# containers and the LAN can use.  Never leave the placeholder in a link:
+# TorrServer follows it and fails with "no such host", which Lampa reports as
+# "Не удалось получить HASH".
+JACKETT_PUBLIC = (os.environ.get("JACKETT_PUBLIC") or "").strip()
+if not JACKETT_PUBLIC or "YOUR_LAN_IP" in JACKETT_PUBLIC:
+    JACKETT_PUBLIC = "http://%s:9117" % _detect_lan_ip()
+JACKETT_PUBLIC = JACKETT_PUBLIC.rstrip("/")
 JACKETT_DIR = BASE / "jackett" / "config" / "Jackett"
 JACKETT_INDEXERS = JACKETT_DIR / "Indexers"
 JACKETT_CONFIG = JACKETT_DIR / "ServerConfig.json"

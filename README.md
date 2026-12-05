@@ -370,7 +370,11 @@ TORRSERVER_BASE=http://127.0.0.1:8090
 ```
 
 `JACKETT_PUBLIC` must be reachable from the TorrServer container. Do **not**
-use `127.0.0.1` there.
+use `127.0.0.1` there. If it is unset (or still contains `YOUR_LAN_IP`), the
+service auto-detects the host's LAN address and uses
+`http://<lan-ip>:9117`. If the link is wrong, TorrServer cannot fetch the
+`.torrent` and Lampa shows “Не удалось получить HASH, попробуйте перезагрузить
+TorrServer”; `/health` reports the value actually in use as `jackett_public`.
 
 Optional local-playback settings (defaults shown):
 
@@ -504,7 +508,7 @@ file. The plugin’s Library screen and direct playback do not depend on it.
 | `MEDIA_API_PORT` | `8099` | Listen port |
 | `QBT_BASE` | `http://127.0.0.1:8080` | qBittorrent WebUI |
 | `JACKETT_BASE` | `http://127.0.0.1:9117` | Jackett API (server-side) |
-| `JACKETT_PUBLIC` | `http://YOUR_LAN_IP:9117` | Address returned to TorrServer/Lampa |
+| `JACKETT_PUBLIC` | auto: `http://<lan-ip>:9117` | Address returned to TorrServer/Lampa |
 | `TORRSERVER_BASE` | `http://127.0.0.1:8090` | TorrServer API |
 | `TORZNAB_TIMEOUT` | `9` | Per-indexer timeout, seconds |
 | `TORZNAB_WORKERS` | `6` | Parallel indexer workers |
