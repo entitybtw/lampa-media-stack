@@ -31,6 +31,7 @@
   var state = {
     card: null,
     fullCard: null,
+    fullActivityId: '',
     currentTorrent: null,
     currentFile: null,
     episodeContext: null,
@@ -1266,6 +1267,7 @@
     }
 
     var seeds = parseInt(element.Seeders || 0, 10) || 0;
+    var tracker = String(element.Tracker || '').trim();
     var score = relevance * 120;
     if (exactTitleMatch(element, card)) score += 35;
     if (explicitAll) score += 30;
@@ -1280,7 +1282,20 @@
     if (/\b3d\b/i.test(text)) score -= 30;
     score += Math.min(28, Math.log(seeds + 1) * 7);
     if (seeds === 0) score -= 25;
-    if (/tracker|tracker|tracker/i.test(String(element.Tracker || ''))) score += 10;
+
+    // Stay on the tracker the user is browsing.  A release opened from
+    // tracker must not silently turn into a tracker download just because
+    // tracker's pack scored a little higher.  An identical torrent (the
+    // opened release itself) wins outright; otherwise the same tracker is
+    // preferred over every other indexer.
+    var current = state.currentTorrent;
+    var currentTracker = String((current && current.Tracker) || '').trim();
+    var currentSource = torrentSource(current);
+    var sameSource = Boolean(currentSource) && torrentSource(element) === currentSource;
+    var sameTracker = Boolean(currentTracker) && tracker &&
+      tracker.toLowerCase() === currentTracker.toLowerCase();
+    if (sameSource) score += 220;
+    else if (sameTracker) score += 90;
 
     return {
       element: element,
@@ -1288,6 +1303,9 @@
       seasons: seasons,
       coversAll: coversAll,
       seeds: seeds,
+      tracker: tracker,
+      sameSource: sameSource,
+      sameTracker: sameTracker,
       score: score
     };
   }
@@ -1328,6 +1346,24 @@
     return many;
   }
 
+  // Candidates found on the tracker the user is currently browsing.  Used to
+  // keep a tracker/other-tracker session from silently switching to a
+  // tracker release.
+  function currentTrackerPool(list) {
+    var sameSource = [];
+    var sameTracker = [];
+    for (var i = 0; i < list.length; i++) {
+      // A tracker match is broader than an exact-source match: when the user
+      // opened one season pack, the other seasons from the same tracker are
+      // what make a complete plan possible.
+      if (list[i].sameTracker) sameTracker.push(list[i]);
+      else if (list[i].sameSource) sameSource.push(list[i]);
+    }
+    if (sameTracker.length) return sameTracker;
+    if (sameSource.length) return sameSource;
+    return [];
+  }
+
   function buildSeriesPlan(candidates, total) {
     var list = (candidates || []).slice().sort(function (a, b) {
       return b.score - a.score;
@@ -1356,6 +1392,28 @@
         }
       }
       list[j].coversAll = covers;
+    }
+
+    // If the current tracker can supply every season on its own, plan only
+    // from it.  This is what stops a tracker session from offering a
+    // tracker release.  When it cannot cover the show, fall back to all
+    // trackers so a mixed plan is still possible.
+    var preferred = currentTrackerPool(list);
+    if (preferred.length) {
+      var coveredByPreferred = {};
+      for (var p = 0; p < preferred.length; p++) {
+        for (var ps = 0; ps < preferred[p].seasons.length; ps++) {
+          coveredByPreferred[preferred[p].seasons[ps]] = true;
+        }
+      }
+      var preferredComplete = true;
+      for (var check = 1; check <= total; check++) {
+        if (!coveredByPreferred[check]) {
+          preferredComplete = false;
+          break;
+        }
+      }
+      if (preferredComplete) list = preferred;
     }
 
     var whole = null;
@@ -1541,6 +1599,12 @@
         plural(plan.items.length, 'раздачу', 'раздачи', 'раздач');
       subtitle = 'Сезоны ' + seasonRanges(plan.seasons);
       if (plan.missing.length) subtitle += ' · не найдены: ' + seasonRanges(plan.missing);
+      var trackers = [];
+      for (var ti = 0; ti < plan.items.length; ti++) {
+        var trackerName = plan.items[ti].tracker || String(plan.items[ti].element.Tracker || '');
+        if (trackerName && trackers.indexOf(trackerName) < 0) trackers.push(trackerName);
+      }
+      if (trackers.length) subtitle += ' · ' + trackers.join(', ');
     }
 
     items.push({ title: title, subtitle: subtitle, action: 'download' });
@@ -1634,7 +1698,12 @@
 
   function buildSeasonPlan(candidates, season) {
     var number = parseInt(season, 10) || 1;
-    var list = (candidates || []).slice().sort(function (a, b) {
+    var list = (candidates || []).slice();
+    // Prefer the tracker the user is browsing.  Only fall back to other
+    // trackers when the current one has no pack for this season.
+    var preferred = currentTrackerPool(list);
+    if (preferred.length) list = preferred;
+    list.sort(function (a, b) {
       var scoreA = a.score + (a.seasons.length === 1 ? 60 : 0) - (a.seasons.length > 3 ? 25 : 0);
       var scoreB = b.score + (b.seasons.length === 1 ? 60 : 0) - (b.seasons.length > 3 ? 25 : 0);
       return scoreB - scoreA;
@@ -1947,6 +2016,16 @@
       '.media-poster__sub{font-size:.77em;opacity:.55;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.media-poster.media-lib-add .media-poster__art{border-style:dashed;background:transparent}',
       '.media-poster__plus{position:absolute;top:0;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;font-size:2.3em;opacity:.5}',
+      '.media-lib-top{flex:0 0 auto}',
+      '.media-lib-disk{display:flex;flex-direction:column;gap:.3em;padding:0 2em .55em}',
+      '.media-lib-disk:empty{display:none}',
+      '.media-lib-disk__line{display:flex;align-items:center;gap:.75em;flex-wrap:wrap}',
+      '.media-lib-disk__caption{font-size:.82em;font-weight:600;opacity:.75;flex:0 0 auto}',
+      '.media-lib-disk__bar{flex:1 1 160px;min-width:110px;height:6px;border-radius:999px;background:rgba(255,255,255,.14);overflow:hidden}',
+      '.media-lib-disk__fill{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#7cc4ff,#4f8cff)}',
+      '.media-lib-disk__text{font-size:.8em;opacity:.6;flex:0 0 auto}',
+      '.media-lib-disk__cats{display:flex;flex-wrap:wrap;gap:.35em 1.2em}',
+      '.media-lib-disk__cat{font-size:.79em;opacity:.52}',
       '.media-lib-section{display:flex;align-items:baseline;gap:.7em;padding:.2em .2em .1em;margin-top:.4em}',
       '.media-lib-section__title{font-size:1.05em;font-weight:600;opacity:.9}',
       '.media-lib-section__count{font-size:.8em;opacity:.5}',
@@ -2597,9 +2676,26 @@
     }
   }
 
-  function refreshAfterLibraryChange() {
+  function refreshAfterLibraryChange(change) {
+    change = change || {};
+    // A removed/renamed file invalidates every cached match and season list.
+    // Without this the card keeps offering a file that no longer exists.
+    localMatchCache = {};
+    localSeasonsCache = {};
+    librarySectionsCache = { movies: [], series: [] };
+    if (change.kind && change.rel) {
+      if (change.action === 'delete' ||
+          change.action === 'move' ||
+          change.action === 'rename' ||
+          change.action === 'retype') {
+        localHistoryForget(change.kind, change.rel);
+        state.localEpisode = null;
+        state.localEpisodeCard = null;
+      }
+    }
     refreshLibrary();
     refreshBrowse();
+    refreshDownloads();
   }
 
   function startRenameFlow(kind, item) {
@@ -3074,26 +3170,62 @@
     return list.length ? list[0].index : null;
   }
 
-  function localEpisodeHash(card, season, episode) {
-    var name = (card && (card.original_name || card.name || card.title)) || '';
-    season = Number(season) || 1;
-    episode = Number(episode) || 1;
-    return Lampa.Utils.hash([season, season > 10 ? ':' : '', episode, name].join(''));
+  // Lampa keys torrent progress by the card's original title.  A local card
+  // usually has a translated title only, so use the cached TMDB original title
+  // when it is available; that keeps local and torrent progress on one hash.
+  function localTimelineName(card, rel) {
+    var local = card && card._local;
+    var name = '';
+    if (card && (card.source === 'tmdb' || card.source === 'cub')) {
+      name = card.original_name || card.original_title || '';
+    }
+    if (!name && local) {
+      name = local.original_title || local.original_name || '';
+      if (!name) {
+        try {
+          libraryPosterStoreLoad();
+          var cached = libraryPosterCache[libraryPosterKey(local.kind, local)];
+          if (cached && cached.original_title) name = cached.original_title;
+        } catch (e) {}
+      }
+    }
+    return name ||
+      (card && (card.original_name || card.original_title || card.name || card.title)) ||
+      rel || '';
+  }
+
+  // A local card has an id like "local-series-...", which produces a different
+  // Timeline.link key than the TMDB card.  When the library knows the TMDB id,
+  // build a tiny pseudo card for the link so resume works across both sources.
+  function localTimelineCard(card, original) {
+    var tmdb = localTmdbId(card);
+    if (!tmdb) return card;
+    if (card && (card.source === 'tmdb' || card.source === 'cub')) return card;
+    return {
+      id: tmdb,
+      source: 'tmdb',
+      original_name: original,
+      original_title: original,
+      name: original
+    };
   }
 
   function localTimeline(card, season, episode, rel) {
     if (!Lampa || !Lampa.Timeline || !Lampa.Timeline.view) return null;
+    var original = localTimelineName(card, rel);
+    var linkCard = localTimelineCard(card, original);
     var hash;
     var link;
-    if (card && (card.original_name || card.name) && season && episode) {
-      hash = localEpisodeHash(card, season, episode);
-      link = Lampa.Timeline.link(card, season, episode);
+    if (season && episode) {
+      season = Number(season) || 1;
+      episode = Number(episode) || 1;
+      hash = Lampa.Utils.hash([season, season > 10 ? ':' : '', episode, original].join(''));
+      link = Lampa.Timeline.link(linkCard, season, episode);
     } else {
       // Lampa keys a movie's resume by its original title, so local playback
       // continues exactly where torrent playback stopped.
-      var movieName = (card && (card.original_title || card.title || card.name)) || rel || '';
-      hash = Lampa.Utils.hash(String(movieName));
-      link = Lampa.Timeline.link(card);
+      hash = Lampa.Utils.hash(String(original));
+      link = Lampa.Timeline.link(linkCard);
     }
     try {
       return Lampa.Timeline.view(hash, link);
@@ -3765,6 +3897,7 @@
         timeline: localTimeline(card, season, number, local.play_rel),
         _localKind: 'series',
         _localRel: local.play_rel,
+        _localSeriesRel: (card && card._local && card._local.rel) || local.play_rel,
         _localSidecars: local.subtitles || []
       };
       item.url = function (done) {
@@ -3810,6 +3943,11 @@
       season: meta.season || undefined,
       episode: meta.episode || undefined,
       timeline: meta.timeline || undefined,
+      _localKind: source.kind,
+      _localRel: source.rel,
+      _localSeriesRel: meta.seriesRel ||
+        (meta.card && meta.card._local && meta.card._local.rel) ||
+        source.rel,
       subtitles: localPlayback.subtitles,
       launch_player: 'inner',
       hls_manifest_timeout: 65000,
@@ -4007,6 +4145,7 @@
         air_date: found.air_date || '',
         img: img,
         timeline: localTimeline(card, season, episode, found._local.play_rel),
+        seriesRel: (card && card._local && card._local.rel) || found._local.play_rel,
         sidecars: found._local.subtitles || [],
         playlist: playlist,
         playlistItem: currentItem
@@ -4156,9 +4295,18 @@
     context = context || {};
     if (local.kind === 'series') {
       var captured = sameLocalCard(state.localEpisodeCard, card) ? state.localEpisode : null;
-      var wantSeason = Number(context.season) || (captured && Number(captured.season)) || 0;
-      if (captured && captured.episode && (!wantSeason || Number(captured.season) === wantSeason)) {
-        playLocalEpisode(card, captured.season, captured.episode);
+      var storedSeason = Number(local.season) || 0;
+      var storedEpisode = Number(local.episode) || 0;
+      var wantSeason = Number(context.season) ||
+        (captured && Number(captured.season)) ||
+        storedSeason || 0;
+      // A history card remembers the last episode.  Opening it must resume
+      // that episode instead of dropping the user into a season list.
+      var resumeSeason = (captured && Number(captured.season)) || storedSeason;
+      var resumeEpisode = (captured && Number(captured.episode)) || storedEpisode;
+      if (resumeSeason && resumeEpisode &&
+          (!context.season || Number(context.season) === Number(resumeSeason))) {
+        playLocalEpisode(card, resumeSeason, resumeEpisode);
         return;
       }
       if (local.play_rel) {
@@ -4171,6 +4319,7 @@
           subtitle: local.episode ? ('Серия: ' + local.episode) : '',
           img: localCardImage(card),
           timeline: localTimeline(card, Number(local.season) || 1, Number(local.episode) || 1, local.play_rel),
+          seriesRel: local.rel || local.play_rel,
           sidecars: local.subtitles || []
         }, token);
         return;
@@ -4378,7 +4527,7 @@
                 return;
               }
               toast('Субтитры прикреплены', 4000);
-              refreshAfterLibraryChange();
+              refreshAfterLibraryChange({ action: 'subtitle', kind: kind, rel: item.rel });
             }
           );
         });
@@ -4518,7 +4667,7 @@
                   return;
                 }
                 toast('Перемещено', 3000);
-                refreshAfterLibraryChange();
+                refreshAfterLibraryChange({ action: 'move', kind: kind, rel: item.rel });
               }
             );
           });
@@ -4533,7 +4682,7 @@
                 return;
               }
               toast('Переименовано', 3000);
-              refreshAfterLibraryChange();
+              refreshAfterLibraryChange({ action: 'rename', kind: kind, rel: item.rel });
             });
           });
           return;
@@ -4559,7 +4708,7 @@
                     return;
                   }
                   toast('Перенесено в ' + libraryRootName(other), 4000);
-                  refreshAfterLibraryChange();
+                  refreshAfterLibraryChange({ action: 'retype', kind: kind, rel: item.rel });
                 }
               );
             }
@@ -4582,7 +4731,7 @@
                     return;
                   }
                   toast('Удалено', 3000);
-                  refreshAfterLibraryChange();
+                  refreshAfterLibraryChange({ action: 'delete', kind: kind, rel: item.rel });
                 }
               );
             }
@@ -4599,7 +4748,11 @@
     var title = $('<div class="media-downloads__title">Медиатека</div>');
     var hint = $('<div class="media-downloads__hint">фильмы и сериалы</div>');
     var list = $('<div class="media-dl-list"></div>');
+    var top = $('<div class="media-lib-top"></div>');
+    var diskBlock = $('<div class="media-lib-disk"></div>');
     var sections = { movies: [], series: [] };
+    var disk = null;
+    var usage = {};
     var last = null;
     var selectedKey = '';
     var timer = null;
@@ -4607,9 +4760,37 @@
     var lastSignature = '';
 
     head.append(title).append(hint);
+    top.append(head).append(diskBlock);
     scroll.append(list);
-    scroll.minus(head[0]);
-    html.append(head).append(scroll.render());
+    scroll.minus(top[0]);
+    html.append(top).append(scroll.render());
+
+    function renderDisk() {
+      diskBlock.empty();
+      if (!disk) return;
+      var total = Number(disk.total) || 0;
+      var used = Number(disk.used) || 0;
+      var free = Number(disk.free) || 0;
+      var percent = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+
+      var line = $('<div class="media-lib-disk__line"></div>');
+      line.append($('<div class="media-lib-disk__caption"></div>').text('Диск'));
+      var bar = $('<div class="media-lib-disk__bar"></div>');
+      bar.append($('<i class="media-lib-disk__fill"></i>').css('width', percent + '%'));
+      line.append(bar);
+      line.append(
+        $('<div class="media-lib-disk__text"></div>').text(
+          'занято ' + mediaBytes(used) + ' из ' + mediaBytes(total) + ' · свободно ' + mediaBytes(free)
+        )
+      );
+      diskBlock.append(line);
+
+      var cats = $('<div class="media-lib-disk__cats"></div>');
+      cats.append($('<span class="media-lib-disk__cat"></span>').text('Фильмы · ' + mediaBytes(usage.movies || 0)));
+      cats.append($('<span class="media-lib-disk__cat"></span>').text('Сериалы · ' + mediaBytes(usage.series || 0)));
+      cats.append($('<span class="media-lib-disk__cat"></span>').text('Медиатека · ' + mediaBytes(disk.library || 0)));
+      diskBlock.append(cats);
+    }
 
     function setHint(text) {
       hint.text(text);
@@ -4799,7 +4980,12 @@
             kind === 'movies' ? 'Фильмы' : 'Сериалы'
           )
         );
-        section.append($('<div class="media-lib-section__count"></div>').text(String(items.length)));
+        var sectionSize = Number(usage && usage[kind]) || 0;
+        section.append(
+          $('<div class="media-lib-section__count"></div>').text(
+            String(items.length) + (sectionSize > 0 ? ' · ' + mediaBytes(sectionSize) : '')
+          )
+        );
         list.append(section);
 
         var grid = $('<div class="media-lib-grid"></div>');
@@ -4848,6 +5034,9 @@
         }
         sections = (data && data.sections) || { movies: [], series: [] };
         librarySectionsCache = sections;
+        disk = (data && data.disk) || null;
+        usage = (data && data.usage) || {};
+        renderDisk();
         var signature = JSON.stringify(sections);
         if (signature === lastSignature && list.children().length) {
           var count = (sections.movies || []).length + (sections.series || []).length;
@@ -4874,7 +5063,7 @@
 
     this.create = function () {
       injectDownloadsStyle();
-      try { scroll.minus(head[0]); } catch (e) {}
+      try { scroll.minus(top[0]); } catch (e) {}
       this.activity.loader(false);
       this.activity.toggle();
       try { Lampa.Layer.update(); } catch (e) {}
@@ -4882,7 +5071,7 @@
     };
 
     this.resize = function () {
-      try { scroll.minus(head[0]); } catch (e) {}
+      try { scroll.minus(top[0]); } catch (e) {}
       try { Lampa.Layer.update(); } catch (e) {}
     };
 
@@ -4920,7 +5109,7 @@
         }
       });
       Lampa.Controller.toggle('content');
-      try { scroll.minus(head[0]); } catch (e) {}
+      try { scroll.minus(top[0]); } catch (e) {}
       try { Lampa.Layer.update(); } catch (e) {}
       libraryReload = load;
       startTimer();
@@ -4983,7 +5172,7 @@
       source: LOCAL_FULL_SOURCE,
       media_type: isSeries ? 'tv' : 'movie',
       title: title,
-      original_title: title,
+      original_title: item.original_title || title,
       tagline: 'Локальная медиатека',
       overview: lines.map(libraryEscape).join('<br>'),
       genres: [],
@@ -5015,12 +5204,197 @@
     };
     if (isSeries) {
       card.name = title;
-      card.original_name = title;
+      card.original_name = item.original_name || card.original_title || title;
+      card.number_of_seasons = Number(item.number_of_seasons) || 1;
+      card.number_of_episodes = Number(item.number_of_episodes) || Number(item.videos) || 0;
       if (year) card.first_air_date = year + '-01-01';
     } else if (year) {
       card.release_date = year + '-01-01';
     }
     return card;
+  }
+
+  // ------------------------------------------------------------------
+  // local watch history
+  //
+  // Lampa's "Продолжить просмотр" row reads Favorite history.  A local card
+  // stores only whitelisted fields there, so keep the real _local payload in
+  // our own small map and rehydrate it when the card is opened again.
+  // ------------------------------------------------------------------
+
+  var LOCAL_HISTORY_KEY = 'media_dl_local_history_v1';
+  var localHistoryCards = {};
+  var localHistoryLoaded = false;
+
+  function localHistoryStoreLoad() {
+    if (localHistoryLoaded) return;
+    localHistoryLoaded = true;
+    try {
+      var raw = localStorage.getItem(LOCAL_HISTORY_KEY);
+      var parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === 'object') localHistoryCards = parsed;
+    } catch (e) {}
+  }
+
+  function localHistoryStoreSave() {
+    try {
+      localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(localHistoryCards));
+    } catch (e) {}
+  }
+
+  function localHistoryCompact(local) {
+    local = local || {};
+    var kind = local.kind === 'series' ? 'series' : 'movies';
+    return {
+      kind: kind,
+      rel: local.rel || local.play_rel || '',
+      play_rel: local.play_rel || '',
+      is_dir: Boolean(local.is_dir),
+      name: local.name || local.title || '',
+      title: local.title || local.name || '',
+      original_title: local.original_title || local.original_name || '',
+      year: String(local.year || '').trim(),
+      tmdbid: String(local.tmdbid || '').replace(/\D/g, ''),
+      imdbid: local.imdbid || '',
+      poster_path: local.poster_path || '',
+      backdrop_path: local.backdrop_path || '',
+      overview: local.overview || '',
+      season: kind === 'series' ? (Number(local.season) || 0) : 0,
+      episode: kind === 'series' ? (Number(local.episode) || 0) : 0,
+      videos: Number(local.videos) || 0,
+      size: Number(local.size) || 0,
+      parent: local.parent || '',
+      subtitles: local.subtitles || []
+    };
+  }
+
+  function localHistoryCard(entry) {
+    entry = localHistoryCompact(entry);
+    var card = libraryLocalCard(entry.kind, entry);
+    try {
+      libraryPosterStoreLoad();
+      var cached = libraryPosterCache[libraryPosterKey(entry.kind, entry)];
+      if (cached) {
+        if (cached.poster) {
+          card.poster = cached.poster;
+          card.img = cached.poster;
+        }
+        if (cached.title) {
+          card.title = cached.title;
+          if (card.media_type === 'tv') card.name = cached.title;
+        }
+        if (cached.original_title) {
+          card.original_title = cached.original_title;
+          if (card.media_type === 'tv') card.original_name = cached.original_title;
+        }
+        if (cached.overview) card.overview = cached.overview;
+        if (cached.year) entry.year = cached.year;
+      }
+    } catch (e) {}
+    if (entry.poster_path) card.poster_path = entry.poster_path;
+    if (entry.backdrop_path) card.backdrop_path = entry.backdrop_path;
+    if (entry.overview) card.overview = entry.overview;
+    if (card.media_type === 'tv') {
+      card.number_of_seasons = card.number_of_seasons || 1;
+      if (!card.first_air_date) card.first_air_date = '1970-01-01';
+    }
+    card._local = localHistoryCompact(entry);
+    return card;
+  }
+
+  function localHistoryRemember(entry) {
+    entry = localHistoryCompact(entry);
+    if (!entry.rel) return;
+    try {
+      libraryPosterStoreLoad();
+      var cached = libraryPosterCache[libraryPosterKey(entry.kind, entry)];
+      if (cached) {
+        entry.original_title = entry.original_title || cached.original_title || '';
+        entry.title = entry.title || cached.title || '';
+        entry.year = entry.year || cached.year || '';
+      }
+    } catch (e) {}
+    var card = localHistoryCard(entry);
+    localHistoryCards[card.id] = entry;
+    localHistoryStoreSave();
+    if (window.Lampa && Lampa.Favorite && Lampa.Favorite.add) {
+      try { Lampa.Favorite.add('history', card, 100); } catch (e) {}
+    }
+  }
+
+  function localPathUnder(value, root) {
+    value = String(value || '');
+    root = String(root || '');
+    if (!root) return false;
+    return value === root || value.indexOf(root + '/') === 0;
+  }
+
+  function localHistoryForget(kind, rel) {
+    localHistoryStoreLoad();
+    var removed = [];
+    Object.keys(localHistoryCards).forEach(function (id) {
+      var item = localHistoryCards[id];
+      if (!item) return;
+      if (kind && item.kind !== kind) return;
+      if (!localPathUnder(item.rel, rel) && !localPathUnder(item.play_rel, rel)) return;
+      delete localHistoryCards[id];
+      removed.push(id);
+    });
+    if (!removed.length) return;
+    localHistoryStoreSave();
+    if (window.Lampa && Lampa.Favorite && Lampa.Favorite.remove) {
+      for (var i = 0; i < removed.length; i++) {
+        try { Lampa.Favorite.remove('history', { id: removed[i] }); } catch (e) {}
+      }
+    }
+  }
+
+  function localHistoryRehydrate(card) {
+    if (!card || card._local) return card;
+    var id = String(card.id || '');
+    if (String(card.source || '') !== LOCAL_FULL_SOURCE && id.indexOf('local-') !== 0) return card;
+    localHistoryStoreLoad();
+    var entry = localHistoryCards[id];
+    if (!entry) return card;
+    card._local = localHistoryCompact(entry);
+    return card;
+  }
+
+  function rememberLocalHistoryFromPlay(data) {
+    if (!data || !data._localKind) return;
+    var kind = data._localKind === 'series' ? 'series' : 'movies';
+    var card = data.card || null;
+    var local = card && card._local ? localHistoryCompact(card._local) : {};
+    var playRel = data._localRel || local.play_rel || '';
+    var seriesRel = data._localSeriesRel || local.rel || playRel;
+    local.kind = kind;
+    local.rel = kind === 'series' ? (seriesRel || playRel) : playRel;
+    local.play_rel = playRel;
+    local.season = kind === 'series' ? (Number(data.season) || local.season || 0) : 0;
+    local.episode = kind === 'series' ? (Number(data.episode) || local.episode || 0) : 0;
+    if (!local.title) local.title = (card && (card.title || card.name)) || data.title || '';
+    if (!local.name) local.name = local.title;
+    if (!local.year) {
+      local.year = String((card && (card.release_date || card.first_air_date)) || '').slice(0, 4);
+    }
+    if (!local.tmdbid && card && /^\d+$/.test(String(card.id || ''))) {
+      local.tmdbid = String(card.id);
+    }
+    if (!local.original_title && card) {
+      local.original_title = card.original_title || card.original_name || '';
+    }
+    if (!local.poster_path && card) local.poster_path = card.poster_path || '';
+    if (!local.backdrop_path && card) local.backdrop_path = card.backdrop_path || '';
+    if (!local.overview && card) local.overview = card.overview || '';
+    localHistoryRemember(local);
+  }
+
+  function installLocalHistory() {
+    if (!window.Lampa || !Lampa.Player || !Lampa.Player.listener) return;
+    if (Lampa.Player.listener.__mediaLocalHistory) return;
+    Lampa.Player.listener.__mediaLocalHistory = true;
+    Lampa.Player.listener.follow('start', rememberLocalHistoryFromPlay);
+    localHistoryStoreLoad();
   }
 
   function libraryLocalData(card) {
@@ -5304,7 +5678,7 @@
     try {
       Lampa.Api.sources[LOCAL_FULL_SOURCE] = {
         full: function (params, oncomplete, onerror) {
-          var card = params && params.card;
+          var card = localHistoryRehydrate(params && params.card);
           if (!card || !card._local) {
             if (onerror) onerror();
             return;
@@ -5667,7 +6041,7 @@
     Lampa.Listener.follow('full', function (event) {
       if (!event || event.type !== 'complite') return;
       hideEntryStatus();
-      var card = event.data && event.data.movie;
+      var card = localHistoryRehydrate(event.data && event.data.movie);
       if (!card) return;
       // A fresh card must not reuse the episode captured on a previous one.
       state.localEpisode = null;
@@ -7196,6 +7570,20 @@
       // Do not start the online torrent parser for them: that was what made
       // the card hang.
       if (card._local) return;
+      // A new card starts without a selected release.  Without this reset the
+      // previous card's torrent would bias both auto-pick and tracker-aware
+      // pack selection.
+      var previousFull = state.fullCard;
+      var fullActivity = '';
+      try { fullActivity = String((Lampa.Activity.active() || {}).id || ''); } catch (e) {}
+      if (!previousFull ||
+          String(previousFull.id) !== String(card.id) ||
+          String(previousFull.source || '') !== String(card.source || '') ||
+          state.fullActivityId !== fullActivity) {
+        state.currentTorrent = null;
+        state.currentFile = null;
+      }
+      state.fullActivityId = fullActivity;
       // Keep the full component card separate: torrent/file elements often
       // carry a trimmed card that would otherwise erase seasons and
       // original_language needed by the whole-series search.
@@ -7267,6 +7655,397 @@
     Lampa.Player.listener.follow('destroy', removePlayerUi);
   }
 
+  // ------------------------------------------------------------------
+  // picture-in-picture / mini player
+  //
+  // Lampa's PiP button used to call requestPictureInPicture() and leave the
+  // full-screen player layer on top of everything, so the catalog could not
+  // be used.  The bridge below keeps the video alive, hides (or shrinks) the
+  // player layer, and lets the content screen take over.  When native PiP is
+  // unavailable, the same button shrinks the player into a small in-page
+  // window, so the feature still works in a browser/WebView without PiP.
+  // ------------------------------------------------------------------
+
+  var pipState = {
+    minimized: false,
+    native: false,
+    el: null,
+    video: null,
+    overlay: null,
+    bodyViewing: false,
+    onLeave: null,
+    onEnter: null,
+    onClick: null
+  };
+
+  function pipVideo() {
+    try {
+      return (window.Lampa && Lampa.PlayerVideo && Lampa.PlayerVideo.video()) || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function pipNativeActive() {
+    var video = pipVideo();
+    return Boolean(video && document.pictureInPictureElement &&
+      document.pictureInPictureElement === video);
+  }
+
+  function pipSupported(video) {
+    return Boolean(video && document.pictureInPictureEnabled &&
+      typeof video.requestPictureInPicture === 'function');
+  }
+
+  function installPipStyles() {
+    if (document.getElementById('media-pip-style')) return;
+    var style = document.createElement('style');
+    style.id = 'media-pip-style';
+    style.textContent = [
+      '.media-pip-frame { position: fixed !important; right: 1.6em !important; bottom: 1.6em !important; left: auto !important; top: auto !important; width: 26em !important; height: 14.6em !important; background: #000 !important; z-index: 9999 !important; overflow: hidden !important; border-radius: .6em !important; box-shadow: 0 0 2.4em rgba(0,0,0,.85) !important; opacity: 1 !important; pointer-events: auto !important; }',
+      '@media (max-width: 800px) { .media-pip-frame { width: 18em !important; height: 10.1em !important; right: .8em !important; bottom: .8em !important; } }',
+      '.media-pip-frame.media-pip-native { opacity: 0 !important; pointer-events: none !important; z-index: -1 !important; }',
+      '.media-pip-frame > * { display: none !important; }',
+      '.media-pip-frame > .player-video { display: block !important; position: absolute !important; inset: 0 !important; width: 100% !important; height: 100% !important; }',
+      '.media-pip-frame .player-video__display { position: absolute !important; inset: 0 !important; width: 100% !important; height: 100% !important; }',
+      '.media-pip-frame .player-video__video { position: absolute !important; inset: 0 !important; width: 100% !important; height: 100% !important; object-fit: contain !important; }',
+      '.media-pip-frame .player-video__overlay, .media-pip-frame .player-video__subtitles, .media-pip-frame .player-video__paused, .media-pip-frame .player-video__loader { display: none !important; }',
+      '.media-pip-frame .media-pip-restore { display: block !important; position: absolute !important; top: .6em !important; right: .6em !important; z-index: 3 !important; padding: .35em .8em !important; border-radius: 1em !important; background: rgba(0,0,0,.7) !important; color: #fff !important; font-size: 1.1em !important; line-height: 1.2 !important; cursor: pointer !important; pointer-events: auto !important; }',
+      '.media-pip-overlay { position: fixed !important; left: 1.6em !important; bottom: 1.6em !important; z-index: 10000 !important; display: flex !important; align-items: center !important; gap: .8em !important; max-width: min(34em, 44vw) !important; padding: .7em .9em !important; border-radius: .8em !important; background: rgba(12,14,18,.94) !important; color: #fff !important; box-shadow: 0 .6em 2.4em rgba(0,0,0,.55) !important; cursor: pointer !important; pointer-events: auto !important; }',
+      '.media-pip-overlay.focus { box-shadow: 0 0 0 .15em #fff, 0 .6em 2.4em rgba(0,0,0,.55) !important; }',
+      '.media-pip-overlay__poster { width: 3.4em !important; height: 5em !important; flex-shrink: 0 !important; border-radius: .4em !important; overflow: hidden !important; background: #262829 !important; }',
+      '.media-pip-overlay__poster img { width: 100% !important; height: 100% !important; object-fit: cover !important; display: block !important; }',
+      '.media-pip-overlay__body { min-width: 0 !important; flex: 1 1 auto !important; }',
+      '.media-pip-overlay__label { font-size: .95em !important; opacity: .55 !important; letter-spacing: .06em !important; text-transform: uppercase !important; margin-bottom: .15em !important; }',
+      '.media-pip-overlay__title { font-size: 1.35em !important; font-weight: 600 !important; line-height: 1.2 !important; overflow: hidden !important; text-overflow: ellipsis !important; white-space: nowrap !important; }',
+      '.media-pip-overlay__sub { font-size: 1.05em !important; opacity: .7 !important; line-height: 1.25 !important; margin-top: .15em !important; overflow: hidden !important; text-overflow: ellipsis !important; white-space: nowrap !important; }',
+      '.media-pip-overlay__action { flex-shrink: 0 !important; padding: .55em 1em !important; border-radius: 2em !important; background: #fff !important; color: #000 !important; font-size: 1.1em !important; font-weight: 600 !important; white-space: nowrap !important; }',
+      '@media (max-width: 800px) { .media-pip-overlay { left: .8em !important; bottom: .8em !important; max-width: 56vw !important; padding: .55em .7em !important; } .media-pip-overlay__poster { width: 2.6em !important; height: 3.8em !important; } .media-pip-overlay__action { padding: .45em .75em !important; } }'
+    ].join('\n');
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function pipUnbindVideo() {
+    var video = pipState.video;
+    if (!video) return;
+    try {
+      if (pipState.onLeave) video.removeEventListener('leavepictureinpicture', pipState.onLeave);
+      if (pipState.onEnter) video.removeEventListener('enterpictureinpicture', pipState.onEnter);
+      if (pipState.onClick) video.removeEventListener('click', pipState.onClick);
+    } catch (e) {}
+    pipState.onLeave = null;
+    pipState.onEnter = null;
+    pipState.onClick = null;
+    pipState.video = null;
+  }
+
+  function pipBindVideo(video) {
+    if (!video || pipState.video === video) return;
+    pipUnbindVideo();
+    pipState.video = video;
+    pipState.onLeave = function () {
+      if (!pipState.minimized || !pipState.native) return;
+      // Native PiP ended (Esc, the OS close button, or the end of the video).
+      // Keep the film alive in the in-page mini window instead of jumping
+      // back to full screen: the user is browsing the catalog and Back must
+      // keep navigating.
+      pipState.native = false;
+      var el = pipState.el;
+      if (el && window.jQuery) {
+        var frame = $(el);
+        frame.removeClass('media-pip-native');
+        pipRestoreBadge(el);
+      }
+    };
+    pipState.onEnter = function () {
+      if (pipState.minimized && !pipState.native) {
+        pipState.native = true;
+        var el = pipState.el;
+        if (el && window.jQuery) $(el).addClass('media-pip-native');
+      }
+    };
+    pipState.onClick = function () {
+      if (pipState.minimized && !pipState.native) restorePipPlayer();
+    };
+    try {
+      video.addEventListener('leavepictureinpicture', pipState.onLeave);
+      video.addEventListener('enterpictureinpicture', pipState.onEnter);
+      video.addEventListener('click', pipState.onClick);
+    } catch (e) {}
+  }
+
+  function pipRestoreBadge(el) {
+    if (!el || !window.jQuery) return;
+    var frame = $(el);
+    if (!frame || !frame.length) return;
+    if (!frame.find('.media-pip-restore').length) {
+      var badge = $('<div class="media-pip-restore">Развернуть</div>');
+      badge.on('click', function (event) {
+        if (event) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        restorePipPlayer();
+      });
+      frame.append(badge);
+    }
+  }
+
+  function minimizePipLayer(native) {
+    var el = $('.player')[0] || $('.media-pip-frame')[0];
+    if (!el) {
+      toast('Не удалось свернуть плеер', 3000);
+      return;
+    }
+    var video = pipVideo();
+    pipState.minimized = true;
+    pipState.native = Boolean(native);
+    pipState.el = el;
+    pipState.bodyViewing = $('body').hasClass('player--viewing');
+    pipBindVideo(video);
+    if (window.jQuery) {
+      var frame = $(el);
+      frame.removeClass('player').addClass('media-pip-frame');
+      if (native) frame.addClass('media-pip-native');
+    }
+    if (!native) pipRestoreBadge(el);
+    $('body').removeClass('player--viewing').addClass('media-pip-minimized');
+    pipOverlayShow();
+    // Lampa's toContent() closes the player when it sees .player.  The class
+    // is already gone, but guard Player.close for the duration of the switch
+    // so a modal or a race cannot destroy the video.
+    var close = null;
+    try {
+      close = Lampa.Player && Lampa.Player.close;
+      if (close) Lampa.Player.close = function () {};
+    } catch (e) {}
+    try {
+      if (window.Lampa && Lampa.Controller) Lampa.Controller.toggle('content');
+    } catch (e) {}
+    try {
+      if (close) Lampa.Player.close = close;
+    } catch (e) {}
+    toast(native
+      ? 'Свернули в PiP. Фильм продолжает играть.'
+      : 'Свернули в окно. Фильм продолжает играть.', 3500);
+  }
+
+  function restorePipPlayer() {
+    if (!pipState.minimized) return;
+    var el = pipState.el || $('.media-pip-frame')[0];
+    var wasNative = pipState.native;
+    pipState.minimized = false;
+    pipState.native = false;
+    pipUnbindVideo();
+    if (window.jQuery && el) {
+      var frame = $(el);
+      frame.find('.media-pip-restore').remove();
+      frame.removeClass('media-pip-frame media-pip-native').addClass('player');
+    }
+    $('body').removeClass('media-pip-minimized');
+    pipOverlayHide();
+    if (pipState.bodyViewing) $('body').addClass('player--viewing');
+    pipState.bodyViewing = false;
+    if (wasNative) {
+      try {
+        if (document.pictureInPictureElement) document.exitPictureInPicture();
+      } catch (e) {}
+    }
+    try {
+      if (window.Lampa && Lampa.Controller) Lampa.Controller.toggle('player');
+    } catch (e) {}
+    try {
+      if (window.Lampa && Lampa.PlayerPanel && Lampa.PlayerPanel.hide) Lampa.PlayerPanel.hide();
+    } catch (e) {}
+  }
+
+  function resetPipForPlayback() {
+    if (!pipState.minimized) return;
+    var wasNative = pipState.native;
+    pipState.minimized = false;
+    pipState.native = false;
+    pipUnbindVideo();
+    var el = pipState.el;
+    if (window.jQuery && el) {
+      var frame = $(el);
+      frame.find('.media-pip-restore').remove();
+      frame.removeClass('media-pip-frame media-pip-native').addClass('player');
+    }
+    $('body').removeClass('media-pip-minimized');
+    pipOverlayHide();
+    if (wasNative) {
+      try {
+        if (document.pictureInPictureElement) document.exitPictureInPicture();
+      } catch (e) {}
+    }
+  }
+
+  function togglePipMinimize() {
+    if (pipState.minimized) {
+      restorePipPlayer();
+      return;
+    }
+    var video = pipVideo();
+    if (!video) {
+      toast('Видео ещё не готово', 3000);
+      return;
+    }
+    if (pipNativeActive()) {
+      minimizePipLayer(true);
+      return;
+    }
+    if (pipSupported(video)) {
+      try {
+        var request = video.requestPictureInPicture();
+        if (request && typeof request.then === 'function') {
+          request.then(function () {
+            minimizePipLayer(true);
+          }, function () {
+            minimizePipLayer(false);
+          });
+        } else {
+          setTimeout(function () {
+            minimizePipLayer(pipNativeActive());
+          }, 150);
+        }
+      } catch (e) {
+        minimizePipLayer(false);
+      }
+    } else {
+      minimizePipLayer(false);
+    }
+  }
+
+  function pipShowButton() {
+    try {
+      var panel = Lampa.PlayerPanel && Lampa.PlayerPanel.render && Lampa.PlayerPanel.render();
+      if (!panel || !panel.length) return;
+      var button = panel.find('.player-panel__pip');
+      if (button && button.length) button.removeClass('hide');
+    } catch (e) {}
+  }
+
+  function pipOverlayData() {
+    var data = {};
+    try { data = (Lampa.Player.playdata && Lampa.Player.playdata()) || {}; } catch (e) {}
+    var card = data.card || {};
+    var series = Boolean(data.season || data.episode);
+    var title = card.title || card.name || data.title || 'Сейчас играет';
+    var sub = '';
+    if (series) {
+      sub = 'Сезон ' + (Number(data.season) || 1) + ' · Серия ' + (Number(data.episode) || 1);
+      var episode = data.fname || data.title || '';
+      if (episode && episode !== title) sub += ' · ' + episode;
+    } else {
+      sub = 'Фильм';
+    }
+    var img = data.img || card.img || '';
+    if (!img && card.poster_path) {
+      try { img = Lampa.Api.img(card.poster_path, 'w300'); } catch (e) {}
+    }
+    return { title: title, sub: sub, img: img };
+  }
+
+  function pipOverlayHide() {
+    if (pipState.overlay) {
+      try { pipState.overlay.remove(); } catch (e) {}
+      pipState.overlay = null;
+    }
+  }
+
+  function pipOverlayShow() {
+    if (!pipState.minimized || !window.jQuery) return;
+    var info = pipOverlayData();
+    var overlay = $(
+      '<div class="media-pip-overlay selector">' +
+        '<div class="media-pip-overlay__poster"></div>' +
+        '<div class="media-pip-overlay__body">' +
+          '<div class="media-pip-overlay__label">Сейчас играет</div>' +
+          '<div class="media-pip-overlay__title"></div>' +
+          '<div class="media-pip-overlay__sub"></div>' +
+        '</div>' +
+        '<div class="media-pip-overlay__action">Продолжить</div>' +
+      '</div>'
+    );
+    overlay.find('.media-pip-overlay__title').text(info.title);
+    overlay.find('.media-pip-overlay__sub').text(info.sub);
+    if (info.img) {
+      var img = $('<img />');
+      img.attr('src', info.img);
+      img.attr('alt', '');
+      overlay.find('.media-pip-overlay__poster').append(img);
+    } else {
+      overlay.find('.media-pip-overlay__poster').css('display', 'none');
+    }
+    overlay.on('hover:enter', function () { restorePipPlayer(); });
+    overlay.on('click', function (event) {
+      if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      restorePipPlayer();
+    });
+    pipOverlayHide();
+    pipState.overlay = overlay;
+    $('body').append(overlay);
+    pipOverlayAttach();
+  }
+
+  function pipOverlayAttach() {
+    if (!pipState.minimized || !pipState.overlay || !window.Lampa || !Lampa.Controller) return;
+    var el = pipState.overlay[0];
+    if (!el || el.__mediaPipAttached) return;
+    try {
+      if (Lampa.Controller.enabled && Lampa.Controller.enabled().name === 'content') {
+        Lampa.Controller.collectionAppend(el);
+        el.__mediaPipAttached = true;
+      }
+    } catch (e) {}
+  }
+
+  function pipOverlayResetAttach() {
+    if (!pipState.overlay) return;
+    var el = pipState.overlay[0];
+    if (el) el.__mediaPipAttached = false;
+    setTimeout(pipOverlayAttach, 200);
+  }
+
+  function installPipBridge() {
+    if (!window.Lampa || !Lampa.PlayerVideo) return;
+    installPipStyles();
+    if (!Lampa.PlayerVideo.__mediaPipBridge) {
+      Lampa.PlayerVideo.__mediaPipBridge = true;
+      // PlayerPanel's PiP button calls PlayerVideo.pip(); replacing the
+      // method keeps the button working without touching its DOM handler.
+      Lampa.PlayerVideo.pip = togglePipMinimize;
+    }
+    // Make the button available on every platform: even where native PiP is
+    // missing, the in-page mini window still works.
+    pipShowButton();
+    if (Lampa.Player && Lampa.Player.listener && !Lampa.Player.listener.__mediaPipPlayback) {
+      Lampa.Player.listener.__mediaPipPlayback = true;
+      Lampa.Player.listener.follow('start', function () {
+        resetPipForPlayback();
+        pipShowButton();
+      });
+      Lampa.Player.listener.follow('destroy', resetPipForPlayback);
+    }
+    if (Lampa.Listener && !Lampa.Listener.__mediaPipActivity) {
+      Lampa.Listener.__mediaPipActivity = true;
+      Lampa.Listener.follow('activity', function () {
+        if (!pipState.minimized) return;
+        pipOverlayShow();
+      });
+    }
+    if (Lampa.Controller && Lampa.Controller.listener && !Lampa.Controller.listener.__mediaPipToggle) {
+      Lampa.Controller.listener.__mediaPipToggle = true;
+      Lampa.Controller.listener.follow('toggle', function (e) {
+        if (!pipState.minimized || !e || e.name !== 'content') return;
+        pipOverlayResetAttach();
+      });
+    }
+  }
+
   function init() {
     if (!window.Lampa || !Lampa.Listener || !Lampa.Player) {
       setTimeout(init, 250);
@@ -7275,6 +8054,8 @@
     window.__mediaHelperState = state;
     installHlsTuning();
     installPlayerErrorFilter();
+    installLocalHistory();
+    installPipBridge();
     window.__mediaHelper = {
       addPlayerUi: addPlayerUi,
       removePlayerUi: removePlayerUi,
@@ -7295,6 +8076,8 @@
       seriesPackQueries: seriesPackQueries,
       seriesPackCandidate: seriesPackCandidate,
       buildSeriesPlan: buildSeriesPlan,
+      buildSeasonPlan: buildSeasonPlan,
+      currentTrackerPool: currentTrackerPool,
       collectSeriesPacks: collectSeriesPacks,
       state: state
     };

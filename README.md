@@ -68,6 +68,10 @@ The stack is deliberately small:
   and move to another library folder.
 * qBittorrent file priorities are used so an episode/season download does not
   pull the entire pack.
+* Whole-series and season downloads stay on the tracker the user opened the
+  release from: a tracker/Knaben session is not silently replaced by a
+  tracker pack just because it has more seeders. Another tracker is used
+  only when the current one cannot cover every season.
 
 ### Library
 
@@ -95,6 +99,12 @@ The stack is deliberately small:
 * Attach an existing subtitle file to a video with one action.
 * **Download whole season** from the library, alongside whole-series and
   current-episode downloads.
+* The library header reports the media disk: total, used and free space, a
+  usage bar, and the summed size of the Movies, Series and whole-library
+  sections (`shutil.disk_usage` on the content mount plus scanned item sizes).
+* Deleting, moving or renaming an item refreshes the open screen
+  automatically: local-match and season caches are cleared, its continue
+  history is forgotten, and the library/downloads lists reload.
 
 ### Local playback (native Lampa player)
 
@@ -111,6 +121,19 @@ The stack is deliberately small:
   the Torrents/Shots source picker is not shown. The rest of the season becomes
   a Lampa playlist, so the panel's next/previous buttons and auto-next work the
   same way as with a torrent.
+* Local history is stored in a separate `localStorage` map
+  (`media_dl_local_history_v1`) because `Favorite.add` strips `_local`. The
+  card in Continue Watching remembers the last season/episode and opens it.
+  Position is shared with torrent playback through `Lampa.Timeline`, keyed by
+  the cached TMDB original title.
+* The player-panel PiP button uses the system picture-in-picture window when
+  available, otherwise an in-page mini window. Closing the system PiP
+  (`Esc`, the OS button or the end of the video) moves playback into that
+  mini window instead of stopping it.
+* While minimized, `Back`/`Esc` navigates the catalog and the film keeps
+  playing. A floating **Сейчас играет / Now playing** panel shows the poster,
+  title, season/episode and a **Продолжить / Resume** action that restores
+  the full player.
 * The plugin probes the file and chooses:
   * **direct** — raw `/stream` for MP4/M4V/WebM with one browser-decodable
     audio track; HTTP Range makes seeking instant;
@@ -585,6 +608,8 @@ The main menu contains **Медиатека / Library**:
 
 * Movies and Series sections as a poster grid with TMDB posters and localized
   titles; file counts and sizes stay under each tile;
+* the header shows disk total/used/free, a usage bar, and the summed size of
+  Movies, Series and the whole library;
 * `Enter` on a folder opens it; `Enter` on a video plays it;
 * long press (or right click) opens actions;
 * create, rename, move, delete, cross-type move;
@@ -638,6 +663,28 @@ Subtitles:
 
 The old standalone `/player` page still exists for diagnostics and uses the
 legacy copy/encode windows described below; the plugin does not open it.
+
+### Mini player and resume
+
+The panel's PiP button calls `Lampa.PlayerVideo.pip()`, which the plugin
+replaces. With browser picture-in-picture support the film moves into the
+system PiP window; otherwise the Lampa layer shrinks into a 26×14.6 em window
+in the bottom-right corner. In both cases the player layer is hidden, the
+`.player` class is removed, and `Lampa.Player.close` is guarded during the
+switch so `Controller.toContent()` cannot destroy the video.
+
+`Back`/`Esc` no longer restore the player: they navigate the catalog while
+the video keeps playing. If the system PiP window closes (`Esc`, the OS
+button or the end of the video), `leavepictureinpicture` switches playback to
+the in-page mini window, so navigation continues. A **Сейчас играет / Now
+playing** panel appears bottom-left with the poster, title, season/episode and
+a **Продолжить / Resume** action; it participates in controller focus and
+restores the full player when activated.
+
+Local history lives in `localStorage` under `media_dl_local_history_v1` and
+supplements `Favorite.add('history', …)`. Position is written to
+`Lampa.Timeline` by the TMDB original title, so a local episode and its
+torrent share one resume point.
 
 ### VOD HLS transcoding
 
@@ -709,7 +756,8 @@ From a series, a season folder or an episode:
 * **Download whole season N** uses `scope: "season"`, `season: N`,
   `file: ""`;
 * the plugin searches for a season pack, shows size/seeds/tracker and sends
-  the magnet;
+  the magnet; when a release is open, packs from its tracker are considered
+  first and other trackers only fill missing seasons;
 * media-api sets qBittorrent priorities so only that season is downloaded;
 * the organizer moves only that season into
   `Series (Year)/Season NN/`.
@@ -783,6 +831,10 @@ Authorization: Bearer <token>
 | `POST` | `/library/rename_media` | `type`, `name`, `template`, `dry_run` |
 | `POST` | `/library/identify` | `type`, `name`, `target_type`, `title`, `year`, `tmdb_id`, `imdb_id` |
 | `POST` | `/library/attach_subtitle` | `type`, `name`, `subtitle`, `lang` |
+
+`GET /library` also returns `disk: {total, used, free, library}` and
+`usage: {movies, series}`. Disk values come from `shutil.disk_usage` on the
+content mount; usage values are the summed sizes of the scanned sections.
 
 ### Playback
 

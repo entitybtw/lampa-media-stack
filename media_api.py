@@ -1630,6 +1630,24 @@ def scan_library(kind):
     return items
 
 
+def library_disk_usage(sections):
+    """Disk totals plus the space occupied by the scanned library."""
+    probe = MOVIES.parent if MOVIES.parent.exists() else BASE
+    try:
+        total, used, free = shutil.disk_usage(str(probe))
+    except OSError:
+        total = used = free = 0
+    usage = {}
+    for key, items in (sections or {}).items():
+        usage[key] = sum(int(item.get("size") or 0) for item in (items or []))
+    return {
+        "total": int(total),
+        "used": int(used),
+        "free": int(free),
+        "library": int(sum(usage.values())),
+    }, usage
+
+
 _find_cache = {}
 _find_lock = threading.Lock()
 
@@ -5506,7 +5524,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)[:300]})
                 return
-            self.send_json(200, {"ok": True, "sections": sections})
+            disk, usage = library_disk_usage(sections)
+            self.send_json(200, {"ok": True, "sections": sections, "disk": disk, "usage": usage})
             return
         if path == "/library/formats":
             if not self.require_auth():
