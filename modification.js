@@ -1763,6 +1763,19 @@
       '.media-dl-modal__value{flex:1 1 auto;font-size:.9em;word-break:break-word}',
       '.media-dl-modal__close{margin-top:1.2em;display:inline-block;padding:.55em 1.4em;border-radius:10px;background:rgba(255,255,255,.12)}',
       '.media-dl-modal__close.focus{background:rgba(255,255,255,.25)}',
+      '.media-lib-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:1.15em;padding:.35em .2em .7em}',
+      '.media-poster{position:relative;display:flex;flex-direction:column;gap:.4em;min-width:0;cursor:pointer;transition:transform .15s}',
+      '.media-poster.focus{transform:scale(1.045)}',
+      '.media-poster__art{position:relative;width:100%;padding-top:150%;border-radius:12px;overflow:hidden;background:linear-gradient(135deg,rgba(80,90,120,.55),rgba(30,34,48,.85));border:1px solid rgba(255,255,255,.1);transition:border-color .15s,box-shadow .15s}',
+      '.media-poster.focus .media-poster__art{border-color:rgba(255,255,255,.55);box-shadow:0 0 0 2px rgba(255,255,255,.22),0 10px 24px rgba(0,0,0,.45)}',
+      '.media-poster__art img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .25s}',
+      '.media-poster__art img.loaded{opacity:1}',
+      '.media-poster__initials{position:absolute;top:0;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;font-size:1.9em;font-weight:700;opacity:.5;letter-spacing:.04em}',
+      '.media-poster__badge{position:absolute;top:.45em;right:.45em;font-size:.66em;padding:.18em .5em;border-radius:999px;background:rgba(0,0,0,.62);color:#fff;white-space:nowrap}',
+      '.media-poster__title{font-size:.92em;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}',
+      '.media-poster__sub{font-size:.77em;opacity:.55;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.media-poster.media-lib-add .media-poster__art{border-style:dashed;background:transparent}',
+      '.media-poster__plus{position:absolute;top:0;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;font-size:2.3em;opacity:.5}',
       '.media-lib-section{display:flex;align-items:baseline;gap:.7em;padding:.2em .2em .1em;margin-top:.4em}',
       '.media-lib-section__title{font-size:1.05em;font-weight:600;opacity:.9}',
       '.media-lib-section__count{font-size:.8em;opacity:.5}',
@@ -2615,7 +2628,13 @@
       '&token=' + encodeURIComponent(token);
   }
 
-  function openLibraryPlayer(kind, item, videoRel, subtitles, token) {
+  function libraryHlsUrl(kind, rel, token) {
+    return API_BASE + '/hls/index.m3u8?type=' + encodeURIComponent(kind) +
+      '&name=' + encodeURIComponent(rel) +
+      '&token=' + encodeURIComponent(token);
+  }
+
+  function openLibraryPlayer(kind, item, videoRel, subtitles, token, useHls) {
     var subs = [];
     for (var i = 0; i < (subtitles || []).length; i++) {
       var sub = subtitles[i];
@@ -2633,7 +2652,7 @@
     if (item.episode) meta.push('E' + pad(item.episode));
 
     var data = {
-      url: libraryStreamUrl(kind, videoRel, token),
+      url: useHls ? libraryHlsUrl(kind, videoRel, token) : libraryStreamUrl(kind, videoRel, token),
       title: item.title || item.name || videoRel,
       subtitle: meta.join(' · '),
       subtitles: subs
@@ -2659,8 +2678,26 @@
       toast('В этой папке нет одного видеофайла', 5000);
       return;
     }
+
+    function start(subs) {
+      // Ask the server whether the browser can decode this file as-is.  4K
+      // HEVC/HDR files are served through the HLS transcoder instead, so the
+      // user gets video and not just sound.
+      getApi(
+        '/probe?type=' + encodeURIComponent(kind) +
+          '&name=' + encodeURIComponent(videoRel),
+        token,
+        function (err, info) {
+          var useHls = !err && info && info.ok && info.compatible === false &&
+            info.transcode_available !== false;
+          if (useHls) toast('Готовим совместимую версию для просмотра…', 6000);
+          openLibraryPlayer(kind, item, videoRel, subs, token, useHls);
+        }
+      );
+    }
+
     if (item.subtitles && item.subtitles.length) {
-      openLibraryPlayer(kind, item, videoRel, item.subtitles, token);
+      start(item.subtitles);
       return;
     }
     getApi(
@@ -2668,7 +2705,7 @@
         '&name=' + encodeURIComponent(videoRel),
       token,
       function (err, data) {
-        openLibraryPlayer(kind, item, videoRel, (data && data.items) || [], token);
+        start((data && data.items) || []);
       }
     );
   }
@@ -3087,6 +3124,7 @@
     var selectedKey = '';
     var timer = null;
     var loading = false;
+    var lastSignature = '';
 
     head.append(title).append(hint);
     scroll.append(list);
@@ -3115,12 +3153,36 @@
       try { scroll.update($(element)); } catch (e) {}
     }
 
+    function libraryColumns() {
+      var grid = list.find('.media-lib-grid')[0];
+      if (!grid) return 1;
+      var style = window.getComputedStyle ? window.getComputedStyle(grid) : null;
+      var columns = style && style.gridTemplateColumns
+        ? style.gridTemplateColumns.split(' ').filter(Boolean).length
+        : 1;
+      return Math.max(1, columns);
+    }
+
     function moveFocus(delta) {
-      var items = list.find('.media-dl-item');
+      var items = list.find('.media-poster');
       if (!items.length) return;
       var current = last ? items.index(last) : -1;
       if (current < 0) current = 0;
       var next = current + delta;
+      if (next < 0) {
+        try { Lampa.Controller.toggle('head'); } catch (e) {}
+        return;
+      }
+      if (next >= items.length) return;
+      focusTarget(items.get(next));
+    }
+
+    function moveColumn(delta) {
+      var items = list.find('.media-poster');
+      if (!items.length) return;
+      var current = last ? items.index(last) : -1;
+      if (current < 0) current = 0;
+      var next = current + delta * libraryColumns();
       if (next < 0) {
         try { Lampa.Controller.toggle('head'); } catch (e) {}
         return;
@@ -3150,62 +3212,81 @@
     }
 
     function buildAddFolder(kind) {
-      var row = $('<div class="media-dl-item media-lib-add selector"></div>');
-      row.append($('<div class="media-dl-item__title"></div>').text('＋ Новая папка в разделе ' + libraryRootName(kind)));
-      row.on('hover:focus', function () {
+      var tile = $('<div class="media-poster media-lib-add selector"></div>');
+      var art = $('<div class="media-poster__art"></div>');
+      art.append($('<div class="media-poster__plus"></div>').text('＋'));
+      tile.append(art);
+      tile.append($('<div class="media-poster__title"></div>').text('Новая папка'));
+      tile.append($('<div class="media-poster__sub"></div>').text(libraryRootName(kind)));
+      tile.on('hover:focus', function () {
         last = this;
         try { scroll.update($(this)); } catch (e) {}
       });
-      row.on('hover:enter', function () { createFolder(kind); });
-      row.on('click', function (event) {
+      tile.on('hover:enter', function () { createFolder(kind); });
+      tile.on('click', function (event) {
         event.preventDefault();
         createFolder(kind);
       });
-      return row;
+      return tile;
     }
 
     function buildLibraryItem(kind, item) {
-      var row = $('<div class="media-dl-item selector"></div>')
+      var tile = $('<div class="media-poster selector"></div>')
         .attr('data-key', kind + ':' + item.rel);
-      var top = $('<div class="media-dl-item__top"></div>');
-      top.append($('<div class="media-dl-item__title"></div>').text(item.name));
-      top.append(
-        $('<div class="media-dl-item__badge"></div>')
-          .addClass(item.is_dir ? 'done' : 'active')
-          .text(item.is_dir ? 'Папка' : 'Файл')
+      var art = $('<div class="media-poster__art"></div>');
+      art.append(
+        $('<div class="media-poster__initials"></div>').text(
+          libraryInitials(item.title || item.name)
+        )
       );
-      row.append(top);
+      var img = $('<img alt="">');
+      art.append(img);
+      art.append(
+        $('<div class="media-poster__badge"></div>').text(
+          item.is_dir ? (kind === 'series' ? 'Сериал' : 'Фильм') : 'Файл'
+        )
+      );
+      tile.append(art);
 
-      var meta = $('<div class="media-dl-item__meta"></div>');
-      var parts = [];
-      if (item.videos) parts.push(item.videos + ' ' + plural(item.videos, 'видео', 'видео', 'видео'));
-      if (item.size) parts.push(mediaBytes(item.size));
-      if (item.parent) parts.push('в «' + item.parent + '»');
-      for (var i = 0; i < parts.length; i++) meta.append($('<span></span>').text(parts[i]));
-      row.append(meta);
+      var title = $('<div class="media-poster__title"></div>')
+        .text(item.title || item.name);
+      tile.append(title);
 
-      row.on('hover:focus', function () {
+      var extra = [];
+      if (item.videos && item.videos > 1) {
+        extra.push(item.videos + ' ' + plural(item.videos, 'файл', 'файла', 'файлов'));
+      } else if (item.size) {
+        extra.push(mediaBytes(item.size));
+      }
+      var sub = $('<div class="media-poster__sub"></div>')
+        .attr('data-extra', extra.join(' · '))
+        .text([item.year, extra.join(' · ')].filter(Boolean).join(' · '));
+      tile.append(sub);
+
+      libraryPosterApply(kind, item, img, title, sub);
+
+      tile.on('hover:focus', function () {
         last = this;
         selectedKey = kind + ':' + item.rel;
         try { scroll.update($(this)); } catch (e) {}
       });
-      row.on('hover:enter', function () {
+      tile.on('hover:enter', function () {
         if (kind === 'series' && item.is_dir) openLibraryBrowse(kind, item);
         else openLibraryFull(kind, item);
       });
-      row.on('hover:long', function () {
+      tile.on('hover:long', function () {
         openLibraryActions(kind, item);
       });
-      row.on('click', function (event) {
+      tile.on('click', function (event) {
         event.preventDefault();
         if (kind === 'series' && item.is_dir) openLibraryBrowse(kind, item);
         else openLibraryFull(kind, item);
       });
-      row.on('contextmenu', function (event) {
+      tile.on('contextmenu', function (event) {
         event.preventDefault();
         openLibraryActions(kind, item);
       });
-      return row;
+      return tile;
     }
 
     function createFolder(kind) {
@@ -3242,21 +3323,24 @@
         );
         section.append($('<div class="media-lib-section__count"></div>').text(String(items.length)));
         list.append(section);
-        list.append(buildAddFolder(kind));
+
+        var grid = $('<div class="media-lib-grid"></div>');
+        grid.append(buildAddFolder(kind));
         if (!items.length) {
-          list.append($('<div class="media-lib-empty"></div>').text('Пока пусто'));
-          continue;
+          grid.append($('<div class="media-lib-empty"></div>').text('Пока пусто'));
+        } else {
+          for (var i = 0; i < items.length; i++) {
+            grid.append(buildLibraryItem(kind, items[i]));
+          }
         }
-        for (var i = 0; i < items.length; i++) {
-          list.append(buildLibraryItem(kind, items[i]));
-        }
+        list.append(grid);
       }
 
       var target = null;
       if (selectedKey) {
-        target = list.find('.media-dl-item[data-key="' + selectedKey + '"]')[0] || null;
+        target = list.find('.media-poster[data-key="' + selectedKey + '"]')[0] || null;
       }
-      if (!target) target = list.find('.media-dl-item')[0] || null;
+      if (!target) target = list.find('.media-poster')[0] || null;
       if (target) {
         last = target;
         if (isActiveScreen() && controllerName() === 'content') focusTarget(target);
@@ -3286,6 +3370,13 @@
         }
         sections = (data && data.sections) || { movies: [], series: [] };
         librarySectionsCache = sections;
+        var signature = JSON.stringify(sections);
+        if (signature === lastSignature && list.children().length) {
+          var count = (sections.movies || []).length + (sections.series || []).length;
+          setHint(count + ' ' + plural(count, 'элемент', 'элемента', 'элементов') + ' · Enter — открыть, долгое нажатие — действия');
+          return;
+        }
+        lastSignature = signature;
         renderList();
       });
     }
@@ -3329,17 +3420,22 @@
           try { Lampa.Controller.collectionFocus(last || false, scroll.render()); } catch (e) {}
         },
         left: function () {
-          Lampa.Controller.toggle('menu');
+          var items = list.find('.media-poster');
+          var index = last ? items.index(last) : -1;
+          if (index < 0 || index % libraryColumns() === 0) Lampa.Controller.toggle('menu');
+          else moveFocus(-1);
         },
         right: function () {
           moveFocus(1);
         },
         up: function () {
-          if (!last || list.find('.media-dl-item').index(last) <= 0) Lampa.Controller.toggle('head');
-          else moveFocus(-1);
+          var items = list.find('.media-poster');
+          var index = last ? items.index(last) : -1;
+          if (index < 0 || index - libraryColumns() < 0) Lampa.Controller.toggle('head');
+          else moveColumn(-1);
         },
         down: function () {
-          moveFocus(1);
+          moveColumn(1);
         },
         back: function () {
           Lampa.Activity.backward();
@@ -3582,6 +3678,125 @@
     libraryTmdbSearch(local, callback);
   }
 
+  // ------------------------------------------------------------------
+  // poster grid: resolve TMDB posters and localized titles in the
+  // background, keep them in localStorage so the grid opens instantly.
+  // ------------------------------------------------------------------
+  var libraryPosterCache = {};
+  var libraryPosterQueue = [];
+  var libraryPosterActive = 0;
+  var libraryPosterLoaded = false;
+
+  function libraryInitials(text) {
+    var words = String(text || '?')
+      .replace(/[^0-9A-Za-zА-Яа-яЁё ]+/g, ' ')
+      .trim()
+      .split(/\s+/);
+    var out = '';
+    for (var i = 0; i < words.length && out.length < 2; i++) {
+      if (words[i]) out += words[i].charAt(0).toUpperCase();
+    }
+    return out || '?';
+  }
+
+  function libraryPosterStoreLoad() {
+    if (libraryPosterLoaded) return;
+    libraryPosterLoaded = true;
+    try {
+      var raw = localStorage.getItem('media_dl_posters_v1');
+      var parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === 'object') libraryPosterCache = parsed;
+    } catch (e) {}
+  }
+
+  function libraryPosterStoreSave() {
+    try {
+      var keys = Object.keys(libraryPosterCache);
+      if (keys.length > 600) {
+        for (var i = 0; i < keys.length - 600; i++) delete libraryPosterCache[keys[i]];
+      }
+      localStorage.setItem('media_dl_posters_v1', JSON.stringify(libraryPosterCache));
+    } catch (e) {}
+  }
+
+  function libraryPosterKey(kind, item) {
+    return kind + '|' + (item.tmdbid || '') + '|' +
+      (item.title || item.name || '') + '|' + (item.year || '');
+  }
+
+  function libraryPosterPump() {
+    while (libraryPosterActive < 3 && libraryPosterQueue.length) {
+      var task = libraryPosterQueue.shift();
+      libraryPosterActive++;
+      task(function () {
+        libraryPosterActive--;
+        libraryPosterPump();
+      });
+    }
+  }
+
+  function libraryPosterResolve(kind, item, callback) {
+    libraryPosterStoreLoad();
+    var key = libraryPosterKey(kind, item);
+    if (Object.prototype.hasOwnProperty.call(libraryPosterCache, key)) {
+      callback(libraryPosterCache[key]);
+      return;
+    }
+    libraryPosterQueue.push(function (done) {
+      libraryTmdbResolve({
+        kind: kind,
+        title: item.title || item.name || '',
+        year: item.year || '',
+        tmdbid: item.tmdbid || '',
+        imdbid: item.imdbid || ''
+      }, function (method, id) {
+        if (!id || !Lampa.Api.sources.tmdb.get) {
+          libraryPosterCache[key] = null;
+          libraryPosterStoreSave();
+          done();
+          callback(null);
+          return;
+        }
+        Lampa.Api.sources.tmdb.get(method + '/' + id, {}, function (json) {
+          json = json || {};
+          var data = {
+            id: String(id),
+            poster: json.poster_path ? Lampa.Api.img(json.poster_path, 'w300') : '',
+            title: json.title || json.name || '',
+            original_title: json.original_title || json.original_name || '',
+            year: String(json.release_date || json.first_air_date || '').slice(0, 4),
+            overview: json.overview || ''
+          };
+          libraryPosterCache[key] = data;
+          libraryPosterStoreSave();
+          done();
+          callback(data);
+        }, function () {
+          libraryPosterCache[key] = null;
+          libraryPosterStoreSave();
+          done();
+          callback(null);
+        });
+      });
+    });
+    libraryPosterPump();
+  }
+
+  function libraryPosterApply(kind, item, img, titleEl, subEl) {
+    var extra = subEl.attr('data-extra') || '';
+    libraryPosterResolve(kind, item, function (data) {
+      if (!data) return;
+      if (data.poster) {
+        img.attr('src', data.poster);
+        img.one('load', function () { img.addClass('loaded'); });
+        if (img[0] && img[0].complete && img[0].naturalWidth) img.addClass('loaded');
+      }
+      if (data.title) titleEl.text(data.title);
+      var year = data.year || item.year || '';
+      subEl.text([year, extra].filter(Boolean).join(' · '));
+    });
+  }
+
   function libraryTmdbReviews(json) {
     var list = (json && json.results) || [];
     var out = [];
@@ -3821,14 +4036,119 @@
     });
   }
 
+  var localMatchCache = {};
+
+  function localMatchCardKind(card) {
+    var type = String(card.media_type || '').toLowerCase();
+    if (type === 'tv' || type === 'series') return 'series';
+    if (type === 'movie' || type === 'film') return 'movies';
+    if (card.first_air_date || (card.name && !card.release_date)) return 'series';
+    return 'movies';
+  }
+
+  // The auto-start logic below normally opens the torrent source menu as soon
+  // as an online card is loaded.  When a local copy exists we want the card to
+  // stay open so the user can choose between local playback and torrents.
+  // These helpers let both parts wait for the local lookup result.
+  function localMatchFinish(body, found) {
+    body.data('localMatchBusy', false);
+    body.data('localMatchDone', true);
+    body.data('localMatchPending', false);
+    body.data('localMatchFound', Boolean(found));
+    var callbacks = body.data('localMatchCallbacks') || [];
+    body.data('localMatchCallbacks', []);
+    for (var i = 0; i < callbacks.length; i++) {
+      try { callbacks[i](Boolean(found)); } catch (e) {}
+    }
+  }
+
+  function localMatchWait(body, callback) {
+    if (!body || !body.data('localMatchPending')) {
+      callback(Boolean(body && body.data('localMatchFound')));
+      return;
+    }
+    var callbacks = body.data('localMatchCallbacks') || [];
+    callbacks.push(callback);
+    body.data('localMatchCallbacks', callbacks);
+    // Never block a card forever if the lookup hangs.
+    setTimeout(function () {
+      if (body.data('localMatchPending')) localMatchFinish(body, false);
+    }, 5000);
+  }
+
+  // Any online movie or series card gets a "Смотреть локально" button when
+  // the library already has a matching file.  The torrent and other source
+  // buttons stay in place; local playback is just offered next to them.
+  function maybeAddLocalMatch(card, body) {
+    if (!card || card._local) return;
+    if (body.data('localMatchBusy') || body.data('localMatchDone')) return;
+    var token = getToken();
+    if (!token) return;
+    var kind = localMatchCardKind(card);
+    var title = card.title || card.name || '';
+    var original = card.original_title || card.original_name || '';
+    var year = String(card.release_date || card.first_air_date || '').slice(0, 4);
+    var tmdbid = card.id || '';
+    var cacheKey = kind + '|' + tmdbid + '|' + title + '|' + year;
+    body.data('localMatchBusy', true);
+    body.data('localMatchPending', true);
+    body.data('localMatchFound', false);
+
+    function apply(match) {
+      localMatchFinish(body, Boolean(match));
+      if (!match) return;
+      if (body.find('.button--local-match').length) return;
+      var button = $(
+        '<div class="full-start__button selector button--local-match">' +
+          '<svg><use xlink:href="#sprite-play"></use></svg>' +
+          '<span>Смотреть локально</span>' +
+        '</div>'
+      );
+      button.on('hover:enter', function () { openLibraryFull(kind, match); });
+      button.on('click', function (event) {
+        event.preventDefault();
+        openLibraryFull(kind, match);
+      });
+      // Put it next to the main actions, not inside the source container:
+      // the container may still be hidden while torrents are being searched,
+      // and a source entry there would make Lampa auto-play it.
+      var actions = body.find('.full-start-new__buttons');
+      if (actions.length) actions.append(button);
+      else body.find('.buttons--container').prepend(button);
+      toast('Найдена локальная копия: ' + (match.title || match.name || ''), 3500);
+    }
+
+    if (Object.prototype.hasOwnProperty.call(localMatchCache, cacheKey)) {
+      apply(localMatchCache[cacheKey]);
+      return;
+    }
+    getApi(
+      '/library/find?type=' + encodeURIComponent(kind) +
+        '&title=' + encodeURIComponent(title) +
+        '&original_title=' + encodeURIComponent(original) +
+        '&year=' + encodeURIComponent(year) +
+        '&tmdbid=' + encodeURIComponent(tmdbid),
+      token,
+      function (err, data) {
+        var match = (!err && data && data.match) || null;
+        localMatchCache[cacheKey] = match;
+        apply(match);
+      }
+    );
+  }
+
   function bindLocalFullCard() {
     if (localFullBound || !window.Lampa || !Lampa.Listener) return;
     localFullBound = true;
     Lampa.Listener.follow('full', function (event) {
       if (!event || event.type !== 'complite') return;
       var card = event.data && event.data.movie;
-      if (!card || !card._local) return;
+      if (!card) return;
       var body = event.body || $(document);
+      if (!card._local) {
+        maybeAddLocalMatch(card, body);
+        return;
+      }
       body.find('.button--local-play').remove();
       var button = $(
         '<div class="full-start__button selector button--local-play">' +
@@ -5351,13 +5671,19 @@
       state.torrentItems = [];
       state.fileItems = [];
 
-      if (isSeries(card)) {
-        var seriesAuto = true;
-        try { seriesAuto = localStorage.getItem('media_autoseries') !== 'false'; } catch (e) {}
-        if (seriesAuto) startSeries(event.body || $(document), card);
-      } else {
-        startMovie(event.body || $(document));
-      }
+      var body = event.body || $(document);
+      localMatchWait(body, function (found) {
+        // A local copy is offered as a separate button; keep the card open
+        // instead of immediately running the torrent source menu.
+        if (found) return;
+        if (isSeries(card)) {
+          var seriesAuto = true;
+          try { seriesAuto = localStorage.getItem('media_autoseries') !== 'false'; } catch (e) {}
+          if (seriesAuto) startSeries(body, card);
+        } else {
+          startMovie(body);
+        }
+      });
     });
 
     Lampa.Listener.follow('torrent', function (event) {

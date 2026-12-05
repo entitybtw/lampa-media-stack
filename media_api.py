@@ -16,11 +16,13 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 import urllib.error
@@ -1591,6 +1593,84 @@ def scan_library(kind):
     return items
 
 
+_find_cache = {}
+_find_lock = threading.Lock()
+
+
+def _match_norm(text):
+    value = str(text or "").lower().replace("ё", "е")
+    value = re.sub(r"[^0-9a-zа-я]+", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def find_library_match(kind, title, original_title="", year="", tmdbid=""):
+    """Find a local library item for an online card.
+
+    Titles are compared in both the localized and the original language, and
+    the year is used to break ties, so an online card can offer a local copy
+    without the user having to browse the library first.
+    """
+    _root, canonical = library_root(kind)
+    now = time.time()
+    with _find_lock:
+        cached = _find_cache.get(canonical)
+    if cached and now - cached[0] < 20:
+        items = cached[1]
+    else:
+        items = scan_library(canonical)
+        with _find_lock:
+            _find_cache[canonical] = (now, items)
+
+    wanted = []
+    for value in (title, original_title):
+        normalized = _match_norm(value)
+        if normalized and normalized not in wanted:
+            wanted.append(normalized)
+    year = str(year or "").strip()[:4]
+    tmdbid = str(tmdbid or "").strip()
+
+    best = None
+    best_score = -999
+    for item in items:
+        score = 0
+        item_tmdb = str(item.get("tmdbid") or "").strip()
+        tmdb_hit = bool(tmdbid and item_tmdb and tmdbid == item_tmdb)
+        if tmdb_hit:
+            score += 12
+        matched = tmdb_hit
+        for name in (item.get("title"), item.get("name"), item.get("title_rel")):
+            candidate = _match_norm(name)
+            if not candidate:
+                continue
+            for want in wanted:
+                if candidate == want:
+                    score = max(score, 6)
+                    matched = True
+                elif want in candidate or candidate in want:
+                    score = max(score, 4)
+                    matched = True
+        if not matched:
+            continue
+        item_year = str(item.get("year") or "").strip()
+        if year and item_year:
+            try:
+                delta = abs(int(item_year) - int(year))
+            except ValueError:
+                delta = 99
+            if delta == 0:
+                score += 2
+            elif delta <= 1:
+                score += 1
+            else:
+                score -= 3
+        if score > best_score:
+            best_score = score
+            best = item
+    if best is not None and best_score >= 3:
+        return {"match": best, "score": best_score, "type": canonical}
+    return {"match": None, "score": best_score, "type": canonical}
+
+
 def _cleanup_empty(path, stop):
     path = Path(path)
     stop = Path(stop)
@@ -1933,7 +2013,9 @@ JUNK_DIR_RE = re.compile(
     r"deleted[\s._-]*scenes?|interviews?|samples?|trailers?|bonus)$"
 )
 SEASON_DIR_RE = re.compile(
-    r"(?i)^(?:(?:season|сезон|s)\s*\d{1,2}|\d{1,2}\s*(?:season|сезон))$"
+    # Accept "Season 1", "S01", and real-world variants such as
+    # "Season 1 (BluRay)" or "Season 2 (AMZN WEB-DL)".
+    r"(?i)^(?:(?:season|сезон|s)\s*\d{1,2}\b|\d{1,2}\s*(?:season|сезон)\b)"
 )
 
 
@@ -2748,6 +2830,536 @@ STREAM_TYPES = {
 
 
 # --------------------------------------------------------------------------
+# compatible playback (HLS transcoding for 4K HEVC/HDR files)
+#
+# Browsers cannot decode most 4K HEVC/HDR files.  The box has no GPU, so a
+# full real-time software transcode is not always possible either.  We write
+# an EVENT HLS playlist while ffmpeg transcodes the file, which lets the
+# player start after the first few segments and keeps the already transcoded
+# segments on disk for instant replays.
+# --------------------------------------------------------------------------
+
+TRANSCODE_DIR = Path(os.environ.get("MEDIA_TRANSCODE_DIR", str(BASE / "cache" / "transcode")))
+TRANSCODE_WIDTH = int(os.environ.get("MEDIA_TRANSCODE_WIDTH", "1280"))
+TRANSCODE_CRF = int(os.environ.get("MEDIA_TRANSCODE_CRF", "24"))
+TRANSCODE_SEGMENT = int(os.environ.get("MEDIA_TRANSCODE_SEGMENT", "4"))
+TRANSCODE_CACHE_GB = float(os.environ.get("MEDIA_TRANSCODE_CACHE_GB", "12"))
+TRANSCODE_MIN_FREE_GB = float(os.environ.get("MEDIA_TRANSCODE_MIN_FREE_GB", "1.5"))
+FFMPEG = os.environ.get("MEDIA_FFMPEG", "/usr/bin/ffmpeg")
+FFPROBE = os.environ.get("MEDIA_FFPROBE", "/usr/bin/ffprobe")
+DIRECT_CONTAINERS = {".mp4", ".m4v", ".webm"}
+DIRECT_VIDEO_CODECS = {"h264", "vp8", "vp9", "av1"}
+DIRECT_AUDIO_CODECS = {"aac", "mp3", "opus", "vorbis"}
+HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+
+_probe_cache = {}
+_probe_lock = threading.Lock()
+_hls_jobs = {}
+_hls_lock = threading.Lock()
+
+
+def _file_stamp(path):
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return (0, 0)
+    return (stat.st_size, int(stat.st_mtime))
+
+
+def probe_media(path):
+    """Return the streams that matter for browser playback."""
+    path = Path(path)
+    size, mtime = _file_stamp(path)
+    cache_key = (str(path), size, mtime)
+    with _probe_lock:
+        cached = _probe_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    info = {"ok": False, "video": None, "audio": [], "duration": 0.0}
+    if not os.path.exists(FFPROBE):
+        info["error"] = "ffprobe missing"
+        with _probe_lock:
+            _probe_cache[cache_key] = info
+        return info
+
+    try:
+        proc = subprocess.run(
+            [FFPROBE, "-v", "error", "-print_format", "json",
+             "-show_streams", "-show_format", str(path)],
+            capture_output=True, text=True, timeout=40,
+        )
+        data = json.loads(proc.stdout or "{}")
+    except Exception as exc:
+        info["error"] = str(exc)[:200]
+        with _probe_lock:
+            _probe_cache[cache_key] = info
+        return info
+
+    streams = data.get("streams") or []
+    videos = [
+        stream for stream in streams
+        if stream.get("codec_type") == "video"
+        and not (stream.get("disposition") or {}).get("attached_pic")
+    ]
+    audios = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    if videos:
+        video = videos[0]
+        pix_fmt = str(video.get("pix_fmt") or "").lower()
+        try:
+            bit_depth = int(video.get("bits_per_raw_sample") or 0)
+        except (TypeError, ValueError):
+            bit_depth = 0
+        if not bit_depth:
+            bit_depth = 10 if "10" in pix_fmt else (12 if "12" in pix_fmt else 8)
+        info["video"] = {
+            "index": video.get("index"),
+            "codec": str(video.get("codec_name") or "").lower(),
+            "width": int(video.get("width") or 0),
+            "height": int(video.get("height") or 0),
+            "pix_fmt": pix_fmt,
+            "color_transfer": str(video.get("color_transfer") or "").lower(),
+            "color_primaries": str(video.get("color_primaries") or "").lower(),
+            "bit_depth": bit_depth,
+        }
+    info["audio"] = [
+        {
+            "index": audio.get("index"),
+            "codec": str(audio.get("codec_name") or "").lower(),
+            "channels": int(audio.get("channels") or 0),
+            "language": str((audio.get("tags") or {}).get("language") or "").lower(),
+            "title": (audio.get("tags") or {}).get("title") or "",
+        }
+        for audio in audios
+    ]
+    try:
+        info["duration"] = float((data.get("format") or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        info["duration"] = 0.0
+    info["ok"] = bool(info["video"])
+    with _probe_lock:
+        _probe_cache[cache_key] = info
+    return info
+
+
+def media_compatibility(path):
+    """Say whether a browser can play the file as-is, and why not."""
+    info = probe_media(path)
+    result = {
+        "ok": True,
+        "compatible": True,
+        "transcode_available": bool(os.path.exists(FFMPEG) and os.path.exists(FFPROBE)),
+        "reasons": [],
+        "video": info.get("video"),
+        "audio": info.get("audio") or [],
+        "duration": info.get("duration") or 0.0,
+    }
+    if not info.get("ok"):
+        # Without a probe we cannot make a good decision, so keep the original.
+        result["reasons"].append("probe-failed")
+        return result
+
+    video = info["video"]
+    suffix = Path(path).suffix.lower()
+    reasons = result["reasons"]
+    if suffix not in DIRECT_CONTAINERS:
+        reasons.append("container")
+    if video["codec"] not in DIRECT_VIDEO_CODECS:
+        reasons.append("video-codec")
+    if video["pix_fmt"] not in ("yuv420p", "yuvj420p"):
+        reasons.append("pixel-format")
+    if video["width"] > 1920 or video["height"] > 1080:
+        reasons.append("resolution")
+    if video["color_transfer"] in HDR_TRANSFERS or video["color_primaries"] == "bt2020":
+        reasons.append("hdr")
+    for audio in info.get("audio") or []:
+        if audio["codec"] not in DIRECT_AUDIO_CODECS:
+            reasons.append("audio-codec")
+            break
+    result["compatible"] = not reasons
+    return result
+
+
+def _pick_audio_index(info):
+    """Prefer the Russian dub, then an untagged track, then the first one."""
+    audio = info.get("audio") or []
+    if not audio:
+        return None
+    for track in audio:
+        if track.get("language") in ("rus", "ru"):
+            return track.get("index")
+    for track in audio:
+        if track.get("language") in ("", "und"):
+            return track.get("index")
+    return audio[0].get("index")
+
+
+def _hls_profile():
+    return "h264-%d-crf%d-aac" % (TRANSCODE_WIDTH, TRANSCODE_CRF)
+
+
+def hls_key(path):
+    size, mtime = _file_stamp(path)
+    raw = "%s|%d|%d|%s" % (Path(path).resolve(), size, mtime, _hls_profile())
+    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:20]
+
+
+def _hls_dir(key):
+    return TRANSCODE_DIR / key
+
+
+def _playlist_done(text):
+    return "#EXT-X-ENDLIST" in (text or "")
+
+
+def _transcode_gc(keep_key=None):
+    """Drop the oldest cached transcodes when the cache or disk is full."""
+    try:
+        TRANSCODE_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    entries = []
+    try:
+        for directory in TRANSCODE_DIR.iterdir():
+            if not directory.is_dir():
+                continue
+            size = 0
+            latest = 0.0
+            try:
+                for item in directory.iterdir():
+                    if not item.is_file():
+                        continue
+                    stat = item.stat()
+                    size += stat.st_size
+                    latest = max(latest, stat.st_mtime)
+            except OSError:
+                pass
+            entries.append((latest, size, directory))
+    except OSError:
+        return
+
+    total = sum(size for _latest, size, _dir in entries)
+    cap = TRANSCODE_CACHE_GB * (1024 ** 3)
+    try:
+        free = shutil.disk_usage(TRANSCODE_DIR).free
+    except OSError:
+        free = 0
+    min_free = TRANSCODE_MIN_FREE_GB * (1024 ** 3)
+    for _latest, size, directory in sorted(entries, key=lambda entry: entry[0]):
+        if total <= cap and free >= min_free:
+            break
+        if keep_key and directory.name == keep_key:
+            continue
+        job = _hls_jobs.get(directory.name)
+        if job and job.get("proc") and job["proc"].poll() is None:
+            continue
+        try:
+            shutil.rmtree(directory)
+            total -= size
+            free += size
+            log.info("transcode cache: removed %s (%.1f MB)", directory.name, size / (1024 ** 2))
+        except OSError:
+            pass
+
+
+def _start_hls_job(path, key, info=None):
+    path = Path(path)
+    info = info or probe_media(path)
+    directory = _hls_dir(key)
+    directory.mkdir(parents=True, exist_ok=True)
+    for old in directory.glob("seg_*.ts"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    for name in ("index.m3u8", "ffmpeg.log", "meta.json"):
+        try:
+            (directory / name).unlink()
+        except OSError:
+            pass
+
+    video = info.get("video") or {}
+    source_width = int(video.get("width") or 0)
+    width = min(TRANSCODE_WIDTH, source_width) if source_width else TRANSCODE_WIDTH
+    width -= width % 2
+    width = max(160, width)
+    heavy = bool(video) and (
+        int(video.get("width") or 0) >= 2000 or int(video.get("bit_depth") or 8) > 8
+    )
+    audio_index = _pick_audio_index(info)
+
+    command = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-y"]
+    if heavy:
+        # Skipping the HEVC deblocking filter buys roughly 10% on this CPU.
+        # The output is downscaled, so the artefacts are not noticeable.
+        command += ["-skip_loop_filter", "all", "-flags2", "+fast"]
+    command += ["-i", str(path), "-map", "0:v:0"]
+    if audio_index is not None:
+        command += ["-map", "0:%d" % int(audio_index)]
+    keyframe = max(24, TRANSCODE_SEGMENT * 24)
+    command += [
+        "-vf", "scale=%d:-2:flags=fast_bilinear,format=yuv420p" % width,
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", str(TRANSCODE_CRF),
+        "-g", str(keyframe), "-keyint_min", str(keyframe), "-sc_threshold", "0",
+        "-c:a", "aac", "-ac", "2", "-b:a", "160k",
+        "-f", "hls", "-hls_time", str(TRANSCODE_SEGMENT), "-hls_list_size", "0",
+        "-hls_playlist_type", "event",
+        "-hls_segment_filename", str(directory / "seg_%05d.ts"),
+        str(directory / "index.m3u8"),
+    ]
+    meta = {
+        "key": key,
+        "source": str(path),
+        "width": width,
+        "duration": info.get("duration") or 0,
+        "audio_index": audio_index,
+        "started": time.time(),
+    }
+    try:
+        (directory / "meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+    log_file = open(directory / "ffmpeg.log", "ab")
+    log.info(
+        "transcode: starting %s -> %s (%dp, audio=%s)",
+        path.name, key, width, audio_index,
+    )
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=log_file,
+        stderr=log_file,
+        start_new_session=True,
+        cwd=str(directory),
+    )
+    _hls_jobs[key] = {
+        "proc": proc,
+        "log": log_file,
+        "started": time.time(),
+        "path": str(path),
+    }
+    return key
+
+
+def _stop_hls_job(key):
+    job = _hls_jobs.pop(key, None)
+    if not job:
+        return
+    proc = job.get("proc")
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    try:
+        if job.get("log"):
+            job["log"].close()
+    except Exception:
+        pass
+
+
+def ensure_hls_job(path):
+    path = Path(path)
+    key = hls_key(path)
+    with _hls_lock:
+        directory = _hls_dir(key)
+        playlist = directory / "index.m3u8"
+        try:
+            text = playlist.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        if _playlist_done(text):
+            return key
+        job = _hls_jobs.get(key)
+        if job and job.get("proc") and job["proc"].poll() is None:
+            return key
+        # The box has no GPU and one 4K HEVC transcode already uses most of
+        # the CPU.  Running two jobs at once makes both of them unusably slow,
+        # so the newest request wins and the previous job is stopped.
+        for other_key, other_job in list(_hls_jobs.items()):
+            if other_key == key:
+                continue
+            proc = other_job.get("proc")
+            if proc and proc.poll() is None:
+                log.info(
+                    "transcode: stopping %s to free CPU for %s", other_key, key
+                )
+                _stop_hls_job(other_key)
+        _transcode_gc(keep_key=key)
+        return _start_hls_job(path, key, probe_media(path))
+
+
+def _wait_for_playlist(key, min_segments=2, timeout=25.0):
+    playlist = _hls_dir(key) / "index.m3u8"
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            text = playlist.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        if _playlist_done(text) or text.count("#EXTINF:") >= min_segments:
+            return text
+        job = _hls_jobs.get(key)
+        if (
+            job and job.get("proc") and job["proc"].poll() is not None
+            and not text.count("#EXTINF:")
+        ):
+            break
+        time.sleep(0.4)
+    try:
+        return playlist.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def hls_playlist_text(key, token):
+    """Return a complete VOD playlist, including segments not written yet.
+
+    hls.js treats an EVENT playlist as live and starts at the live edge, which
+    would skip the beginning of the movie.  A VOD playlist that already lists
+    every segment makes it start at 0; the segment endpoint waits for ffmpeg
+    to reach the requested part.
+    """
+    directory = _hls_dir(key)
+    try:
+        text = (directory / "index.m3u8").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        text = ""
+
+    produced = []
+    pending_duration = None
+    for line in text.splitlines():
+        value = line.strip()
+        if value.startswith("#EXTINF:"):
+            try:
+                pending_duration = float(value.split(":", 1)[1].split(",", 1)[0])
+            except (ValueError, IndexError):
+                pending_duration = TRANSCODE_SEGMENT
+        elif value and not value.startswith("#"):
+            produced.append((pending_duration or TRANSCODE_SEGMENT, os.path.basename(value)))
+            pending_duration = None
+
+    segment_duration = produced[0][0] if produced else float(TRANSCODE_SEGMENT)
+    if segment_duration <= 0:
+        segment_duration = float(TRANSCODE_SEGMENT)
+    total_duration = 0.0
+    try:
+        meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+        total_duration = float(meta.get("duration") or 0)
+    except Exception:
+        pass
+    total_segments = len(produced)
+    if not _playlist_done(text) and total_duration > 0:
+        total_segments = max(total_segments, int(math.ceil(total_duration / segment_duration)))
+
+    def segment_url(index):
+        name = "seg_%05d.ts" % index
+        return (
+            "/hls/segment?key=%s&name=%s&token=%s"
+            % (urllib.parse.quote(key), urllib.parse.quote(name), urllib.parse.quote(token))
+        )
+
+    out = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        "#EXT-X-TARGETDURATION:%d" % max(1, int(math.ceil(segment_duration))),
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+    ]
+    for index in range(total_segments):
+        if index < len(produced):
+            duration, name = produced[index]
+            out.append("#EXTINF:%.6f," % duration)
+            out.append(
+                "/hls/segment?key=%s&name=%s&token=%s"
+                % (urllib.parse.quote(key), urllib.parse.quote(name), urllib.parse.quote(token))
+            )
+        else:
+            out.append("#EXTINF:%.6f," % segment_duration)
+            out.append(segment_url(index))
+    out.append("#EXT-X-ENDLIST")
+    return "\n".join(out) + "\n"
+
+
+def hls_status(key):
+    directory = _hls_dir(key)
+    try:
+        text = (directory / "index.m3u8").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        text = ""
+    segments = 0
+    duration = 0.0
+    for line in text.splitlines():
+        if line.startswith("#EXTINF:"):
+            segments += 1
+            try:
+                duration += float(line.split(":", 1)[1].split(",", 1)[0])
+            except (ValueError, IndexError):
+                pass
+    done = _playlist_done(text)
+    job = _hls_jobs.get(key)
+    running = bool(job and job.get("proc") and job["proc"].poll() is None)
+    error = ""
+    if job and not running:
+        returncode = job["proc"].returncode
+        if returncode not in (0, None):
+            error = "ffmpeg exited with code %s" % returncode
+            try:
+                tail = (directory / "ffmpeg.log").read_text(
+                    encoding="utf-8", errors="ignore"
+                )[-800:]
+                if tail.strip():
+                    error += ": " + tail.strip().splitlines()[-1][:300]
+            except OSError:
+                pass
+        try:
+            if job.get("log"):
+                job["log"].close()
+        except Exception:
+            pass
+    total = 0.0
+    try:
+        meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+        total = float(meta.get("duration") or 0)
+    except Exception:
+        pass
+    if done:
+        percent = 100.0
+    elif total > 0:
+        percent = min(99.0, duration / total * 100.0)
+    else:
+        percent = 0.0
+    if done:
+        state = "ready"
+    elif error:
+        state = "error"
+    elif running or segments:
+        state = "preparing"
+    else:
+        state = "starting"
+    return {
+        "key": key,
+        "state": state,
+        "segments": segments,
+        "duration": round(duration, 1),
+        "total": round(total, 1),
+        "percent": round(percent, 1),
+        "error": error,
+        "running": running,
+    }
+
+
+# --------------------------------------------------------------------------
 # HTTP API
 # --------------------------------------------------------------------------
 
@@ -3165,6 +3777,57 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("request too large")
         return self.rfile.read(length) if length else b""
 
+    def send_file(self, path, content_type):
+        """Serve a file with byte-range support (used for HLS segments)."""
+        path = Path(path)
+        size = path.stat().st_size
+        start = 0
+        end = size - 1
+        code = 200
+        range_header = self.headers.get("Range") or ""
+        if range_header:
+            match = re.match(r"bytes=(\d*)-(\d*)\s*$", range_header.strip(), re.I)
+            if match:
+                first, last = match.group(1), match.group(2)
+                if first:
+                    start = int(first)
+                    if last:
+                        end = int(last)
+                elif last:
+                    length = int(last)
+                    start = max(0, size - length)
+                if start >= size or end < start:
+                    self.send_response(416)
+                    self.cors()
+                    self.send_header("Content-Range", "bytes */%d" % size)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                end = min(end, size - 1)
+                code = 206
+        length = max(0, end - start + 1)
+        self.send_response(code)
+        self.cors()
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-cache")
+        if code == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.end_headers()
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def auth_token(self):
         header = self.headers.get("Authorization") or ""
         if header.lower().startswith("bearer "):
@@ -3302,6 +3965,99 @@ class Handler(BaseHTTPRequestHandler):
                 "indexer_failures": {name: count for name, (_, count) in _indexer_failures.items()},
             })
             return
+        if path == "/probe":
+            if not self.require_auth():
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            kind = (query.get("type") or ["movies"])[0]
+            name = (query.get("name") or [""])[0]
+            try:
+                target, _canonical = resolve_library_item(kind, name)
+                if not target.is_file() or target.suffix.lower() not in VIDEO_EXT:
+                    raise ValueError("not a video file")
+                result = media_compatibility(target)
+            except Exception as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)[:300]})
+                return
+            self.send_json(200, {"ok": True, **result})
+            return
+        if path in ("/hls", "/hls/index.m3u8"):
+            query = urllib.parse.parse_qs(parsed.query)
+            token = (query.get("token") or [""])[0] or self.auth_token()
+            if not token_valid(token):
+                self.send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            kind = (query.get("type") or ["movies"])[0]
+            name = (query.get("name") or [""])[0]
+            try:
+                target, _canonical = resolve_library_item(kind, name)
+                if not target.is_file() or target.suffix.lower() not in VIDEO_EXT:
+                    raise ValueError("not a video file")
+                key = ensure_hls_job(target)
+                # Return the playlist as soon as the first segment exists.
+                # Lampa's hls.js has a ~10 s manifest timeout, so waiting for
+                # two segments could abort the load on slow 4K sources.
+                _wait_for_playlist(key, min_segments=1, timeout=6.0)
+                body = hls_playlist_text(key, token)
+            except Exception as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)[:300]})
+                return
+            data = body.encode("utf-8")
+            self.send_response(200)
+            self.cors()
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/hls/status":
+            if not self.require_auth():
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            kind = (query.get("type") or ["movies"])[0]
+            name = (query.get("name") or [""])[0]
+            try:
+                target, _canonical = resolve_library_item(kind, name)
+                if not target.is_file() or target.suffix.lower() not in VIDEO_EXT:
+                    raise ValueError("not a video file")
+                result = hls_status(hls_key(target))
+            except Exception as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)[:300]})
+                return
+            self.send_json(200, {"ok": True, **result})
+            return
+        if path == "/hls/segment":
+            query = urllib.parse.parse_qs(parsed.query)
+            token = (query.get("token") or [""])[0] or self.auth_token()
+            if not token_valid(token):
+                self.send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            key = (query.get("key") or [""])[0]
+            name = os.path.basename((query.get("name") or [""])[0])
+            if not re.match(r"^seg_\d{5}\.ts$", name) or not re.match(r"^[0-9a-f]{20}$", key):
+                self.send_json(404, {"ok": False, "error": "not found"})
+                return
+            segment = _hls_dir(key) / name
+            if not segment.is_file():
+                # A VOD playlist lists the whole movie up front, so the
+                # player can request a segment before ffmpeg has written it.
+                # Wait for the encoder to catch up, but stay below hls.js
+                # fragLoadingTimeOut (20 s) so the fragment request is not
+                # aborted and retried.
+                deadline = time.time() + 18.0
+                while time.time() < deadline and not segment.is_file():
+                    job = _hls_jobs.get(key)
+                    if job and job.get("proc") and job["proc"].poll() is not None:
+                        break
+                    time.sleep(0.4)
+            try:
+                if not segment.is_file():
+                    raise ValueError("not found")
+                self.send_file(segment, "video/mp2t")
+            except (OSError, ValueError):
+                self.send_json(404, {"ok": False, "error": "not found"})
+            return
         if path == "/stream":
             self.handle_stream()
             return
@@ -3313,6 +4069,22 @@ class Handler(BaseHTTPRequestHandler):
             rel = (query.get("path") or [""])[0]
             try:
                 result = library_browse(kind, rel)
+            except Exception as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)[:300]})
+                return
+            self.send_json(200, {"ok": True, **result})
+            return
+        if path == "/library/find":
+            if not self.require_auth():
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            kind = (query.get("type") or ["movies"])[0]
+            title = (query.get("title") or [""])[0]
+            original_title = (query.get("original_title") or [""])[0]
+            year = (query.get("year") or [""])[0]
+            tmdbid = (query.get("tmdbid") or [""])[0]
+            try:
+                result = find_library_match(kind, title, original_title, year, tmdbid)
             except Exception as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)[:300]})
                 return

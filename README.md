@@ -71,12 +71,16 @@ The stack is deliberately small:
 
 ### Library
 
-* **Медиатека / Library** screen with separate Movies and Series sections.
+* **Медиатека / Library** screen with separate Movies and Series sections,
+  shown as a poster grid with TMDB artwork and localized titles.
 * Selecting a movie opens the full Lampa card with online description,
   poster, reviews and comments (TMDB/CUB). A downloaded file keeps a
   **«Смотреть локально» / Watch locally** action; if the online services do
   not answer, the card falls back to local data after a few seconds instead
   of hanging.
+* Online movie and series cards also get a **«Смотреть локально»** button when
+  a matching file is already in the library. The card stays open, so local
+  playback and torrents remain separate choices.
 * Browse folders recursively, play a video directly, or run actions on a
   folder/file with a long press (or right click).
 * Create, rename, move and delete folders and files, including cross-type
@@ -524,7 +528,8 @@ library file.
 
 The main menu contains **Медиатека / Library**:
 
-* Movies and Series sections with file counts and sizes;
+* Movies and Series sections as a poster grid with TMDB posters and localized
+  titles; file counts and sizes stay under each tile;
 * `Enter` on a folder opens it; `Enter` on a video plays it;
 * long press (or right click) opens actions;
 * create, rename, move, delete, cross-type move;
@@ -557,6 +562,37 @@ The server supports:
 
 This is raw streaming. The browser must support the container/codecs. See
 [limitations](#direct-playback-limitations).
+
+### HLS transcoding
+
+Before playback the plugin asks `GET /probe` whether the browser can decode
+the file as-is. Direct streaming is used for MP4/M4V/WebM with H.264/VP8/VP9/
+AV1, 8-bit 4:2:0, up to 1080p, SDR and AAC/MP3/Opus/Vorbis audio. Everything
+else — typically 4K HEVC/HDR remuxes — is played through the server-side HLS
+transcoder:
+
+* `GET /hls/index.m3u8?type=…&name=…&token=…` starts (or reuses) an ffmpeg job
+  and returns a VOD playlist. The playlist lists every segment up front, so
+  hls.js starts at `0` instead of the live edge. The response waits at most
+  ~6 seconds for the first segment.
+* `GET /hls/segment?key=…&name=…&token=…` serves the `.ts` segments. If the
+  player requests a segment ffmpeg has not written yet, the endpoint waits up
+  to 18 seconds for the encoder to catch up (kept below hls.js's 20-second
+  fragment timeout).
+* `GET /hls/status?type=…&name=…&token=…` reports progress and cache state.
+* Output is H.264 1280-wide (or the source width if smaller), `ultrafast`
+  CRF 24, AAC stereo 160k, 4-second segments. The Russian audio track is
+  preferred, then an untagged track, then the first one.
+* Transcoded segments are cached in `MEDIA_TRANSCODE_DIR` (default
+  `/opt/media/cache/transcode`) and the oldest jobs are removed when the
+  cache grows past `MEDIA_TRANSCODE_CACHE_GB`.
+
+No GPU is required; the transcode is CPU-only. On a 4-core box a typical 4K
+HEVC movie runs at roughly 1.0–1.2× realtime. Very high-bitrate 4K HDR/Dolby
+Vision remuxes (around 60–65 Mbps) are limited by HEVC decoding itself and may
+run at only ~0.5× realtime: they start and show video, but playback can
+stutter and far seeks wait for the encoder. For such files a 1080p source is
+the practical choice.
 
 ### Re-identification
 
@@ -649,6 +685,7 @@ Authorization: Bearer <token>
 | `GET` | `/library?type=all|movies|series` | — |
 | `GET` | `/library/browse?type=&path=` | — |
 | `GET` | `/library/subtitles?type=&name=` | — |
+| `GET` | `/library/find?type=&title=&original_title=&year=&tmdbid=` | — |
 | `GET` | `/library/formats?type=` | — |
 | `POST` | `/library/move` | `type`, `name`, `target_type`, `target_folder`, `new_name` |
 | `POST` | `/library/rename` | `type`, `name`, `new_name` |
@@ -657,6 +694,16 @@ Authorization: Bearer <token>
 | `POST` | `/library/rename_media` | `type`, `name`, `template`, `dry_run` |
 | `POST` | `/library/identify` | `type`, `name`, `target_type`, `title`, `year`, `tmdb_id`, `imdb_id` |
 | `POST` | `/library/attach_subtitle` | `type`, `name`, `subtitle`, `lang` |
+
+### Playback
+
+| Method | Path | Body / query |
+|---|---|---|
+| `GET` | `/probe?type=&name=` | — |
+| `GET` | `/stream?type=&name=&token=` | Range supported |
+| `GET` | `/hls/index.m3u8?type=&name=&token=` | — |
+| `GET` | `/hls/segment?key=&name=&token=` | — |
+| `GET` | `/hls/status?type=&name=` | Bearer token |
 
 ### Examples
 
@@ -680,8 +727,8 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 ## Direct playback limitations
 
-Direct playback is a plain HTTP file server. It does **not** remux or
-transcode. Consequences:
+Direct playback (`/stream`) is a plain HTTP file server. It does **not**
+remux or transcode. Consequences:
 
 * **MKV with H.264/AAC** usually works in Chromium-based browsers and many TV
   browsers.
@@ -689,13 +736,15 @@ transcode. Consequences:
   client. The error is usually “video not found or damaged”.
 * For broad compatibility, use TorrServer playback (which can transcode audio
   with GStreamer) or Jellyfin.
-* `media-api` has no ffmpeg dependency. If you need server-side remuxing,
-  install ffmpeg and add a transcode endpoint, or use Jellyfin/TorrServer.
+* For local files, the plugin automatically falls back to the HLS transcoder
+  described above when `/probe` says the browser cannot decode the file.
+  `ffmpeg`/`ffprobe` must be installed on the `media-api` host for this.
 * Range requests are supported, so seeking works when the browser can decode
   the file.
 
 TorrServer GStreamer build is required for AC3/DTS → AAC and AVI → H.264/AAC
-fMP4 HLS transcoding.
+fMP4 HLS transcoding. The local HLS transcoder in `media-api` is independent
+of TorrServer and works without it.
 
 ---
 
