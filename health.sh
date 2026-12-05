@@ -114,6 +114,11 @@ else
   fail=1
 fi
 
+# The local player and its hls.js are served by media-api itself.  A missing
+# player.html or hls.js silently breaks every local file, so check both.
+check "Player page" "http://127.0.0.1:$MEDIA_API_PORT/player" "Плеер"
+check "hls.js"      "http://127.0.0.1:$MEDIA_API_PORT/hls.js" "Hls"
+
 # The warm timer rotates through real titles every 10 minutes, so the Cloudflare
 # cookie never goes stale enough for a user search to pay the 64-second solve.
 warm_state=$(python3 - <<'PY' 2>/dev/null

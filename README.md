@@ -34,7 +34,7 @@ The stack is deliberately small:
 6. [Configuration](#configuration)
 7. [Using the Lampa plugin](#using-the-lampa-plugin)
 8. [API reference](#api-reference)
-9. [Direct playback limitations](#direct-playback-limitations)
+9. [Local playback limitations](#local-playback-limitations)
 10. [Troubleshooting](#troubleshooting)
 11. [Security](#security)
 12. [Maintenance](#maintenance)
@@ -94,14 +94,24 @@ The stack is deliberately small:
 * **Download whole season** from the library, alongside whole-series and
   current-episode downloads.
 
-### Direct playback
+### Local playback (own player)
 
-* `GET /stream?type=…&name=…&token=…` streams files from the library with
-  HTTP Range (`206 Partial Content`), CORS and correct MIME types.
-* Works without Jellyfin and without ffmpeg. It is raw HTTP streaming, so the
-  browser must support the container and codecs (see
-  [limitations](#direct-playback-limitations)).
-* Subtitle sidecars are passed to Lampa’s player.
+* Local files open in a dedicated player page (`/player`) inside a fullscreen
+  iframe overlay, so Lampa's hls.js timeouts and the
+  `Cannot redefine property: enabled` bug never affect local playback.
+* The player picks the best mode automatically:
+  * **direct** — raw `/stream` for MP4/M4V/WebM with one AAC/MP3/Opus audio
+    track the browser can decode; seeking is instant via HTTP Range;
+  * **copy** — fMP4 HLS with the original video copied untouched
+    (`-c:v copy`, audio transcoded to AAC) for HEVC/H.264/AV1/VP9 the client
+    reports it can decode; near-zero CPU and instant seeks;
+  * **encode** — software H.264 HLS (1280-wide, CRF 24) for everything else,
+    with a seek-aware transcode job that starts at the requested position.
+* Audio tracks are switchable from the player menu and switching keeps the
+  current position. Sidecar subtitles (SRT/VTT/ASS/SSA) are offered and
+  converted to WebVTT in the browser.
+* The player owns its controls (play/pause, progress/seek, volume, fullscreen,
+  audio, subtitles) and keyboard shortcuts.
 
 ---
 
@@ -186,6 +196,7 @@ The stack is deliberately small:
 ```
 .
 ├── media_api.py                  # dependency-free API service
+├── player.html                   # standalone local player (direct/copy/encode)
 ├── modification.js               # Lampa plugin
 ├── setup.js                      # Lampa defaults (edit placeholders)
 ├── prepare-lampa.py              # generates setup.js from env/Jackett config
@@ -226,7 +237,7 @@ sudo chown -R 1000:1000 /opt/media/content /opt/media/jackett /opt/media/qbittor
 Copy the repository files into `/opt/media`:
 
 ```bash
-sudo cp media_api.py /opt/media/api/
+sudo cp media_api.py player.html /opt/media/api/
 sudo cp warm_tracker.py health.sh prepare-lampa.py /opt/media/scripts/
 sudo cp modification.js /opt/media/lampa/html/plugins/
 sudo cp setup.js /opt/media/lampa/html/
@@ -341,6 +352,24 @@ TORRSERVER_BASE=http://127.0.0.1:8090
 
 `JACKETT_PUBLIC` must be reachable from the TorrServer container. Do **not**
 use `127.0.0.1` there.
+
+Optional local-playback settings (defaults shown):
+
+```bash
+MEDIA_TRANSCODE_DIR=/opt/media/cache/transcode
+MEDIA_TRANSCODE_WIDTH=1280
+MEDIA_TRANSCODE_CRF=24
+MEDIA_TRANSCODE_SEGMENT=4
+MEDIA_TRANSCODE_CACHE_GB=12
+MEDIA_TRANSCODE_MIN_FREE_GB=1.5
+MEDIA_HLS_COPY_WINDOW=600
+MEDIA_HLS_ENCODE_WINDOW=1800
+MEDIA_PLAYER_HTML=/opt/media/api/player.html
+MEDIA_HLSJS=/opt/media/lampa/html/vender/hls/hls.js
+```
+
+`player.html` and the vendored `hls.js` must be present for local playback.
+Copy `player.html` next to `media_api.py`; `hls.js` ships with Lampa.
 
 Start the service:
 
@@ -545,54 +574,64 @@ The main menu contains **Медиатека / Library**:
 * `Back` goes to the parent folder; at the root it leaves the screen.
 * Subtitle files are hidden from the list but are offered when playing.
 
-### Direct playback
+### Local playback
 
-`Enter` on a video, or **Watch** in its action menu, calls:
+`Enter` on a video, or **Watch** in its action menu, opens the media-api player:
 
 ```
-GET http://YOUR_LAN_IP:8099/stream?type=series&name=<relative path>&token=<token>
+http://YOUR_LAN_IP:8099/player?type=series&name=<relative path>&token=<token>
 ```
 
-The server supports:
+The plugin shows it in a fullscreen iframe overlay; the × button or `Esc`
+closes it. The player asks `/probe` and chooses a mode:
 
-* `Range: bytes=…` → `206 Partial Content`;
-* `HEAD`;
-* CORS;
-* video and subtitle MIME types.
+* **direct** — `GET /stream?type=…&name=…&token=…` for MP4/M4V/WebM with one
+  AAC/MP3/Opus track the browser can decode. Range requests make seeking
+  instant.
+* **copy** — HLS with `-c:v copy` for HEVC/H.264/AV1/VP9 the browser reports it
+  can decode (`MediaSource.isTypeSupported`). Audio is converted to AAC
+  stereo. This is the fastest mode for 4K HEVC and uses almost no CPU.
+* **encode** — software H.264 HLS for everything else. A seek starts a new
+  ffmpeg job at the requested position, so there is no wait for a linear
+  encoder to reach far into the movie.
 
-This is raw streaming. The browser must support the container/codecs. See
-[limitations](#direct-playback-limitations).
+The player waits for the first fragment (“Подготовка…”), then plays. If copy
+mode fails (the browser cannot actually decode the codec), the player
+automatically falls back to encode at the same position.
 
 ### HLS transcoding
 
-Before playback the plugin asks `GET /probe` whether the browser can decode
-the file as-is. Direct streaming is used for MP4/M4V/WebM with H.264/VP8/VP9/
-AV1, 8-bit 4:2:0, up to 1080p, SDR and AAC/MP3/Opus/Vorbis audio. Everything
-else — typically 4K HEVC/HDR remuxes — is played through the server-side HLS
-transcoder:
+* `GET /hls/prepare?type=&name=&audio=&start=&copy=` chooses the mode, snaps
+  the start to a keyframe (copy) or a segment boundary (encode), starts or
+  reuses a job and returns `key`, `start`, `duration`, `window`, `segment`,
+  `audio_index`, `mode` and the probe metadata.
+* `GET /hls/index.m3u8?key=&token=` returns an EVENT playlist listing the
+  fragments ffmpeg has finished so far. hls.js refreshes it as the job grows.
+  Only fragments listed in ffmpeg's own playlist and larger than 1 KB are
+  served, so a half-written fMP4 fragment never reaches the decoder.
+* `GET /hls/segment?key=&index=&name=&token=` waits up to 50 seconds for the
+  requested fragment (far seeks and slow CPU) and supports Range.
+* `GET /hls/init?key=&token=` serves the fMP4 initialization segment.
+* `GET /hls/status?key=&token=` reports `state` (`starting`, `preparing`,
+  `ready`, `stopped`, `error`), produced duration and percent. The player
+  restarts a stopped job automatically.
+* Output is fMP4 HLS (`init.mp4` + `seg_*.m4s`). Copy mode keeps the original
+  video (tagged `hvc1` for HEVC) and converts audio to AAC; encode mode is
+  H.264 1280-wide (or the source width), `ultrafast` CRF 24, AAC 160k,
+  4-second segments. The Russian audio track is preferred, then an untagged
+  track, then the first one.
+* Each session is bounded: copy mode 600 s, encode mode 1800 s
+  (`MEDIA_HLS_COPY_WINDOW`, `MEDIA_HLS_ENCODE_WINDOW`). When the player reaches
+  the end of a window it starts a new session at that position.
+* Cached jobs live in `MEDIA_TRANSCODE_DIR` and the oldest are removed when the
+  cache passes `MEDIA_TRANSCODE_CACHE_GB` or free space drops below
+  `MEDIA_TRANSCODE_MIN_FREE_GB`.
 
-* `GET /hls/index.m3u8?type=…&name=…&token=…` starts (or reuses) an ffmpeg job
-  and returns a VOD playlist. The playlist lists every segment up front, so
-  hls.js starts at `0` instead of the live edge. The response waits at most
-  ~6 seconds for the first segment.
-* `GET /hls/segment?key=…&name=…&token=…` serves the `.ts` segments. If the
-  player requests a segment ffmpeg has not written yet, the endpoint waits up
-  to 18 seconds for the encoder to catch up (kept below hls.js's 20-second
-  fragment timeout).
-* `GET /hls/status?type=…&name=…&token=…` reports progress and cache state.
-* Output is H.264 1280-wide (or the source width if smaller), `ultrafast`
-  CRF 24, AAC stereo 160k, 4-second segments. The Russian audio track is
-  preferred, then an untagged track, then the first one.
-* Transcoded segments are cached in `MEDIA_TRANSCODE_DIR` (default
-  `/opt/media/cache/transcode`) and the oldest jobs are removed when the
-  cache grows past `MEDIA_TRANSCODE_CACHE_GB`.
-
-No GPU is required; the transcode is CPU-only. On a 4-core box a typical 4K
-HEVC movie runs at roughly 1.0–1.2× realtime. Very high-bitrate 4K HDR/Dolby
-Vision remuxes (around 60–65 Mbps) are limited by HEVC decoding itself and may
-run at only ~0.5× realtime: they start and show video, but playback can
-stutter and far seeks wait for the encoder. For such files a 1080p source is
-the practical choice.
+No GPU is required. On a 4-core box encode mode runs around 0.7–1.2× realtime
+for 4K HEVC depending on the scene; very high-bitrate 4K HDR/Dolby Vision
+remuxes can be slower than realtime. Copy mode is the practical choice for
+those files when the client has HEVC hardware decoding; otherwise use a 1080p
+source.
 
 ### Re-identification
 
@@ -612,7 +651,9 @@ Use **Определить заново… / Re-identify** on a folder or file:
 * **Attach subtitles…** lists `.srt`, `.ass`, `.ssa`, `.vtt` and `.sub` files
   in the same folder.
 * The chosen file is renamed to `<video>.<lang>.<ext>` so players pick it up.
-* When playing, all sidecars in the folder are offered to Lampa’s player.
+* When playing, sidecars for that episode are offered in the local player
+  (the whole folder is used only when names carry no episode marker). SRT,
+  VTT and ASS/SSA are converted to WebVTT in the browser.
 
 ### Season download
 
@@ -699,11 +740,15 @@ Authorization: Bearer <token>
 
 | Method | Path | Body / query |
 |---|---|---|
+| `GET` | `/player?type=&name=&token=&start=&audio=&copy=` | HTML player page |
+| `GET` | `/hls.js` | vendored hls.js |
 | `GET` | `/probe?type=&name=` | — |
 | `GET` | `/stream?type=&name=&token=` | Range supported |
-| `GET` | `/hls/index.m3u8?type=&name=&token=` | — |
-| `GET` | `/hls/segment?key=&name=&token=` | — |
-| `GET` | `/hls/status?type=&name=` | Bearer token |
+| `GET` | `/hls/prepare?type=&name=&start=&audio=&copy=` | Bearer token |
+| `GET` | `/hls/index.m3u8?key=&token=` | EVENT playlist |
+| `GET` | `/hls/init?key=&token=` | fMP4 init segment |
+| `GET` | `/hls/segment?key=&index=&name=&token=` | Range supported |
+| `GET` | `/hls/status?key=&token=` | Bearer token |
 
 ### Examples
 
@@ -725,22 +770,20 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 ---
 
-## Direct playback limitations
+## Local playback limitations
 
-Direct playback (`/stream`) is a plain HTTP file server. It does **not**
-remux or transcode. Consequences:
-
-* **MKV with H.264/AAC** usually works in Chromium-based browsers and many TV
-  browsers.
-* **HEVC/H.265, DTS, TrueHD, AC3, AVI, MPEG-2** may fail depending on the
-  client. The error is usually “video not found or damaged”.
-* For broad compatibility, use TorrServer playback (which can transcode audio
-  with GStreamer) or Jellyfin.
-* For local files, the plugin automatically falls back to the HLS transcoder
-  described above when `/probe` says the browser cannot decode the file.
-  `ffmpeg`/`ffprobe` must be installed on the `media-api` host for this.
-* Range requests are supported, so seeking works when the browser can decode
-  the file.
+* **direct** needs a browser-supported container and codec. MKV is not a
+  direct-play container here even with H.264/AAC; it goes through HLS.
+* **copy** needs the client to decode the original codec. HEVC Main10/HDR
+  usually needs hardware decoding. If the client reports support but playback
+  fails, the player falls back to encode.
+* **encode** is CPU-only. Very high-bitrate 4K HEVC can encode slower than
+  realtime on a 4-core host, so playback may buffer and far seeks may wait.
+  A 1080p source is smoother.
+* HLS audio is always AAC stereo. Embedded subtitle tracks are not converted;
+  sidecar SRT/VTT/ASS files are supported.
+* `/stream` is a plain HTTP file server; it does not remux or transcode.
+* Range requests are supported, so direct seeking is instant.
 
 TorrServer GStreamer build is required for AC3/DTS → AAC and AVI → H.264/AAC
 fMP4 HLS transcoding. The local HLS transcoder in `media-api` is independent
@@ -860,7 +903,7 @@ Jackett key changed.
 
 ### Updating this repository
 
-Replace `media_api.py`, `modification.js`, `setup.js`, `health.sh` and the
+Replace `media_api.py`, `player.html`, `modification.js`, `setup.js`, `health.sh` and the
 systemd units, then restart `media-api` and reload Lampa.
 
 ### Backups

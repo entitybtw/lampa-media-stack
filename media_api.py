@@ -2760,6 +2760,17 @@ def library_subtitles(kind, name):
         children = sorted(folder.iterdir(), key=lambda item: item.name.lower())
     except OSError:
         children = []
+    if path.is_file():
+        # A season folder contains every episode's sidecar subtitles.  Keep
+        # only the ones that belong to the requested episode; fall back to the
+        # whole folder when the names do not carry an episode marker.
+        matching = [
+            child for child in children
+            if child.is_file() and child.suffix.lower() in SUB_EXT
+            and same_episode_name(path.name, child.name)
+        ]
+        if matching:
+            children = matching
     items = []
     for child in children:
         if not child.is_file() or child.suffix.lower() not in SUB_EXT:
@@ -2845,8 +2856,21 @@ TRANSCODE_CRF = int(os.environ.get("MEDIA_TRANSCODE_CRF", "24"))
 TRANSCODE_SEGMENT = int(os.environ.get("MEDIA_TRANSCODE_SEGMENT", "4"))
 TRANSCODE_CACHE_GB = float(os.environ.get("MEDIA_TRANSCODE_CACHE_GB", "12"))
 TRANSCODE_MIN_FREE_GB = float(os.environ.get("MEDIA_TRANSCODE_MIN_FREE_GB", "1.5"))
+# A copy-mode window can be tens of megabytes per second, so it is kept short
+# and restarted seamlessly by the player when it reaches the end.
+HLS_COPY_WINDOW = float(os.environ.get("MEDIA_HLS_COPY_WINDOW", "600"))
+HLS_ENCODE_WINDOW = float(os.environ.get("MEDIA_HLS_ENCODE_WINDOW", "1800"))
 FFMPEG = os.environ.get("MEDIA_FFMPEG", "/usr/bin/ffmpeg")
 FFPROBE = os.environ.get("MEDIA_FFPROBE", "/usr/bin/ffprobe")
+PLAYER_HTML = Path(
+    os.environ.get("MEDIA_PLAYER_HTML", str(Path(__file__).resolve().parent / "player.html"))
+)
+HLSJS_PATH = Path(
+    os.environ.get(
+        "MEDIA_HLSJS",
+        str(BASE / "lampa" / "html" / "vender" / "hls" / "hls.js"),
+    )
+)
 DIRECT_CONTAINERS = {".mp4", ".m4v", ".webm"}
 DIRECT_VIDEO_CODECS = {"h264", "vp8", "vp9", "av1"}
 DIRECT_AUDIO_CODECS = {"aac", "mp3", "opus", "vorbis"}
@@ -2998,9 +3022,58 @@ def _hls_profile():
     return "h264-%d-crf%d-aac" % (TRANSCODE_WIDTH, TRANSCODE_CRF)
 
 
-def hls_key(path):
+def _copy_profile():
+    return "copy-aac"
+
+
+def _mode_profile(mode):
+    return _copy_profile() if mode == "copy" else _hls_profile()
+
+
+COPY_VIDEO_CODECS = {"h264", "hevc", "av1", "vp9"}
+
+
+def _copy_possible(info):
+    video = info.get("video") or {}
+    return bool(info.get("ok")) and video.get("codec") in COPY_VIDEO_CODECS
+
+
+def _query_int(query, name):
+    value = (query.get(name) or [""])[0]
+    if value in ("", None):
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _query_float(query, name, default=0.0):
+    value = (query.get(name) or [""])[0]
+    if value in ("", None):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _query_mode(query):
+    value = (query.get("copy") or ["0"])[0]
+    return "copy" if str(value).lower() in ("1", "true", "yes", "on") else "encode"
+
+
+def hls_key(path, audio_index=None, mode="encode", start=0.0):
     size, mtime = _file_stamp(path)
-    raw = "%s|%d|%d|%s" % (Path(path).resolve(), size, mtime, _hls_profile())
+    raw = "%s|%d|%d|%s|%s|%s|%.3f" % (
+        Path(path).resolve(),
+        size,
+        mtime,
+        _mode_profile(mode),
+        audio_index,
+        TRANSCODE_SEGMENT,
+        float(start or 0.0),
+    )
     return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:20]
 
 
@@ -3062,59 +3135,222 @@ def _transcode_gc(keep_key=None):
             pass
 
 
-def _start_hls_job(path, key, info=None):
+_keyframe_cache = {}
+_keyframe_lock = threading.Lock()
+
+
+def _keyframe_before(path, moment):
+    """Return the last video keyframe at or before *moment* (seconds).
+
+    Copy mode can only start on a keyframe.  Without this adjustment the
+    player's virtual timeline would be off by one GOP (up to ~10 s on some
+    remuxes), so every seek would land on the wrong frame.
+    """
+    path = Path(path)
+    try:
+        moment = max(0.0, float(moment))
+    except (TypeError, ValueError):
+        moment = 0.0
+    if moment <= 0.05:
+        return 0.0
+    size, mtime = _file_stamp(path)
+    bucket = int(moment // 30)
+    cache_key = (str(path), size, mtime, bucket)
+    with _keyframe_lock:
+        cached = _keyframe_cache.get(cache_key)
+    if cached is not None:
+        before = [value for value in cached if value <= moment + 0.001]
+        if before:
+            return max(before)
+    window = 32.0
+    start = max(0.0, moment - window)
+    command = [
+        FFPROBE, "-v", "error", "-select_streams", "v:0",
+        "-read_intervals", "%f%%+%f" % (start, window),
+        "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(path),
+    ]
+    values = []
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=25)
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split(",")
+            if len(parts) < 2 or "K" not in parts[1]:
+                continue
+            try:
+                value = float(parts[0])
+            except ValueError:
+                continue
+            if value >= 0:
+                values.append(value)
+    except Exception as exc:
+        log.debug("keyframe probe failed for %s: %s", path, exc)
+    with _keyframe_lock:
+        if len(_keyframe_cache) > 512:
+            _keyframe_cache.clear()
+        _keyframe_cache[cache_key] = sorted(set(values))
+    before = [value for value in values if value <= moment + 0.001]
+    return max(before) if before else 0.0
+
+
+def _hls_meta(path, info=None, audio_index=None, mode="encode", start=0.0):
+    """Build (but do not start) the description of one transcode session."""
     path = Path(path)
     info = info or probe_media(path)
-    directory = _hls_dir(key)
-    directory.mkdir(parents=True, exist_ok=True)
-    for old in directory.glob("seg_*.ts"):
-        try:
-            old.unlink()
-        except OSError:
-            pass
-    for name in ("index.m3u8", "ffmpeg.log", "meta.json"):
-        try:
-            (directory / name).unlink()
-        except OSError:
-            pass
-
+    try:
+        duration = float(info.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if audio_index is None:
+        audio_index = _pick_audio_index(info)
+    try:
+        start = float(start or 0.0)
+    except (TypeError, ValueError):
+        start = 0.0
+    if start < 0:
+        start = 0.0
+    if duration > 0:
+        start = min(start, max(0.0, duration - 1.0))
+    if mode == "copy" and not _copy_possible(info):
+        mode = "encode"
+    segment = max(1, int(TRANSCODE_SEGMENT))
+    if mode == "copy":
+        base = _keyframe_before(path, start)
+    else:
+        base = math.floor(start / segment) * segment
+    base = max(0.0, float(base))
     video = info.get("video") or {}
     source_width = int(video.get("width") or 0)
     width = min(TRANSCODE_WIDTH, source_width) if source_width else TRANSCODE_WIDTH
     width -= width % 2
     width = max(160, width)
-    heavy = bool(video) and (
-        int(video.get("width") or 0) >= 2000 or int(video.get("bit_depth") or 8) > 8
-    )
-    audio_index = _pick_audio_index(info)
+    window = HLS_COPY_WINDOW if mode == "copy" else HLS_ENCODE_WINDOW
+    if duration > 0:
+        window = min(window, max(10.0, duration - base))
+    window = max(10.0, float(window))
+    meta = {
+        "key": "",
+        "source": str(path),
+        "width": width,
+        "duration": duration,
+        "segment": segment,
+        "audio_index": audio_index,
+        "mode": mode,
+        "start": round(base, 3),
+        "window": round(window, 3),
+        "started": time.time(),
+        "video": video,
+        "audio": info.get("audio") or [],
+    }
+    meta["key"] = hls_key(path, audio_index, mode, base)
+    return meta
+
+
+def _watch_hls_job(key, proc, directory):
+    """Write a completion marker only when ffmpeg exits cleanly.
+
+    A killed job can still leave an ENDLIST and a half-written last fragment,
+    so the playlist alone is not proof that the cached window is usable.
+    """
+    try:
+        code = proc.wait()
+    except Exception:
+        code = -1
+    try:
+        if code == 0:
+            (Path(directory) / "done").write_text("%.3f" % time.time(), encoding="utf-8")
+    except OSError:
+        pass
+    log.info("transcode: %s finished with code %s", key, code)
+
+
+def _hls_complete(key, text=None, produced=None):
+    directory = _hls_dir(key)
+    if not (directory / "done").is_file():
+        return False
+    if text is None or produced is None:
+        text, produced = _hls_produced(key)
+    if not _playlist_done(text) or not produced:
+        return False
+    try:
+        return (directory / produced[-1][1]).stat().st_size > 1024
+    except OSError:
+        return False
+
+
+def _start_hls_job(path, key, meta):
+    path = Path(path)
+    directory = _hls_dir(key)
+    directory.mkdir(parents=True, exist_ok=True)
+    for pattern in ("seg_*.m4s", "seg_*.ts"):
+        for old in directory.glob(pattern):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    for name in ("index.m3u8", "ffmpeg.log", "init.mp4", "done"):
+        try:
+            (directory / name).unlink()
+        except OSError:
+            pass
+
+    mode = meta.get("mode") or "encode"
+    audio_index = meta.get("audio_index")
+    start = float(meta.get("start") or 0.0)
+    segment = int(meta.get("segment") or TRANSCODE_SEGMENT)
+    video = meta.get("video") or {}
 
     command = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-y"]
-    if heavy:
-        # Skipping the HEVC deblocking filter buys roughly 10% on this CPU.
-        # The output is downscaled, so the artefacts are not noticeable.
-        command += ["-skip_loop_filter", "all", "-flags2", "+fast"]
+    if start > 0.01:
+        command += ["-ss", "%.3f" % start]
+        if mode == "copy":
+            # Copy mode can only begin on a keyframe.  The start position was
+            # already snapped to one, so no accurate seek is needed.
+            command += ["-noaccurate_seek"]
+    if mode != "copy":
+        heavy = bool(video) and (
+            int(video.get("width") or 0) >= 2000
+            or int(video.get("bit_depth") or 8) > 8
+        )
+        if heavy:
+            # Skipping the HEVC deblocking filter buys roughly 10% on this CPU.
+            # The output is downscaled, so the artefacts are not noticeable.
+            command += ["-skip_loop_filter", "all", "-flags2", "+fast"]
     command += ["-i", str(path), "-map", "0:v:0"]
     if audio_index is not None:
         command += ["-map", "0:%d" % int(audio_index)]
-    keyframe = max(24, TRANSCODE_SEGMENT * 24)
+
+    if mode == "copy":
+        command += ["-c:v", "copy"]
+        if (video.get("codec") or "") == "hevc":
+            # Chrome's HEVC decoder wants the Apple-style tag.
+            command += ["-tag:v", "hvc1"]
+        command += ["-c:a", "aac", "-ac", "2", "-b:a", "160k"]
+    else:
+        keyframe = max(24, segment * 24)
+        command += [
+            "-vf", "scale=%d:-2:flags=fast_bilinear,format=yuv420p"
+            % int(meta.get("width") or TRANSCODE_WIDTH),
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-crf", str(TRANSCODE_CRF),
+            "-g", str(keyframe), "-keyint_min", str(keyframe),
+            "-sc_threshold", "0",
+            "-c:a", "aac", "-ac", "2", "-b:a", "160k",
+        ]
+
+    window = float(meta.get("window") or 0)
+    if window > 0:
+        command += ["-t", "%.3f" % window]
+
     command += [
-        "-vf", "scale=%d:-2:flags=fast_bilinear,format=yuv420p" % width,
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", str(TRANSCODE_CRF),
-        "-g", str(keyframe), "-keyint_min", str(keyframe), "-sc_threshold", "0",
-        "-c:a", "aac", "-ac", "2", "-b:a", "160k",
-        "-f", "hls", "-hls_time", str(TRANSCODE_SEGMENT), "-hls_list_size", "0",
+        "-avoid_negative_ts", "make_zero",
+        "-f", "hls", "-hls_time", str(segment), "-hls_list_size", "0",
         "-hls_playlist_type", "event",
-        "-hls_segment_filename", str(directory / "seg_%05d.ts"),
+        "-hls_segment_type", "fmp4",
+        "-hls_fmp4_init_filename", "init.mp4",
+        "-hls_segment_filename", str(directory / "seg_%05d.m4s"),
         str(directory / "index.m3u8"),
     ]
-    meta = {
-        "key": key,
-        "source": str(path),
-        "width": width,
-        "duration": info.get("duration") or 0,
-        "audio_index": audio_index,
-        "started": time.time(),
-    }
+
     try:
         (directory / "meta.json").write_text(
             json.dumps(meta, ensure_ascii=False), encoding="utf-8"
@@ -3124,8 +3360,8 @@ def _start_hls_job(path, key, info=None):
 
     log_file = open(directory / "ffmpeg.log", "ab")
     log.info(
-        "transcode: starting %s -> %s (%dp, audio=%s)",
-        path.name, key, width, audio_index,
+        "transcode: starting %s -> %s (%s, start=%.2f, audio=%s)",
+        path.name, key, mode, start, audio_index,
     )
     proc = subprocess.Popen(
         command,
@@ -3140,7 +3376,14 @@ def _start_hls_job(path, key, info=None):
         "log": log_file,
         "started": time.time(),
         "path": str(path),
+        "meta": meta,
     }
+    threading.Thread(
+        target=_watch_hls_job,
+        args=(key, proc, directory),
+        daemon=True,
+        name="hls-watch",
+    ).start()
     return key
 
 
@@ -3168,9 +3411,11 @@ def _stop_hls_job(key):
         pass
 
 
-def ensure_hls_job(path):
+def ensure_hls_job(path, audio_index=None, mode="encode", start=0.0):
+    """Return (key, meta) and make sure a job for that seek window runs."""
     path = Path(path)
-    key = hls_key(path)
+    meta = _hls_meta(path, None, audio_index, mode, start)
+    key = meta["key"]
     with _hls_lock:
         directory = _hls_dir(key)
         playlist = directory / "index.m3u8"
@@ -3178,11 +3423,11 @@ def ensure_hls_job(path):
             text = playlist.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             text = ""
-        if _playlist_done(text):
-            return key
+        if _hls_complete(key, text):
+            return key, meta
         job = _hls_jobs.get(key)
         if job and job.get("proc") and job["proc"].poll() is None:
-            return key
+            return key, meta
         # The box has no GPU and one 4K HEVC transcode already uses most of
         # the CPU.  Running two jobs at once makes both of them unusably slow,
         # so the newest request wins and the previous job is stopped.
@@ -3196,117 +3441,143 @@ def ensure_hls_job(path):
                 )
                 _stop_hls_job(other_key)
         _transcode_gc(keep_key=key)
-        return _start_hls_job(path, key, probe_media(path))
+        _start_hls_job(path, key, meta)
+    return key, meta
 
 
-def _wait_for_playlist(key, min_segments=2, timeout=25.0):
-    playlist = _hls_dir(key) / "index.m3u8"
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            text = playlist.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            text = ""
-        if _playlist_done(text) or text.count("#EXTINF:") >= min_segments:
-            return text
-        job = _hls_jobs.get(key)
-        if (
-            job and job.get("proc") and job["proc"].poll() is not None
-            and not text.count("#EXTINF:")
-        ):
-            break
-        time.sleep(0.4)
+def _read_hls_meta(key):
     try:
-        return playlist.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""
+        return json.loads((_hls_dir(key) / "meta.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
 
-def hls_playlist_text(key, token):
-    """Return a complete VOD playlist, including segments not written yet.
-
-    hls.js treats an EVENT playlist as live and starts at the live edge, which
-    would skip the beginning of the movie.  A VOD playlist that already lists
-    every segment makes it start at 0; the segment endpoint waits for ffmpeg
-    to reach the requested part.
-    """
-    directory = _hls_dir(key)
+def _hls_produced(key):
+    """Parse ffmpeg's own playlist: [(duration, name), ...]."""
     try:
-        text = (directory / "index.m3u8").read_text(encoding="utf-8", errors="ignore")
+        text = (_hls_dir(key) / "index.m3u8").read_text(
+            encoding="utf-8", errors="ignore"
+        )
     except OSError:
         text = ""
-
     produced = []
-    pending_duration = None
+    pending = None
     for line in text.splitlines():
         value = line.strip()
         if value.startswith("#EXTINF:"):
             try:
-                pending_duration = float(value.split(":", 1)[1].split(",", 1)[0])
+                pending = float(value.split(":", 1)[1].split(",", 1)[0])
             except (ValueError, IndexError):
-                pending_duration = TRANSCODE_SEGMENT
+                pending = None
         elif value and not value.startswith("#"):
-            produced.append((pending_duration or TRANSCODE_SEGMENT, os.path.basename(value)))
-            pending_duration = None
+            if pending is None:
+                pending = float(TRANSCODE_SEGMENT)
+            produced.append((pending, os.path.basename(value)))
+            pending = None
+    return text, produced
 
-    segment_duration = produced[0][0] if produced else float(TRANSCODE_SEGMENT)
-    if segment_duration <= 0:
-        segment_duration = float(TRANSCODE_SEGMENT)
-    total_duration = 0.0
+
+def _valid_produced(key, produced):
+    """Keep only fragments that exist on disk and are plausibly complete."""
+    valid = []
+    for duration, name in produced:
+        try:
+            if (_hls_dir(key) / name).stat().st_size > 1024:
+                valid.append((duration, name))
+        except OSError:
+            continue
+    return valid
+
+
+def _segment_is_listed(key, name):
+    _text, produced = _hls_produced(key)
+    return any(item_name == name for _duration, item_name in produced)
+
+
+def _wait_for_segment(key, index, timeout=22.0):
+    """Wait until ffmpeg has finished a fragment.
+
+    The file appears before it is complete.  ffmpeg adds it to its own
+    playlist only after the last byte is written, so that is the readiness
+    signal; serving a half-written fMP4 fragment makes hls.js fail with
+    fragParsingError.
+    """
+    name = "seg_%05d.m4s" % int(index)
+    segment = _hls_dir(key) / name
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if (
+                segment.is_file()
+                and segment.stat().st_size > 1024
+                and _segment_is_listed(key, name)
+            ):
+                return segment
+        except OSError:
+            pass
+        job = _hls_jobs.get(key)
+        if job and job.get("proc") and job["proc"].poll() is not None:
+            break
+        time.sleep(0.25)
     try:
-        meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
-        total_duration = float(meta.get("duration") or 0)
-    except Exception:
+        if segment.is_file() and _segment_is_listed(key, name):
+            return segment
+    except OSError:
         pass
-    total_segments = len(produced)
-    if not _playlist_done(text) and total_duration > 0:
-        total_segments = max(total_segments, int(math.ceil(total_duration / segment_duration)))
+    return None
 
-    def segment_url(index):
-        name = "seg_%05d.ts" % index
+
+def hls_playlist_text(key, token, meta=None):
+    """Return an EVENT playlist with every fragment written so far.
+
+    hls.js refreshes an EVENT playlist while it plays, so the list grows as
+    ffmpeg produces fragments.  The player is told the seek offset returned
+    by /hls/prepare and maps it onto this zero-based timeline.  A VOD playlist
+    listing not-yet-written fragments would either stall on a far seek or make
+    the player wait for a fragment that a stopped job never writes.
+    """
+    meta = meta or _read_hls_meta(key)
+    text, produced = _hls_produced(key)
+    done = _hls_complete(key, text, produced)
+    produced = _valid_produced(key, produced)
+    durations = [value for value, _name in produced if value > 0]
+    fallback = float(meta.get("segment") or TRANSCODE_SEGMENT)
+    target = int(math.ceil(max(durations) if durations else fallback))
+    target = max(1, target)
+
+    def segment_url(index, name):
         return (
-            "/hls/segment?key=%s&name=%s&token=%s"
-            % (urllib.parse.quote(key), urllib.parse.quote(name), urllib.parse.quote(token))
+            "/hls/segment?key=%s&index=%d&name=%s&token=%s"
+            % (
+                urllib.parse.quote(key), index,
+                urllib.parse.quote(name), urllib.parse.quote(token),
+            )
         )
 
     out = [
         "#EXTM3U",
-        "#EXT-X-VERSION:3",
-        "#EXT-X-TARGETDURATION:%d" % max(1, int(math.ceil(segment_duration))),
+        "#EXT-X-VERSION:7",
+        "#EXT-X-TARGETDURATION:%d" % target,
         "#EXT-X-MEDIA-SEQUENCE:0",
-        "#EXT-X-PLAYLIST-TYPE:VOD",
+        "#EXT-X-PLAYLIST-TYPE:EVENT",
+        '#EXT-X-MAP:URI="/hls/init?key=%s&token=%s"'
+        % (urllib.parse.quote(key), urllib.parse.quote(token)),
     ]
-    for index in range(total_segments):
-        if index < len(produced):
-            duration, name = produced[index]
-            out.append("#EXTINF:%.6f," % duration)
-            out.append(
-                "/hls/segment?key=%s&name=%s&token=%s"
-                % (urllib.parse.quote(key), urllib.parse.quote(name), urllib.parse.quote(token))
-            )
-        else:
-            out.append("#EXTINF:%.6f," % segment_duration)
-            out.append(segment_url(index))
-    out.append("#EXT-X-ENDLIST")
+    for index, (duration, name) in enumerate(produced):
+        out.append("#EXTINF:%.6f," % duration)
+        out.append(segment_url(index, name))
+    if done:
+        out.append("#EXT-X-ENDLIST")
     return "\n".join(out) + "\n"
 
 
-def hls_status(key):
-    directory = _hls_dir(key)
-    try:
-        text = (directory / "index.m3u8").read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        text = ""
-    segments = 0
-    duration = 0.0
-    for line in text.splitlines():
-        if line.startswith("#EXTINF:"):
-            segments += 1
-            try:
-                duration += float(line.split(":", 1)[1].split(",", 1)[0])
-            except (ValueError, IndexError):
-                pass
-    done = _playlist_done(text)
+def hls_status(key, meta=None):
+    meta = meta or _read_hls_meta(key)
+    text, produced = _hls_produced(key)
+    done = _hls_complete(key, text, produced)
+    produced = _valid_produced(key, produced)
+    durations = [value for value, _name in produced if value > 0]
+    played = sum(durations)
     job = _hls_jobs.get(key)
     running = bool(job and job.get("proc") and job["proc"].poll() is None)
     error = ""
@@ -3315,7 +3586,7 @@ def hls_status(key):
         if returncode not in (0, None):
             error = "ffmpeg exited with code %s" % returncode
             try:
-                tail = (directory / "ffmpeg.log").read_text(
+                tail = (_hls_dir(key) / "ffmpeg.log").read_text(
                     encoding="utf-8", errors="ignore"
                 )[-800:]
                 if tail.strip():
@@ -3327,35 +3598,41 @@ def hls_status(key):
                 job["log"].close()
         except Exception:
             pass
-    total = 0.0
-    try:
-        meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
-        total = float(meta.get("duration") or 0)
-    except Exception:
-        pass
+    total = float(meta.get("duration") or 0.0)
+    start = float(meta.get("start") or 0.0)
+    remaining = max(0.0, total - start) if total > 0 else 0.0
+    window = float(meta.get("window") or 0.0)
+    if window > 0 and remaining > 0:
+        remaining = min(remaining, window)
     if done:
         percent = 100.0
-    elif total > 0:
-        percent = min(99.0, duration / total * 100.0)
+    elif remaining > 0:
+        percent = min(99.0, played / remaining * 100.0)
     else:
         percent = 0.0
     if done:
         state = "ready"
     elif error:
         state = "error"
-    elif running or segments:
-        state = "preparing"
+    elif running:
+        state = "preparing" if produced else "starting"
     else:
-        state = "starting"
+        # No job is running and there is no completion marker: the previous
+        # job was killed, crashed, or the API restarted.  The cached window is
+        # not trustworthy, so the player must start a fresh one.
+        state = "stopped"
     return {
         "key": key,
         "state": state,
-        "segments": segments,
-        "duration": round(duration, 1),
+        "segments": len(produced),
+        "duration": round(played, 1),
         "total": round(total, 1),
+        "start": round(start, 3),
         "percent": round(percent, 1),
         "error": error,
         "running": running,
+        "mode": meta.get("mode"),
+        "audio_index": meta.get("audio_index"),
     }
 
 
@@ -3981,24 +4258,98 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json(200, {"ok": True, **result})
             return
-        if path in ("/hls", "/hls/index.m3u8"):
-            query = urllib.parse.parse_qs(parsed.query)
-            token = (query.get("token") or [""])[0] or self.auth_token()
-            if not token_valid(token):
-                self.send_json(401, {"ok": False, "error": "unauthorized"})
+        if path in ("/player", "/player/"):
+            try:
+                body = PLAYER_HTML.read_bytes()
+            except OSError:
+                self.send_json(404, {"ok": False, "error": "player.html is missing"})
                 return
+            self.send_response(200)
+            self.cors()
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path in ("/hls.js", "/player/hls.js"):
+            try:
+                body = HLSJS_PATH.read_bytes()
+            except OSError:
+                self.send_json(404, {"ok": False, "error": "hls.js is missing"})
+                return
+            self.send_response(200)
+            self.cors()
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/hls/prepare":
+            if not self.require_auth():
+                return
+            query = urllib.parse.parse_qs(parsed.query)
             kind = (query.get("type") or ["movies"])[0]
             name = (query.get("name") or [""])[0]
             try:
                 target, _canonical = resolve_library_item(kind, name)
                 if not target.is_file() or target.suffix.lower() not in VIDEO_EXT:
                     raise ValueError("not a video file")
-                key = ensure_hls_job(target)
-                # Return the playlist as soon as the first segment exists.
-                # Lampa's hls.js has a ~10 s manifest timeout, so waiting for
-                # two segments could abort the load on slow 4K sources.
-                _wait_for_playlist(key, min_segments=1, timeout=6.0)
-                body = hls_playlist_text(key, token)
+                key, meta = ensure_hls_job(
+                    target,
+                    _query_int(query, "audio"),
+                    _query_mode(query),
+                    _query_float(query, "start"),
+                )
+            except Exception as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)[:300]})
+                return
+            self.send_json(200, {
+                "ok": True,
+                "key": key,
+                "start": meta.get("start", 0),
+                "duration": meta.get("duration", 0),
+                "window": meta.get("window", 0),
+                "segment": meta.get("segment", TRANSCODE_SEGMENT),
+                "audio_index": meta.get("audio_index"),
+                "audio": meta.get("audio") or [],
+                "mode": meta.get("mode"),
+                "width": meta.get("width"),
+                "video": meta.get("video"),
+            })
+            return
+        if path in ("/hls", "/hls/index.m3u8"):
+            query = urllib.parse.parse_qs(parsed.query)
+            token = (query.get("token") or [""])[0] or self.auth_token()
+            if not token_valid(token):
+                self.send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            try:
+                key = (query.get("key") or [""])[0]
+                if key:
+                    if not re.match(r"^[0-9a-f]{20}$", key):
+                        raise ValueError("bad key")
+                    meta = _read_hls_meta(key)
+                    if not meta:
+                        raise ValueError("unknown key")
+                else:
+                    kind = (query.get("type") or ["movies"])[0]
+                    name = (query.get("name") or [""])[0]
+                    target, _canonical = resolve_library_item(kind, name)
+                    if not target.is_file() or target.suffix.lower() not in VIDEO_EXT:
+                        raise ValueError("not a video file")
+                    key, meta = ensure_hls_job(
+                        target,
+                        _query_int(query, "audio"),
+                        _query_mode(query),
+                        _query_float(query, "start"),
+                    )
+                # Give ffmpeg a moment to write the first fragment.  The
+                # segment endpoint also waits, but having it ready here keeps
+                # hls.js from timing out on a cold start.
+                _wait_for_segment(key, 0, timeout=15.0)
+                body = hls_playlist_text(key, token, meta)
             except Exception as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)[:300]})
                 return
@@ -4011,17 +4362,67 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if path == "/hls/init":
+            query = urllib.parse.parse_qs(parsed.query)
+            token = (query.get("token") or [""])[0] or self.auth_token()
+            if not token_valid(token):
+                self.send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            key = (query.get("key") or [""])[0]
+            if not re.match(r"^[0-9a-f]{20}$", key):
+                self.send_json(404, {"ok": False, "error": "not found"})
+                return
+            init = _hls_dir(key) / "init.mp4"
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                try:
+                    ready = (
+                        init.is_file()
+                        and init.stat().st_size > 0
+                        and bool(_hls_produced(key)[1])
+                    )
+                except OSError:
+                    ready = False
+                if ready:
+                    break
+                job = _hls_jobs.get(key)
+                if job and job.get("proc") and job["proc"].poll() is not None:
+                    break
+                time.sleep(0.25)
+            try:
+                if not init.is_file():
+                    raise ValueError("not found")
+                self.send_file(init, "video/mp4")
+            except (OSError, ValueError):
+                self.send_json(404, {"ok": False, "error": "not found"})
+            return
         if path == "/hls/status":
             if not self.require_auth():
                 return
             query = urllib.parse.parse_qs(parsed.query)
-            kind = (query.get("type") or ["movies"])[0]
-            name = (query.get("name") or [""])[0]
+            key = (query.get("key") or [""])[0]
             try:
-                target, _canonical = resolve_library_item(kind, name)
-                if not target.is_file() or target.suffix.lower() not in VIDEO_EXT:
-                    raise ValueError("not a video file")
-                result = hls_status(hls_key(target))
+                if key:
+                    if not re.match(r"^[0-9a-f]{20}$", key):
+                        raise ValueError("bad key")
+                    meta = _read_hls_meta(key)
+                    if not meta:
+                        raise ValueError("unknown key")
+                else:
+                    kind = (query.get("type") or ["movies"])[0]
+                    name = (query.get("name") or [""])[0]
+                    target, _canonical = resolve_library_item(kind, name)
+                    if not target.is_file() or target.suffix.lower() not in VIDEO_EXT:
+                        raise ValueError("not a video file")
+                    meta = _hls_meta(
+                        target,
+                        None,
+                        _query_int(query, "audio"),
+                        _query_mode(query),
+                        _query_float(query, "start"),
+                    )
+                    key = meta["key"]
+                result = hls_status(key, meta)
             except Exception as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)[:300]})
                 return
@@ -4035,16 +4436,23 @@ class Handler(BaseHTTPRequestHandler):
                 return
             key = (query.get("key") or [""])[0]
             name = os.path.basename((query.get("name") or [""])[0])
-            if not re.match(r"^seg_\d{5}\.ts$", name) or not re.match(r"^[0-9a-f]{20}$", key):
+            index_raw = (query.get("index") or [""])[0]
+            if index_raw:
+                try:
+                    name = "seg_%05d.m4s" % int(index_raw)
+                except (TypeError, ValueError):
+                    name = ""
+            if not re.match(r"^seg_\d{5}\.(?:m4s|ts)$", name) or not re.match(r"^[0-9a-f]{20}$", key):
                 self.send_json(404, {"ok": False, "error": "not found"})
                 return
-            segment = _hls_dir(key) / name
-            if not segment.is_file():
-                # A VOD playlist lists the whole movie up front, so the
-                # player can request a segment before ffmpeg has written it.
-                # Wait for the encoder to catch up, but stay below hls.js
-                # fragLoadingTimeOut (20 s) so the fragment request is not
-                # aborted and retried.
+            if name.endswith(".m4s"):
+                # ffmpeg writes the file before it is complete; wait until it
+                # is listed in ffmpeg's own playlist.  The custom player keeps
+                # seeks close to the encode head, so this is at most a few
+                # seconds for sequential playback.
+                segment = _wait_for_segment(key, int(name[4:9]), timeout=50.0)
+            else:
+                segment = _hls_dir(key) / name
                 deadline = time.time() + 18.0
                 while time.time() < deadline and not segment.is_file():
                     job = _hls_jobs.get(key)
@@ -4052,9 +4460,10 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     time.sleep(0.4)
             try:
-                if not segment.is_file():
+                if not segment or not segment.is_file():
                     raise ValueError("not found")
-                self.send_file(segment, "video/mp2t")
+                content_type = "video/iso.segment" if name.endswith(".m4s") else "video/mp2t"
+                self.send_file(segment, content_type)
             except (OSError, ValueError):
                 self.send_json(404, {"ok": False, "error": "not found"})
             return

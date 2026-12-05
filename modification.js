@@ -1791,7 +1791,11 @@
       '.media-rename__arrow{flex:0 0 auto;opacity:.45}',
       '.media-rename__to{flex:1 1 0;min-width:0;font-size:.86em;word-break:break-all}',
       '.media-rename__note{font-size:.8em;opacity:.5;margin-top:.4em;word-break:break-all}',
-      '.media-rename__warn{font-size:.86em;color:#ff9b95;margin-top:.6em}'
+      '.media-rename__warn{font-size:.86em;color:#ff9b95;margin-top:.6em}',
+      '.media-dl-player-overlay{position:fixed;inset:0;z-index:2147483000;background:#000;display:flex;align-items:stretch;justify-content:stretch}',
+      '.media-dl-player-frame{flex:1 1 auto;width:100%;height:100%;border:0;background:#000}',
+      '.media-dl-player-close{position:fixed;top:10px;right:12px;z-index:2147483001;width:38px;height:38px;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;font-size:26px;line-height:36px;text-align:center;cursor:pointer;user-select:none;opacity:.55;transition:opacity .15s,background .15s}',
+      '.media-dl-player-close:hover{opacity:1;background:rgba(0,0,0,.8)}'
     ].join('\n');
     document.head.appendChild(style);
   }
@@ -2622,49 +2626,56 @@
     return 0;
   }
 
-  function libraryStreamUrl(kind, rel, token) {
-    return API_BASE + '/stream?type=' + encodeURIComponent(kind) +
-      '&name=' + encodeURIComponent(rel) +
-      '&token=' + encodeURIComponent(token);
+  // Local playback uses our own player page instead of Lampa's player.  It
+  // gives direct play for compatible MP4/WebM files, copy-mode HLS for HEVC
+  // the browser can decode, and a seek-aware software transcode otherwise.
+  // Keeping it in an iframe means Lampa's hls.js timeouts and its
+  // "Cannot redefine property: enabled" bug never touch local playback.
+  function libraryPlayerUrl(kind, videoRel, token, start) {
+    return API_BASE + '/player?type=' + encodeURIComponent(kind) +
+      '&name=' + encodeURIComponent(videoRel) +
+      '&token=' + encodeURIComponent(token) +
+      (start > 0 ? '&start=' + encodeURIComponent(Math.floor(start)) : '');
   }
 
-  function libraryHlsUrl(kind, rel, token) {
-    return API_BASE + '/hls/index.m3u8?type=' + encodeURIComponent(kind) +
-      '&name=' + encodeURIComponent(rel) +
-      '&token=' + encodeURIComponent(token);
+  function closePlayerOverlay() {
+    var overlay = document.querySelector('.media-dl-player-overlay');
+    if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    try { Lampa.Controller.toggle('content'); } catch (e) {}
+  }
+
+  function onPlayerMessage(event) {
+    if (!event || !event.data || event.data.type !== 'media-player-close') return;
+    closePlayerOverlay();
+  }
+
+  function openPlayerOverlay(url) {
+    closePlayerOverlay();
+    var overlay = $('<div class="media-dl-player-overlay"></div>');
+    var frame = $('<iframe class="media-dl-player-frame" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe>');
+    frame.attr('src', url);
+    frame.on('load', function () {
+      try { frame[0].focus(); } catch (e) {}
+    });
+    overlay.append(frame);
+
+    var close = $('<div class="media-dl-player-close" title="Закрыть">×</div>');
+    close.on('click', function (event) {
+      event.stopPropagation();
+      closePlayerOverlay();
+    });
+    overlay.append(close);
+
+    $('body').append(overlay);
+    if (!window.__mediaDlPlayerMessageBound) {
+      window.__mediaDlPlayerMessageBound = true;
+      window.addEventListener('message', onPlayerMessage);
+    }
   }
 
   function openLibraryPlayer(kind, item, videoRel, subtitles, token, useHls) {
-    var subs = [];
-    for (var i = 0; i < (subtitles || []).length; i++) {
-      var sub = subtitles[i];
-      if (!sub || !sub.rel) continue;
-      subs.push({
-        url: libraryStreamUrl(kind, sub.rel, token),
-        label: sub.label || sub.name || ('Субтитры ' + (i + 1)),
-        ass: /\.(ass|ssa)$/i.test(sub.name || sub.rel || '')
-      });
-    }
-
-    var meta = [];
-    if (item.year) meta.push(item.year);
-    if (item.season) meta.push('S' + pad(item.season));
-    if (item.episode) meta.push('E' + pad(item.episode));
-
-    var data = {
-      url: useHls ? libraryHlsUrl(kind, videoRel, token) : libraryStreamUrl(kind, videoRel, token),
-      title: item.title || item.name || videoRel,
-      subtitle: meta.join(' · '),
-      subtitles: subs
-    };
-    try {
-      Lampa.Player.play(data);
-      Lampa.Player.callback(function () {
-        try { Lampa.Controller.toggle('content'); } catch (e) {}
-      });
-    } catch (e) {
-      toast('Не удалось открыть плеер: ' + (e.message || 'ошибка'), 6000);
-    }
+    var start = parseInt((item && (item.start || item.resume)) || 0, 10) || 0;
+    openPlayerOverlay(libraryPlayerUrl(kind, videoRel, token, start));
   }
 
   function playLibraryItem(kind, item, token) {
@@ -2678,36 +2689,7 @@
       toast('В этой папке нет одного видеофайла', 5000);
       return;
     }
-
-    function start(subs) {
-      // Ask the server whether the browser can decode this file as-is.  4K
-      // HEVC/HDR files are served through the HLS transcoder instead, so the
-      // user gets video and not just sound.
-      getApi(
-        '/probe?type=' + encodeURIComponent(kind) +
-          '&name=' + encodeURIComponent(videoRel),
-        token,
-        function (err, info) {
-          var useHls = !err && info && info.ok && info.compatible === false &&
-            info.transcode_available !== false;
-          if (useHls) toast('Готовим совместимую версию для просмотра…', 6000);
-          openLibraryPlayer(kind, item, videoRel, subs, token, useHls);
-        }
-      );
-    }
-
-    if (item.subtitles && item.subtitles.length) {
-      start(item.subtitles);
-      return;
-    }
-    getApi(
-      '/library/subtitles?type=' + encodeURIComponent(kind) +
-        '&name=' + encodeURIComponent(videoRel),
-      token,
-      function (err, data) {
-        start((data && data.items) || []);
-      }
-    );
+    openLibraryPlayer(kind, item, videoRel, item.subtitles || [], token, false);
   }
 
   function startLibrarySeasonDownload(kind, rel, season) {
