@@ -3742,6 +3742,12 @@
               maybeFinish();
               return;
             }
+            if (!Lampa.Api.sources.tmdb || !Lampa.Api.sources.tmdb.full) {
+              onlineReady = true;
+              discussReady = true;
+              maybeFinish();
+              return;
+            }
             local.tmdbid = String(id);
             startDiscuss(method, id);
             Lampa.Api.sources.tmdb.full(
@@ -3776,7 +3782,11 @@
             finish(libraryLocalData(card));
           }, 12000);
 
-          libraryTmdbResolve(local, startOnline);
+          try {
+            libraryTmdbResolve(local, startOnline);
+          } catch (e) {
+            finish(libraryLocalData(card));
+          }
         }
       };
       return true;
