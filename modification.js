@@ -3464,7 +3464,9 @@
           var data = {
             movie: card,
             persons: { cast: [], crew: [] },
-            discuss: { result: [] },
+            // No online comments: an empty discuss object would add a blank
+            // "Комментарии" row, so leave it out entirely.
+            discuss: null,
             recomend: { results: recomend },
             simular: { results: [] },
             videos: { results: [] },
