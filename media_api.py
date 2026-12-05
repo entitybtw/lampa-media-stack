@@ -2752,6 +2752,158 @@ def library_identify(kind, name, target_type, title, year, tmdb_id="", imdb_id="
 # direct local playback
 # --------------------------------------------------------------------------
 
+def _season_episodes_for(path, root):
+    """Group the video files under *path* into local seasons.
+
+    Used by the native Lampa episode screen: it needs the same season and
+    episode numbers Lampa derives from a torrent, plus the real file that
+    belongs to each of them.  Episode titles come from a " - Title" suffix in
+    the file name; otherwise the client merges TMDB metadata by number.
+    """
+    videos = []
+    for video in _video_files(path):
+        try:
+            stat = video.stat()
+        except OSError:
+            continue
+        rel = _rel_to_root(video, root)
+        season, episode = parse_episode_path(rel)
+        if season is None:
+            for parent in video.parents:
+                if parent == root or root not in parent.parents:
+                    break
+                match = re.search(r"(?i)^(?:season|сезон|s)\s*(\d{1,2})\b", parent.name)
+                if match:
+                    season = int(match.group(1))
+                    break
+        if season is None:
+            season = 1
+        videos.append({
+            "video": video,
+            "rel": rel,
+            "season": int(season),
+            "episode": int(episode) if episode is not None else None,
+            "size": stat.st_size,
+            "mtime": int(stat.st_mtime),
+        })
+
+    by_season = {}
+    for item in videos:
+        by_season.setdefault(item["season"], []).append(item)
+
+    seasons = {}
+    total = 0
+    for number in sorted(by_season):
+        entries = sorted(
+            by_season[number],
+            key=lambda item: (item["episode"] is None, item["episode"] or 0, item["rel"]),
+        )
+        # One file per episode: keep the largest when a folder has duplicates
+        # (for example an old AVI next to a new MKV).
+        chosen = {}
+        for item in entries:
+            episode = item["episode"]
+            if episode is None:
+                episode = 1
+                while episode in chosen:
+                    episode += 1
+                item["episode"] = episode
+            current = chosen.get(episode)
+            if current is None or item["size"] > current["size"]:
+                chosen[episode] = item
+        episodes = []
+        folder_children = None
+        for episode in sorted(chosen):
+            item = chosen[episode]
+            video = item["video"]
+            try:
+                if folder_children is None:
+                    folder_children = sorted(
+                        video.parent.iterdir(), key=lambda child: child.name.lower()
+                    )
+                sidecars = []
+                for child in folder_children:
+                    if not child.is_file() or child.suffix.lower() not in SUB_EXT:
+                        continue
+                    if not same_episode_name(video.name, child.name):
+                        continue
+                    lang = subtitle_language(child.name)
+                    sidecars.append({
+                        "name": child.name,
+                        "rel": _rel_to_root(child, root),
+                        "lang": lang,
+                        "label": ((lang.upper() + " · ") if lang else "") + child.name,
+                    })
+            except OSError:
+                sidecars = []
+            name = _episode_title(video.name)
+            if not name:
+                name = clean_title(video.stem)
+            if not name or re.fullmatch(r"(?i)(?:episode|серия|эпизод)\s*\d*", name):
+                name = "Серия %d" % episode
+            episodes.append({
+                "season_number": number,
+                "episode_number": episode,
+                "name": name,
+                "overview": "",
+                "still_path": "",
+                "air_date": "",
+                "runtime": 0,
+                "episode_type": "",
+                "_local": {
+                    "rel": item["rel"],
+                    "play_rel": item["rel"],
+                    "subtitles": sidecars,
+                    "size": item["size"],
+                    "mtime": item["mtime"],
+                },
+            })
+        total += len(episodes)
+        seasons[str(number)] = {
+            "season_number": number,
+            "name": "Сезон %d" % number,
+            "overview": "",
+            "air_date": "",
+            "poster_path": "",
+            "episode_count": len(episodes),
+            "episodes": episodes,
+            "episodes_original": episodes,
+        }
+    return seasons, total
+
+
+def library_seasons(kind, rel=""):
+    root, canonical = library_root(kind)
+    rel = str(rel or "").strip("/")
+    if rel:
+        path = root.joinpath(*_rel_parts(rel))
+        try:
+            resolved = path.resolve()
+            root_resolved = root.resolve()
+            if resolved != root_resolved and root_resolved not in resolved.parents:
+                raise ValueError("path outside library")
+        except OSError:
+            pass
+        if not path.exists():
+            raise ValueError("not found")
+        if path.is_file():
+            path = path.parent
+    else:
+        path = root
+    if not path.is_dir():
+        raise ValueError("not a directory")
+    seasons, total = _season_episodes_for(path, root)
+    title = _media_meta(path, canonical, _video_files(path)[:1]).get("title") or path.name
+    return {
+        "ok": True,
+        "type": canonical,
+        "title": title,
+        "seasons": seasons,
+        "number_of_seasons": max([int(key) for key in seasons] or [0]),
+        "number_of_episodes": total,
+    }
+
+
 def library_subtitles(kind, name):
     root, _canonical = library_root(kind)
     path, _canonical = resolve_library_item(kind, name)
@@ -2860,6 +3012,11 @@ TRANSCODE_MIN_FREE_GB = float(os.environ.get("MEDIA_TRANSCODE_MIN_FREE_GB", "1.5
 # and restarted seamlessly by the player when it reaches the end.
 HLS_COPY_WINDOW = float(os.environ.get("MEDIA_HLS_COPY_WINDOW", "600"))
 HLS_ENCODE_WINDOW = float(os.environ.get("MEDIA_HLS_ENCODE_WINDOW", "1800"))
+# The native Lampa player uses a full-duration VOD playlist.  Fragments are
+# produced on demand in short jobs: a seek can start a fresh job at the target
+# instead of waiting for a single sequential transcode to reach it.
+VOD_JOB_SEGMENTS = int(os.environ.get("MEDIA_HLS_VOD_JOB_SEGMENTS", "30"))
+VOD_JOB_AHEAD = int(os.environ.get("MEDIA_HLS_VOD_JOB_AHEAD", "8"))
 FFMPEG = os.environ.get("MEDIA_FFMPEG", "/usr/bin/ffmpeg")
 FFPROBE = os.environ.get("MEDIA_FFPROBE", "/usr/bin/ffprobe")
 PLAYER_HTML = Path(
@@ -2900,7 +3057,7 @@ def probe_media(path):
     if cached is not None:
         return cached
 
-    info = {"ok": False, "video": None, "audio": [], "duration": 0.0}
+    info = {"ok": False, "video": None, "audio": [], "subtitles": [], "duration": 0.0}
     if not os.path.exists(FFPROBE):
         info["error"] = "ffprobe missing"
         with _probe_lock:
@@ -2955,6 +3112,17 @@ def probe_media(path):
             "title": (audio.get("tags") or {}).get("title") or "",
         }
         for audio in audios
+    ]
+    info["subtitles"] = [
+        {
+            "index": subtitle.get("index"),
+            "codec": str(subtitle.get("codec_name") or "").lower(),
+            "language": str((subtitle.get("tags") or {}).get("language") or "").lower(),
+            "title": (subtitle.get("tags") or {}).get("title") or "",
+        }
+        for subtitle in streams
+        if subtitle.get("codec_type") == "subtitle"
+        and not (subtitle.get("disposition") or {}).get("forced")
     ]
     try:
         info["duration"] = float((data.get("format") or {}).get("duration") or 0)
@@ -3063,9 +3231,9 @@ def _query_mode(query):
     return "copy" if str(value).lower() in ("1", "true", "yes", "on") else "encode"
 
 
-def hls_key(path, audio_index=None, mode="encode", start=0.0):
+def hls_key(path, audio_index=None, mode="encode", start=0.0, vod=False):
     size, mtime = _file_stamp(path)
-    raw = "%s|%d|%d|%s|%s|%s|%.3f" % (
+    raw = "%s|%d|%d|%s|%s|%s|%.3f|%s" % (
         Path(path).resolve(),
         size,
         mtime,
@@ -3073,6 +3241,7 @@ def hls_key(path, audio_index=None, mode="encode", start=0.0):
         audio_index,
         TRANSCODE_SEGMENT,
         float(start or 0.0),
+        "vod" if vod else "window",
     )
     return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:20]
 
@@ -3245,16 +3414,56 @@ def _hls_meta(path, info=None, audio_index=None, mode="encode", start=0.0):
     return meta
 
 
-def _watch_hls_job(key, proc, directory):
+def _mark_ready_segments(directory, playlist):
+    """Create .ready markers for fragments ffmpeg has finished writing.
+
+    ffmpeg appends a fragment to its playlist only after the last byte is
+    written, so the playlist is the readiness signal.  Markers survive the
+    next job, which lets cached fragments be reused after a seek.
+    """
+    directory = Path(directory)
+    try:
+        text = Path(playlist).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return
+    for line in text.splitlines():
+        value = line.strip()
+        if not value or value.startswith("#"):
+            continue
+        name = os.path.basename(value)
+        segment = directory / name
+        try:
+            if segment.is_file() and segment.stat().st_size > 1024:
+                marker = directory / (name + ".ready")
+                if not marker.is_file():
+                    marker.write_text("1", encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _watch_hls_job(key, proc, directory, playlist=None):
     """Write a completion marker only when ffmpeg exits cleanly.
 
     A killed job can still leave an ENDLIST and a half-written last fragment,
     so the playlist alone is not proof that the cached window is usable.
+    VOD jobs produce several short windows in one session directory, so they
+    mark every finished fragment instead of a whole-session done marker.
     """
-    try:
-        code = proc.wait()
-    except Exception:
-        code = -1
+    vod = bool(playlist)
+    while True:
+        try:
+            code = proc.poll()
+        except Exception:
+            code = -1
+        if vod:
+            _mark_ready_segments(directory, playlist)
+        if code is not None:
+            break
+        time.sleep(0.4)
+    if vod:
+        _mark_ready_segments(directory, playlist)
+        log.info("transcode: %s window finished with code %s", key, code)
+        return
     try:
         if code == 0:
             (Path(directory) / "done").write_text("%.3f" % time.time(), encoding="utf-8")
@@ -3334,6 +3543,7 @@ def _start_hls_job(path, key, meta):
             "-crf", str(TRANSCODE_CRF),
             "-g", str(keyframe), "-keyint_min", str(keyframe),
             "-sc_threshold", "0",
+            "-force_key_frames", "expr:gte(t,n_forced*%d)" % segment,
             "-c:a", "aac", "-ac", "2", "-b:a", "160k",
         ]
 
@@ -3385,6 +3595,291 @@ def _start_hls_job(path, key, meta):
         name="hls-watch",
     ).start()
     return key
+
+
+def _hls_vod_meta(path, info=None, audio_index=None):
+    """Describe a full-duration on-demand session for Lampa's own player."""
+    path = Path(path)
+    info = info or probe_media(path)
+    try:
+        duration = float(info.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if audio_index is None:
+        audio_index = _pick_audio_index(info)
+    segment = max(1, int(TRANSCODE_SEGMENT))
+    video = info.get("video") or {}
+    source_width = int(video.get("width") or 0)
+    width = min(TRANSCODE_WIDTH, source_width) if source_width else TRANSCODE_WIDTH
+    width -= width % 2
+    width = max(160, width)
+    meta = {
+        "key": "",
+        "source": str(path),
+        "width": width,
+        "duration": duration,
+        "segment": segment,
+        "audio_index": audio_index,
+        "mode": "encode",
+        "start": 0.0,
+        "window": duration,
+        "started": time.time(),
+        "video": video,
+        "audio": info.get("audio") or [],
+        "subtitles": info.get("subtitles") or [],
+        "vod": True,
+    }
+    meta["key"] = hls_key(path, audio_index, "encode", 0.0, vod=True)
+    return meta
+
+
+def _vod_segment_name(index):
+    return "seg_%05d.m4s" % int(index)
+
+
+def _vod_ready(key, index):
+    directory = _hls_dir(key)
+    name = _vod_segment_name(index)
+    marker = directory / (name + ".ready")
+    segment = directory / name
+    try:
+        return marker.is_file() and segment.is_file() and segment.stat().st_size > 1024
+    except OSError:
+        return False
+
+
+def _vod_index_count(meta):
+    duration = float(meta.get("duration") or 0.0)
+    segment = max(1, int(meta.get("segment") or TRANSCODE_SEGMENT))
+    if duration <= 0:
+        return 0
+    return int(math.ceil(duration / segment))
+
+
+def _start_vod_job(path, key, meta, start_index):
+    """Run ffmpeg for a short window starting at an absolute segment index.
+
+    The output is numbered with -start_number, so fragments from previous
+    windows stay in place and remain usable after the user seeks back.
+    """
+    path = Path(path)
+    directory = _hls_dir(key)
+    directory.mkdir(parents=True, exist_ok=True)
+    segment = max(1, int(meta.get("segment") or TRANSCODE_SEGMENT))
+    duration = float(meta.get("duration") or 0.0)
+    count = _vod_index_count(meta)
+    start_index = max(0, min(int(start_index), max(0, count - 1)))
+    start = start_index * segment
+    remaining = max(0.0, duration - start) if duration > 0 else 0.0
+    window = min(float(VOD_JOB_SEGMENTS * segment), remaining)
+    if window <= 0:
+        return None
+    audio_index = meta.get("audio_index")
+    video = meta.get("video") or {}
+
+    playlist = directory / ("job_%05d.m3u8" % start_index)
+    # Segments inside this window are about to be rewritten; hide any old
+    # marker until the new bytes are complete.
+    for offset in range(int(math.ceil(window / segment)) + 1):
+        marker = directory / (_vod_segment_name(start_index + offset) + ".ready")
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+
+    command = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-y"]
+    if start > 0.01:
+        # Re-encoding makes an input seek frame-accurate.  The forced keyframes
+        # below keep the output on the fixed segment grid.
+        command += ["-ss", "%.3f" % start]
+    heavy = bool(video) and (
+        int(video.get("width") or 0) >= 2000
+        or int(video.get("bit_depth") or 8) > 8
+    )
+    if heavy:
+        command += ["-skip_loop_filter", "all", "-flags2", "+fast"]
+    command += ["-i", str(path), "-map", "0:v:0"]
+    if audio_index is not None:
+        command += ["-map", "0:%d" % int(audio_index)]
+    keyframe = max(24, segment * 24)
+    command += [
+        "-vf", "scale=%d:-2:flags=fast_bilinear,format=yuv420p"
+        % int(meta.get("width") or TRANSCODE_WIDTH),
+        "-c:v", "libx264", "-preset", "ultrafast",
+        "-crf", str(TRANSCODE_CRF),
+        "-g", str(keyframe), "-keyint_min", str(keyframe),
+        "-sc_threshold", "0",
+        "-force_key_frames", "expr:gte(t,n_forced*%d)" % segment,
+        "-c:a", "aac", "-ac", "2", "-b:a", "160k",
+        "-t", "%.3f" % window,
+        "-avoid_negative_ts", "make_zero",
+        "-f", "hls", "-hls_time", str(segment), "-hls_list_size", "0",
+        "-hls_playlist_type", "event",
+        "-hls_segment_type", "fmp4",
+        "-hls_fmp4_init_filename", "init.mp4",
+        "-start_number", str(start_index),
+        "-hls_segment_filename", str(directory / "seg_%05d.m4s"),
+        str(playlist),
+    ]
+
+    log_file = open(directory / "ffmpeg.log", "ab")
+    log.info(
+        "transcode: vod %s window %s (%s, start=%.2f, audio=%s)",
+        key, start_index, meta.get("source"), start, audio_index,
+    )
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=log_file,
+        stderr=log_file,
+        start_new_session=True,
+        cwd=str(directory),
+    )
+    job_meta = dict(meta)
+    job_meta.update({
+        "start": round(start, 3),
+        "start_index": start_index,
+        "window": round(window, 3),
+        "vod_job": True,
+    })
+    _hls_jobs[key] = {
+        "proc": proc,
+        "log": log_file,
+        "started": time.time(),
+        "path": str(path),
+        "meta": job_meta,
+        "playlist": str(playlist),
+    }
+    threading.Thread(
+        target=_watch_hls_job,
+        args=(key, proc, directory, str(playlist)),
+        daemon=True,
+        name="hls-watch-vod",
+    ).start()
+    return key
+
+
+def _vod_job_last_index(key):
+    job = _hls_jobs.get(key)
+    if not job:
+        return -1
+    directory = _hls_dir(key)
+    start_index = int((job.get("meta") or {}).get("start_index", 0))
+    window = float((job.get("meta") or {}).get("window", 0))
+    segment = max(1, int((job.get("meta") or {}).get("segment") or TRANSCODE_SEGMENT))
+    count = int(math.ceil(window / segment)) if window > 0 else 0
+    last = start_index - 1
+    for index in range(start_index, start_index + count):
+        if _vod_ready(key, index):
+            last = index
+    return last
+
+
+def ensure_vod_segment(key, index):
+    """Return a fragment for *index*, starting a new window when needed."""
+    meta = _read_hls_meta(key)
+    if not meta.get("vod"):
+        return None
+    count = _vod_index_count(meta)
+    if index < 0 or index >= count:
+        return None
+    if _vod_ready(key, index):
+        return _hls_dir(key) / _vod_segment_name(index)
+
+    with _hls_lock:
+        if _vod_ready(key, index):
+            return _hls_dir(key) / _vod_segment_name(index)
+        job = _hls_jobs.get(key)
+        running = bool(job and job.get("proc") and job["proc"].poll() is None)
+        if running:
+            job_meta = job.get("meta") or {}
+            start_index = int(job_meta.get("start_index", 0))
+            window = float(job_meta.get("window", 0))
+            segment = max(1, int(job_meta.get("segment") or TRANSCODE_SEGMENT))
+            end_index = start_index + int(math.ceil(window / segment))
+            last = _vod_job_last_index(key)
+            # Keep the running window for sequential playback, but jump when
+            # the request is a real seek far ahead or behind it.
+            if (
+                start_index <= index < end_index
+                and index <= last + VOD_JOB_AHEAD
+            ):
+                pass
+            else:
+                _stop_hls_job(key)
+                _start_vod_job(meta.get("source"), key, meta, index)
+        else:
+            for other_key, other_job in list(_hls_jobs.items()):
+                if other_key == key:
+                    continue
+                proc = other_job.get("proc")
+                if proc and proc.poll() is None:
+                    log.info(
+                        "transcode: stopping %s to free CPU for %s",
+                        other_key, key,
+                    )
+                    _stop_hls_job(other_key)
+            _transcode_gc(keep_key=key)
+            _start_vod_job(meta.get("source"), key, meta, index)
+
+    deadline = time.time() + 60.0
+    while time.time() < deadline:
+        if _vod_ready(key, index):
+            return _hls_dir(key) / _vod_segment_name(index)
+        job = _hls_jobs.get(key)
+        if job and job.get("proc") and job["proc"].poll() is not None:
+            # The window ended without this fragment.  One retry is enough;
+            # a second request will start a fresh window.
+            break
+        time.sleep(0.25)
+    if _vod_ready(key, index):
+        return _hls_dir(key) / _vod_segment_name(index)
+    return None
+
+
+def ensure_hls_vod_job(path, audio_index=None):
+    """Return (key, meta) for the full-duration VOD session."""
+    path = Path(path)
+    meta = _hls_vod_meta(path, None, audio_index)
+    key = meta["key"]
+    directory = _hls_dir(key)
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        if not (directory / "meta.json").is_file():
+            (directory / "meta.json").write_text(
+                json.dumps(meta, ensure_ascii=False), encoding="utf-8"
+            )
+    except OSError:
+        pass
+    with _hls_lock:
+        job = _hls_jobs.get(key)
+        running = bool(job and job.get("proc") and job["proc"].poll() is None)
+        if not running:
+            for other_key, other_job in list(_hls_jobs.items()):
+                if other_key == key:
+                    continue
+                proc = other_job.get("proc")
+                if proc and proc.poll() is None:
+                    log.info(
+                        "transcode: stopping %s to free CPU for %s",
+                        other_key, key,
+                    )
+                    _stop_hls_job(other_key)
+            _transcode_gc(keep_key=key)
+            if not _vod_ready(key, 0):
+                _start_vod_job(path, key, meta, 0)
+    # The init segment appears as soon as the first window starts.  Waiting
+    # here means hls.js never sees an empty #EXT-X-MAP.
+    deadline = time.time() + 20.0
+    while time.time() < deadline:
+        init = directory / "init.mp4"
+        try:
+            if init.is_file() and init.stat().st_size > 0:
+                break
+        except OSError:
+            pass
+        time.sleep(0.2)
+    return key, meta
 
 
 def _stop_hls_job(key):
@@ -3532,15 +4027,15 @@ def _wait_for_segment(key, index, timeout=22.0):
 
 
 def hls_playlist_text(key, token, meta=None):
-    """Return an EVENT playlist with every fragment written so far.
+    """Return the playlist for a session.
 
-    hls.js refreshes an EVENT playlist while it plays, so the list grows as
-    ffmpeg produces fragments.  The player is told the seek offset returned
-    by /hls/prepare and maps it onto this zero-based timeline.  A VOD playlist
-    listing not-yet-written fragments would either stall on a far seek or make
-    the player wait for a fragment that a stopped job never writes.
+    Window sessions (the standalone player) grow an EVENT playlist.  Native
+    Lampa sessions (``vod``) get a full-duration VOD playlist, so the player's
+    timeline is the whole file and any seek is a fragment request.
     """
     meta = meta or _read_hls_meta(key)
+    if meta.get("vod"):
+        return hls_vod_playlist_text(key, token, meta)
     text, produced = _hls_produced(key)
     done = _hls_complete(key, text, produced)
     produced = _valid_produced(key, produced)
@@ -3575,8 +4070,65 @@ def hls_playlist_text(key, token, meta=None):
     return "\n".join(out) + "\n"
 
 
+def hls_vod_playlist_text(key, token, meta=None):
+    """Full-duration VOD playlist for the native player.
+
+    Every fragment is listed up front, so hls.js knows the real duration and
+    seeking is just a request for another fragment.  Fragments are produced
+    on demand by ensure_vod_segment().
+    """
+    meta = meta or _read_hls_meta(key)
+    segment = max(1, int(meta.get("segment") or TRANSCODE_SEGMENT))
+    duration = float(meta.get("duration") or 0.0)
+    count = _vod_index_count(meta)
+    target = max(1, int(math.ceil(segment)))
+    out = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:7",
+        "#EXT-X-TARGETDURATION:%d" % target,
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        '#EXT-X-MAP:URI="/hls/init?key=%s&token=%s"'
+        % (urllib.parse.quote(key), urllib.parse.quote(token)),
+    ]
+    for index in range(count):
+        left = max(0.0, duration - index * segment) if duration > 0 else float(segment)
+        value = min(float(segment), left) if left > 0 else float(segment)
+        name = _vod_segment_name(index)
+        out.append("#EXTINF:%.6f," % value)
+        out.append(
+            "/hls/segment?key=%s&index=%d&name=%s&token=%s"
+            % (
+                urllib.parse.quote(key), index,
+                urllib.parse.quote(name), urllib.parse.quote(token),
+            )
+        )
+    out.append("#EXT-X-ENDLIST")
+    return "\n".join(out) + "\n"
+
+
 def hls_status(key, meta=None):
     meta = meta or _read_hls_meta(key)
+    if meta.get("vod"):
+        count = _vod_index_count(meta)
+        ready = sum(1 for index in range(count) if _vod_ready(key, index))
+        job = _hls_jobs.get(key)
+        running = bool(job and job.get("proc") and job["proc"].poll() is None)
+        total = float(meta.get("duration") or 0.0)
+        return {
+            "key": key,
+            "state": "preparing" if ready < count else "ready",
+            "segments": ready,
+            "duration": round(min(total, ready * float(meta.get("segment") or 0)), 1),
+            "total": round(total, 1),
+            "start": 0.0,
+            "percent": round(ready / count * 100.0, 1) if count else 0.0,
+            "error": "",
+            "running": running,
+            "mode": "encode",
+            "audio_index": meta.get("audio_index"),
+            "vod": True,
+        }
     text, produced = _hls_produced(key)
     done = _hls_complete(key, text, produced)
     produced = _valid_produced(key, produced)
@@ -4024,6 +4576,160 @@ def aggregate_torznab(query):
     return body
 
 
+_subtitle_jobs = {}
+_subtitle_lock = threading.Lock()
+
+
+def _subtitle_format(stream):
+    """Return (extension, ffmpeg format, content type) for a text subtitle.
+
+    Image-based tracks (PGS/VobSub) cannot be turned into WebVTT/SRT text, so
+    they are skipped instead of making the player wait for a file that will
+    never appear.
+    """
+    codec = str((stream or {}).get("codec") or "").lower()
+    if codec in ("ass", "ssa"):
+        return "ass", "ass", "text/x-ass"
+    if codec in ("webvtt", "vtt"):
+        return "vtt", "webvtt", "text/vtt"
+    if codec in (
+        "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub",
+        "dvdsub", "pgssub",
+    ):
+        return None
+    return "srt", "srt", "text/plain"
+
+
+def subtitle_cache_key(path):
+    """Stable cache key for a source file, shared by every caller.
+
+    HLS sessions change whenever the audio track changes, but the embedded
+    subtitles do not.  Keying extraction by the file itself means one slow
+    MKV scan is reused instead of repeated for every session.
+    """
+    path = Path(path)
+    try:
+        stat = path.stat()
+        stamp = "%s|%s|%s" % (path, stat.st_size, stat.st_mtime)
+    except OSError:
+        stamp = str(path)
+    return hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:20]
+
+
+def _subtitle_target(key, index, ext):
+    return _hls_dir(key) / ("sub_%d.%s" % (int(index), ext))
+
+
+def _subtitle_ready(target):
+    try:
+        return bool(target.is_file() and target.stat().st_size > 0)
+    except OSError:
+        return False
+
+
+def _subtitle_worker(key, source, stream, target, fmt):
+    index = int(stream.get("index"))
+    part = target.with_name(target.name + ".part")
+    command = [
+        FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(source), "-map", "0:%d" % index, "-f", fmt, str(part),
+    ]
+    try:
+        subprocess.run(command, capture_output=True, text=True, timeout=1200)
+        if part.is_file() and part.stat().st_size > 0:
+            os.replace(part, target)
+            log.info("subtitle: extracted %s track %s", key, index)
+        else:
+            log.warning("subtitle: no data for %s track %s", key, index)
+    except Exception as exc:
+        log.warning("subtitle extract %s:%s failed: %s", key, index, exc)
+    finally:
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
+        with _subtitle_lock:
+            _subtitle_jobs.pop((key, index), None)
+
+
+def start_subtitle_extract(key, source, stream):
+    """Start extracting *stream* in the background and return its target.
+
+    ``key`` is accepted for callers that already have an HLS session, but the
+    cache is keyed by the source file so switching audio tracks does not
+    launch a second full scan of the same video.
+    """
+    spec = _subtitle_format(stream)
+    if not spec:
+        return None
+    ext, fmt, _content_type = spec
+    cache = subtitle_cache_key(source)
+    try:
+        _hls_dir(cache).mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    target = _subtitle_target(cache, stream.get("index"), ext)
+    if _subtitle_ready(target):
+        return target
+    job_key = (cache, int(stream.get("index")))
+    with _subtitle_lock:
+        if job_key in _subtitle_jobs:
+            return target
+        _subtitle_jobs[job_key] = True
+    threading.Thread(
+        target=_subtitle_worker,
+        args=(cache, Path(source), stream, target, fmt),
+        daemon=True,
+        name="sub-extract",
+    ).start()
+    return target
+
+
+def wait_subtitle(key, source, stream, timeout=24.0):
+    """Wait for a background extraction, but stay inside Lampa's 30s timeout."""
+    target = start_subtitle_extract(key, source, stream)
+    if not target:
+        return None
+    cache = subtitle_cache_key(source)
+    deadline = time.time() + max(0.0, timeout)
+    while time.time() < deadline:
+        if _subtitle_ready(target):
+            return target
+        with _subtitle_lock:
+            running = (cache, int(stream.get("index"))) in _subtitle_jobs
+        if not running:
+            break
+        time.sleep(0.5)
+    return target if _subtitle_ready(target) else None
+
+
+def prewarm_subtitles(key, meta):
+    """Extract the most useful embedded track while the user is still opening
+    the player.  MKV subtitle extraction scans the whole file, so the first
+    request must not be the one that pays for it."""
+    source = Path(meta.get("source") or "")
+    if not source.is_file():
+        return
+    streams = meta.get("subtitles") or []
+
+    def score(stream):
+        lang = str(stream.get("language") or "").lower()
+        if lang in ("rus", "ru"):
+            return 0
+        if lang in ("ukr", "uk"):
+            return 1
+        if lang in ("eng", "en"):
+            return 2
+        return 3
+
+    for stream in sorted(streams, key=score)[:1]:
+        try:
+            start_subtitle_extract(key, source, stream)
+        except Exception:
+            pass
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "media-api/1.0"
 
@@ -4300,12 +5006,18 @@ class Handler(BaseHTTPRequestHandler):
                 target, _canonical = resolve_library_item(kind, name)
                 if not target.is_file() or target.suffix.lower() not in VIDEO_EXT:
                     raise ValueError("not a video file")
-                key, meta = ensure_hls_job(
-                    target,
-                    _query_int(query, "audio"),
-                    _query_mode(query),
-                    _query_float(query, "start"),
-                )
+                vod = (query.get("vod") or ["0"])[0].lower() in ("1", "true", "yes", "on")
+                if vod:
+                    key, meta = ensure_hls_vod_job(
+                        target, _query_int(query, "audio")
+                    )
+                else:
+                    key, meta = ensure_hls_job(
+                        target,
+                        _query_int(query, "audio"),
+                        _query_mode(query),
+                        _query_float(query, "start"),
+                    )
             except Exception as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)[:300]})
                 return
@@ -4318,9 +5030,11 @@ class Handler(BaseHTTPRequestHandler):
                 "segment": meta.get("segment", TRANSCODE_SEGMENT),
                 "audio_index": meta.get("audio_index"),
                 "audio": meta.get("audio") or [],
+                "subtitles": meta.get("subtitles") or [],
                 "mode": meta.get("mode"),
                 "width": meta.get("width"),
                 "video": meta.get("video"),
+                "vod": bool(meta.get("vod")),
             })
             return
         if path in ("/hls", "/hls/index.m3u8"):
@@ -4343,16 +5057,30 @@ class Handler(BaseHTTPRequestHandler):
                     target, _canonical = resolve_library_item(kind, name)
                     if not target.is_file() or target.suffix.lower() not in VIDEO_EXT:
                         raise ValueError("not a video file")
-                    key, meta = ensure_hls_job(
-                        target,
-                        _query_int(query, "audio"),
-                        _query_mode(query),
-                        _query_float(query, "start"),
+                    vod = (query.get("vod") or ["0"])[0].lower() in (
+                        "1", "true", "yes", "on"
                     )
-                # Give ffmpeg a moment to write the first fragment.  The
-                # segment endpoint also waits, but having it ready here keeps
-                # hls.js from timing out on a cold start.
-                _wait_for_segment(key, 0, timeout=15.0)
+                    if vod:
+                        key, meta = ensure_hls_vod_job(
+                            target, _query_int(query, "audio")
+                        )
+                    else:
+                        key, meta = ensure_hls_job(
+                            target,
+                            _query_int(query, "audio"),
+                            _query_mode(query),
+                            _query_float(query, "start"),
+                        )
+                if meta.get("vod"):
+                    # The VOD playlist is complete before the first fragment
+                    # exists; hls.js asks for init and then for the fragment
+                    # it needs, so no window wait is necessary here.
+                    ensure_hls_vod_job(meta.get("source"), meta.get("audio_index"))
+                else:
+                    # Give ffmpeg a moment to write the first fragment.  The
+                    # segment endpoint also waits, but having it ready here
+                    # keeps hls.js from timing out on a cold start.
+                    _wait_for_segment(key, 0, timeout=15.0)
                 body = hls_playlist_text(key, token, meta)
             except Exception as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)[:300]})
@@ -4376,14 +5104,19 @@ class Handler(BaseHTTPRequestHandler):
             if not re.match(r"^[0-9a-f]{20}$", key):
                 self.send_json(404, {"ok": False, "error": "not found"})
                 return
+            meta = _read_hls_meta(key)
+            vod = bool(meta.get("vod"))
+            if vod:
+                # Starting a window also writes init.mp4.
+                ensure_vod_segment(key, 0)
             init = _hls_dir(key) / "init.mp4"
-            deadline = time.time() + 12.0
+            deadline = time.time() + 20.0
             while time.time() < deadline:
                 try:
                     ready = (
                         init.is_file()
                         and init.stat().st_size > 0
-                        and bool(_hls_produced(key)[1])
+                        and (vod or bool(_hls_produced(key)[1]))
                     )
                 except OSError:
                     ready = False
@@ -4449,12 +5182,16 @@ class Handler(BaseHTTPRequestHandler):
             if not re.match(r"^seg_\d{5}\.(?:m4s|ts)$", name) or not re.match(r"^[0-9a-f]{20}$", key):
                 self.send_json(404, {"ok": False, "error": "not found"})
                 return
+            meta = _read_hls_meta(key)
             if name.endswith(".m4s"):
-                # ffmpeg writes the file before it is complete; wait until it
-                # is listed in ffmpeg's own playlist.  The custom player keeps
-                # seeks close to the encode head, so this is at most a few
-                # seconds for sequential playback.
-                segment = _wait_for_segment(key, int(name[4:9]), timeout=50.0)
+                if meta.get("vod"):
+                    segment = ensure_vod_segment(key, int(name[4:9]))
+                else:
+                    # ffmpeg writes the file before it is complete; wait until
+                    # it is listed in ffmpeg's own playlist.  The custom player
+                    # keeps seeks close to the encode head, so this is at most
+                    # a few seconds for sequential playback.
+                    segment = _wait_for_segment(key, int(name[4:9]), timeout=50.0)
             else:
                 segment = _hls_dir(key) / name
                 deadline = time.time() + 18.0
@@ -4468,6 +5205,106 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("not found")
                 content_type = "video/iso.segment" if name.endswith(".m4s") else "video/mp2t"
                 self.send_file(segment, content_type)
+            except (OSError, ValueError):
+                self.send_json(404, {"ok": False, "error": "not found"})
+            return
+        if path == "/hls/subtitle":
+            query = urllib.parse.parse_qs(parsed.query)
+            token = (query.get("token") or [""])[0] or self.auth_token()
+            if not token_valid(token):
+                self.send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            key = (query.get("key") or [""])[0]
+            try:
+                index = int((query.get("index") or [""])[0])
+            except (TypeError, ValueError):
+                index = -1
+            if not re.match(r"^[0-9a-f]{20}$", key) or index < 0:
+                self.send_json(404, {"ok": False, "error": "not found"})
+                return
+            meta = _read_hls_meta(key)
+            source = Path(meta.get("source") or "")
+            streams = meta.get("subtitles") or []
+            stream = None
+            for item in streams:
+                try:
+                    if int(item.get("index")) == index:
+                        stream = item
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if not source.is_file() or not stream:
+                self.send_json(404, {"ok": False, "error": "not found"})
+                return
+            spec = _subtitle_format(stream)
+            if not spec:
+                self.send_json(404, {"ok": False, "error": "not found"})
+                return
+            _ext, _fmt, content_type = spec
+            target = wait_subtitle(key, source, stream, timeout=24.0)
+            try:
+                if not target:
+                    raise ValueError("not found")
+                self.send_file(target, content_type)
+            except (OSError, ValueError):
+                self.send_json(404, {"ok": False, "error": "not found"})
+            return
+        if path == "/subtitle":
+            query = urllib.parse.parse_qs(parsed.query)
+            # The browser requests subtitle tracks without an Authorization
+            # header (same as /stream and /hls/subtitle), so accept the token
+            # from the query string as well.
+            token = (query.get("token") or [""])[0] or self.auth_token()
+            if not token_valid(token):
+                self.send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            kind = (query.get("type") or ["movies"])[0]
+            name = (query.get("name") or [""])[0]
+            try:
+                index = int((query.get("index") or [""])[0])
+            except (TypeError, ValueError):
+                index = -1
+            warm = (query.get("warm") or ["0"])[0].lower() in ("1", "true", "yes")
+            try:
+                target, _canonical = resolve_library_item(kind, name)
+                if not target.is_file() or target.suffix.lower() not in VIDEO_EXT:
+                    raise ValueError("not a video file")
+                info = probe_media(target)
+            except Exception as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)[:300]})
+                return
+            stream = None
+            for item in info.get("subtitles") or []:
+                try:
+                    if int(item.get("index")) == index:
+                        stream = item
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if not stream:
+                self.send_json(404, {"ok": False, "error": "not found"})
+                return
+            spec = _subtitle_format(stream)
+            if not spec:
+                self.send_json(404, {"ok": False, "error": "not found"})
+                return
+            _ext, _fmt, content_type = spec
+            try:
+                stat = target.stat()
+                stamp = "%s|%s|%s" % (target, stat.st_size, stat.st_mtime)
+            except OSError:
+                stamp = str(target)
+            key = hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:20]
+            if warm:
+                start_subtitle_extract(key, target, stream)
+                out = _subtitle_target(key, index, spec[0])
+                self.send_json(200, {"ok": True, "ready": _subtitle_ready(out)})
+                return
+            out = wait_subtitle(key, target, stream, timeout=24.0)
+            try:
+                if not out:
+                    raise ValueError("not found")
+                self.send_file(out, content_type)
             except (OSError, ValueError):
                 self.send_json(404, {"ok": False, "error": "not found"})
             return
@@ -4486,6 +5323,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"ok": False, "error": str(exc)[:300]})
                 return
             self.send_json(200, {"ok": True, **result})
+            return
+        if path == "/library/seasons":
+            if not self.require_auth():
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            kind = (query.get("type") or ["series"])[0]
+            rel = (query.get("path") or [""])[0]
+            try:
+                result = library_seasons(kind, rel)
+            except Exception as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)[:300]})
+                return
+            self.send_json(200, result)
             return
         if path == "/library/find":
             if not self.require_auth():

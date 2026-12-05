@@ -31,6 +31,8 @@
     currentTorrent: null,
     currentFile: null,
     episodeContext: null,
+    localEpisode: null,
+    localEpisodeCard: null,
     autoStage: null,
     autoMenuAt: 0,
     torrentItems: [],
@@ -658,7 +660,7 @@
     xhr.send(JSON.stringify(payload || {}));
   }
 
-  function getApi(path, token, callback) {
+  function getApi(path, token, callback, timeout) {
     var xhr = new XMLHttpRequest();
     var finished = false;
 
@@ -670,7 +672,7 @@
 
     xhr.open('GET', API_BASE + path, true);
     if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
-    xhr.timeout = 20000;
+    xhr.timeout = timeout || 20000;
 
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
@@ -2858,6 +2860,816 @@
     openLibraryPlayer(kind, item, videoRel, item.subtitles || [], token, false);
   }
 
+  // ------------------------------------------------------------------
+  // native Lampa playback for local files
+  //
+  // Lampa's own player already knows how to show a title, a poster, audio
+  // tracks, subtitles and a resume prompt.  Local files are fed into it
+  // instead of a separate player page: the server exposes a full-duration
+  // VOD HLS playlist, so seeking is a fragment request and the timeline is
+  // the real duration of the file.
+  // ------------------------------------------------------------------
+
+  var localSeasonsCache = {};
+  var localPlayback = {
+    kind: 'movies',
+    rel: '',
+    token: '',
+    url: '',
+    audioIndex: null,
+    audio: [],
+    subtitles: [],
+    switching: false
+  };
+
+  function localStreamUrl(kind, rel, token) {
+    return API_BASE + '/stream?type=' + encodeURIComponent(kind) +
+      '&name=' + encodeURIComponent(rel) + '&token=' + encodeURIComponent(token);
+  }
+
+  function localHlsUrl(key, token) {
+    return API_BASE + '/hls/index.m3u8?key=' + encodeURIComponent(key) +
+      '&token=' + encodeURIComponent(token);
+  }
+
+  function localSubtitleUrl(kind, rel, token, index) {
+    return API_BASE + '/subtitle?type=' + encodeURIComponent(kind) +
+      '&name=' + encodeURIComponent(rel) + '&index=' + encodeURIComponent(index) +
+      '&token=' + encodeURIComponent(token);
+  }
+
+  function localAudioTitle(track, index) {
+    var lang = String(track.language || '').toUpperCase();
+    var title = String(track.title || '').trim();
+    var codec = String(track.codec || '').toUpperCase();
+    var channels = Number(track.channels) || 0;
+    var parts = [];
+    if (title) parts.push(title);
+    if (lang) parts.push(lang);
+    if (codec) parts.push(codec + (channels > 2 ? ' ' + channels + 'ch' : ''));
+    return parts.join(' · ') || ('Дорожка ' + (index + 1));
+  }
+
+  function pickLocalAudio(audio) {
+    var list = audio || [];
+    for (var i = 0; i < list.length; i++) {
+      var lang = String(list[i].language || '').toLowerCase();
+      if (lang === 'rus' || lang === 'ru') return list[i].index;
+    }
+    return list.length ? list[0].index : null;
+  }
+
+  function localEpisodeHash(card, season, episode) {
+    var name = (card && (card.original_name || card.name || card.title)) || '';
+    season = Number(season) || 1;
+    episode = Number(episode) || 1;
+    return Lampa.Utils.hash([season, season > 10 ? ':' : '', episode, name].join(''));
+  }
+
+  function localTimeline(card, season, episode, rel) {
+    if (!Lampa || !Lampa.Timeline || !Lampa.Timeline.view) return null;
+    var hash;
+    var link;
+    if (card && (card.original_name || card.name) && season && episode) {
+      hash = localEpisodeHash(card, season, episode);
+      link = Lampa.Timeline.link(card, season, episode);
+    } else {
+      // Lampa keys a movie's resume by its original title, so local playback
+      // continues exactly where torrent playback stopped.
+      var movieName = (card && (card.original_title || card.title || card.name)) || rel || '';
+      hash = Lampa.Utils.hash(String(movieName));
+      link = Lampa.Timeline.link(card);
+    }
+    try {
+      return Lampa.Timeline.view(hash, link);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function loadLocalSeasons(kind, rel, callback) {
+    var token = getToken();
+    if (!token) {
+      callback({ seasons: {} });
+      return;
+    }
+    var key = kind + '|' + rel;
+    var cached = localSeasonsCache[key];
+    if (cached && Date.now() - cached.at < 30000) {
+      callback(cached.data);
+      return;
+    }
+    getApi(
+      '/library/seasons?type=' + encodeURIComponent(kind) +
+        '&path=' + encodeURIComponent(rel),
+      token,
+      function (err, data) {
+        if (err) {
+          callback({ seasons: {} });
+          return;
+        }
+        localSeasonsCache[key] = { at: Date.now(), data: data };
+        callback(data);
+      },
+      25000
+    );
+  }
+
+  function localTmdbId(card) {
+    var local = card && card._local;
+    var value = local && local.tmdbid;
+    if (!value && card && card.source === 'tmdb') value = card.id;
+    return String(value || '').replace(/\D/g, '');
+  }
+
+  function prepareLocalEpisode(episode, card) {
+    var params = {};
+    var onEnter = null;
+    try {
+      Object.defineProperty(params, 'onEnter', {
+        configurable: true,
+        enumerable: true,
+        get: function () { return onEnter; },
+        set: function (value) {
+          if (typeof value !== 'function') {
+            onEnter = value;
+            return;
+          }
+          var original = value;
+          onEnter = function (item) {
+            var data = (item && item.data) || episode;
+            state.localEpisode = {
+              season: Number(data.season_number || episode.season_number) || 1,
+              episode: Number(data.episode_number || episode.episode_number) || 1,
+              name: data.name || episode.name || ''
+            };
+            state.localEpisodeCard = card;
+            return original.apply(this, arguments);
+          };
+        }
+      });
+      Object.defineProperty(episode, 'params', {
+        configurable: true,
+        enumerable: true,
+        get: function () { return params; },
+        set: function (value) {
+          if (!value || typeof value !== 'object') return;
+          for (var key in value) {
+            if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+            if (key === 'onEnter') params.onEnter = value[key];
+            else params[key] = value[key];
+          }
+        }
+      });
+    } catch (e) {}
+    return episode;
+  }
+
+  function buildLocalSeason(localSeason, tmdbSeason, card, maxSeason) {
+    var tmdbByNumber = {};
+    ((tmdbSeason && tmdbSeason.episodes) || []).forEach(function (item) {
+      tmdbByNumber[Number(item.episode_number)] = item;
+    });
+    var episodes = [];
+    (localSeason.episodes || []).forEach(function (localEpisode, index) {
+      var number = Number(localEpisode.episode_number) || (index + 1);
+      var tmdb = tmdbByNumber[number] || {};
+      var episode = {
+        id: tmdb.id || ('local-' + (localSeason.season_number || 1) + '-' + number),
+        season_number: Number(localEpisode.season_number) || Number(localSeason.season_number) || 1,
+        episode_number: number,
+        name: tmdb.name || localEpisode.name || ('Серия ' + number),
+        overview: tmdb.overview || localEpisode.overview || '',
+        still_path: tmdb.still_path || localEpisode.still_path || '',
+        air_date: tmdb.air_date || localEpisode.air_date || '',
+        runtime: Number(tmdb.runtime || localEpisode.runtime) || 0,
+        episode_type: tmdb.episode_type || '',
+        _local: localEpisode._local || {}
+      };
+      episodes.push(prepareLocalEpisode(episode, card));
+    });
+    episodes.sort(function (a, b) {
+      return Number(a.episode_number) - Number(b.episode_number);
+    });
+    var seasonNumber = Number(localSeason.season_number) || 1;
+    return {
+      season_number: seasonNumber,
+      name: (tmdbSeason && tmdbSeason.name) || localSeason.name || ('Сезон ' + seasonNumber),
+      overview: (tmdbSeason && tmdbSeason.overview) || localSeason.overview || '',
+      air_date: (tmdbSeason && tmdbSeason.air_date) || localSeason.air_date || '',
+      poster_path: (tmdbSeason && tmdbSeason.poster_path) || localSeason.poster_path || '',
+      episode_count: episodes.length,
+      episodes: episodes,
+      episodes_original: episodes,
+      seasons_count: Number(maxSeason) || seasonNumber
+    };
+  }
+
+  function localSeasonsMerged(card, from, callback) {
+    var local = card && card._local;
+    if (!local || local.kind !== 'series') {
+      callback({});
+      return;
+    }
+    loadLocalSeasons(local.kind, local.rel, function (raw) {
+      var rawSeasons = (raw && raw.seasons) || {};
+      var maxSeason = Number(raw && raw.number_of_seasons) || 0;
+      var wanted = (from && from.length ? from : Object.keys(rawSeasons))
+        .map(function (value) { return Number(value); })
+        .filter(function (value) { return value > 0; });
+      var result = {};
+      var pending = wanted.length;
+      if (!pending) {
+        callback(result);
+        return;
+      }
+      function done() {
+        pending--;
+        if (pending <= 0) callback(result);
+      }
+      var tmdbId = localTmdbId(card);
+      wanted.forEach(function (seasonNumber) {
+        var localSeason = rawSeasons[String(seasonNumber)];
+        if (!localSeason) {
+          result[seasonNumber] = null;
+          done();
+          return;
+        }
+        if (!tmdbId || !Lampa.Api.sources.tmdb || !Lampa.Api.sources.tmdb.get) {
+          result[seasonNumber] = buildLocalSeason(localSeason, null, card, maxSeason);
+          done();
+          return;
+        }
+        Lampa.Api.sources.tmdb.get(
+          'tv/' + tmdbId + '/season/' + seasonNumber,
+          {},
+          function (json) {
+            result[seasonNumber] = buildLocalSeason(localSeason, json, card, maxSeason);
+            done();
+          },
+          function () {
+            result[seasonNumber] = buildLocalSeason(localSeason, null, card, maxSeason);
+            done();
+          }
+        );
+      });
+    });
+  }
+
+  function chooseLocalSeason(localData, onlineEpisodes) {
+    var seasons = (localData && localData.seasons) || {};
+    var numbers = Object.keys(seasons)
+      .map(function (value) { return Number(value); })
+      .filter(function (value) { return value > 0; });
+    if (!numbers.length) return 0;
+    var onlineNumber = onlineEpisodes && Number(onlineEpisodes.season_number);
+    if (onlineNumber && seasons[String(onlineNumber)]) return onlineNumber;
+    var best = 0;
+    var bestTime = -1;
+    numbers.forEach(function (number) {
+      var season = seasons[String(number)] || {};
+      (season.episodes || []).forEach(function (episode) {
+        var mtime = Number(episode._local && episode._local.mtime) || 0;
+        if (mtime > bestTime) {
+          bestTime = mtime;
+          best = number;
+        }
+      });
+    });
+    return best || numbers[numbers.length - 1];
+  }
+
+  function applyLocalFull(data, movie, localData) {
+    if (!data || !movie || !localData || !localData.seasons) return;
+    var seasons = localData.seasons;
+    var numbers = Object.keys(seasons)
+      .map(function (value) { return Number(value); })
+      .filter(function (value) { return value > 0; })
+      .sort(function (a, b) { return a - b; });
+    if (!numbers.length) return;
+
+    var byNumber = {};
+    (Array.isArray(movie.seasons) ? movie.seasons : []).forEach(function (season) {
+      if (season && Number(season.season_number) > 0) byNumber[Number(season.season_number)] = season;
+    });
+    var totalEpisodes = 0;
+    numbers.forEach(function (number) {
+      var season = seasons[String(number)] || {};
+      var count = (season.episodes || []).length;
+      totalEpisodes += count;
+      if (byNumber[number]) {
+        if (!byNumber[number].episode_count) byNumber[number].episode_count = count;
+        if (!byNumber[number].name) byNumber[number].name = season.name;
+      } else {
+        byNumber[number] = {
+          season_number: number,
+          name: season.name || ('Сезон ' + number),
+          episode_count: count,
+          air_date: season.air_date || '',
+          poster_path: season.poster_path || '',
+          overview: season.overview || ''
+        };
+      }
+    });
+    movie.seasons = Object.keys(byNumber)
+      .map(function (key) { return byNumber[key]; })
+      .sort(function (a, b) { return Number(a.season_number) - Number(b.season_number); });
+    movie.number_of_seasons = Math.max(Number(movie.number_of_seasons) || 0, numbers[numbers.length - 1]);
+    movie.number_of_episodes = Math.max(Number(movie.number_of_episodes) || 0, totalEpisodes);
+
+    var displayNumber = chooseLocalSeason(localData, data.episodes);
+    if (!displayNumber) return;
+    var tmdbSeason = data.episodes && Number(data.episodes.season_number) === displayNumber
+      ? data.episodes : null;
+    var built = buildLocalSeason(seasons[String(displayNumber)], tmdbSeason, movie, numbers[numbers.length - 1]);
+    // component$n splits episodes_original by date gaps when seasons_count > 1;
+    // that would renumber our real seasons.  The full row is one season, the
+    // native episodes screen fetches the other seasons through Api.seasons().
+    data.episodes = {
+      season_number: built.season_number,
+      name: built.name,
+      overview: built.overview,
+      air_date: built.air_date,
+      poster_path: built.poster_path,
+      episodes: built.episodes
+    };
+  }
+
+  function patchTmdbLocalSeasons() {
+    if (!window.Lampa || !Lampa.Api || !Lampa.Api.sources || !Lampa.Api.sources.tmdb) return;
+    var tmdb = Lampa.Api.sources.tmdb;
+    if (!tmdb.seasons || tmdb.__mediaLocalSeasons) return;
+    var original = tmdb.seasons;
+    tmdb.seasons = function (tv, from, oncomplete) {
+      if (!tv || !tv._local || tv._local.kind !== 'series') {
+        return original.apply(this, arguments);
+      }
+      var seasons = (from && from.length ? from : [1])
+        .map(function (value) { return Number(value); })
+        .filter(function (value) { return value > 0; });
+      var local = tv._local;
+      var localData = null;
+      var tmdbData = null;
+      var localDone = false;
+      var tmdbDone = false;
+      var finished = false;
+      var timer = setTimeout(function () {
+        tmdbDone = true;
+        finish();
+      }, 8000);
+      function finish() {
+        if (finished || !localDone || !tmdbDone) return;
+        finished = true;
+        clearTimeout(timer);
+        var result = {};
+        seasons.forEach(function (number) {
+          var localSeason = localData && localData.seasons && localData.seasons[String(number)];
+          var tmdbSeason = tmdbData && tmdbData[number];
+          if (!localSeason) {
+            if (tmdbSeason) result[number] = tmdbSeason;
+            return;
+          }
+          result[number] = buildLocalSeason(
+            localSeason,
+            tmdbSeason,
+            tv,
+            localData.number_of_seasons
+          );
+        });
+        oncomplete(result);
+      }
+      loadLocalSeasons(local.kind, local.rel, function (data) {
+        localData = data || { seasons: {} };
+        localDone = true;
+        finish();
+      });
+      try {
+        original.call(this, tv, seasons, function (data) {
+          tmdbData = data || {};
+          tmdbDone = true;
+          finish();
+        });
+      } catch (e) {
+        tmdbDone = true;
+        finish();
+      }
+    };
+    tmdb.__mediaLocalSeasons = true;
+  }
+
+  function buildLocalSubtitles(kind, rel, token, sidecars, embedded) {
+    var out = [];
+    var seen = {};
+    function add(item) {
+      var key = String(item.url || '');
+      if (!key || seen[key]) return;
+      seen[key] = true;
+      out.push(item);
+    }
+    (sidecars || []).forEach(function (sub, index) {
+      if (!sub || !sub.rel) return;
+      var ext = String(sub.rel).split('.').pop().toLowerCase();
+      add({
+        index: 1000 + index,
+        label: sub.label || sub.name || ('Субтитры ' + (index + 1)),
+        url: API_BASE + '/stream?type=' + encodeURIComponent(kind) +
+          '&name=' + encodeURIComponent(sub.rel) + '&token=' + encodeURIComponent(token),
+        ass: ext === 'ass' || ext === 'ssa'
+      });
+    });
+    (embedded || []).forEach(function (sub, index) {
+      var codec = String(sub.codec || '').toLowerCase();
+      if (codec.indexOf('pgs') >= 0 || codec.indexOf('dvd') >= 0 || codec.indexOf('xsub') >= 0) return;
+      var lang = String(sub.language || '').toUpperCase();
+      var title = String(sub.title || '').trim();
+      add({
+        index: 2000 + index,
+        label: [lang, title].filter(Boolean).join(' · ') || ('Встроенные ' + (index + 1)),
+        url: localSubtitleUrl(kind, rel, token, sub.index),
+        ass: codec === 'ass' || codec === 'ssa'
+      });
+    });
+    return out;
+  }
+
+  function warmLocalSubtitles(kind, rel, token, embedded) {
+    // Extracting an embedded track from a large MKV scans the whole file.
+    // Start it only after the first fragments have played, so it never
+    // competes with the transcode during startup.
+    (embedded || []).slice(0, 1).forEach(function (sub) {
+      var codec = String(sub.codec || '').toLowerCase();
+      if (codec.indexOf('pgs') >= 0 || codec.indexOf('dvd') >= 0 || codec.indexOf('xsub') >= 0) return;
+      setTimeout(function () {
+        try {
+          fetch(localSubtitleUrl(kind, rel, token, sub.index) + '&warm=1', {
+            headers: { Authorization: 'Bearer ' + token }
+          }).catch(function () {});
+        } catch (e) {}
+      }, 12000);
+    });
+  }
+
+  function buildLocalVoiceovers(audio, currentIndex) {
+    if (!audio || audio.length <= 1) return null;
+    return audio.map(function (track, index) {
+      var trackIndex = Number(track.index);
+      var title = localAudioTitle(track, index);
+      var item = {
+        title: title,
+        name: title,
+        language: track.language || '',
+        selected: trackIndex === Number(currentIndex),
+        ignore_translate: true
+      };
+      Object.defineProperty(item, 'enabled', {
+        configurable: true,
+        enumerable: false,
+        get: function () {
+          return localPlayback.audioIndex === trackIndex;
+        },
+        set: function (value) {
+          if (value) switchLocalAudio(trackIndex);
+        }
+      });
+      return item;
+    });
+  }
+
+  function switchLocalAudio(index) {
+    if (localPlayback.switching) return;
+    if (Number(index) === Number(localPlayback.audioIndex)) return;
+    localPlayback.switching = true;
+    var time = 0;
+    var selectedSub = -1;
+    try {
+      var video = Lampa.PlayerVideo.video();
+      if (video) time = video.currentTime || 0;
+      var subs = video && video.customSubs;
+      for (var i = 0; subs && i < subs.length; i++) {
+        if (subs[i] && subs[i].selected && Number(subs[i].index) >= 0) {
+          selectedSub = Number(subs[i].index);
+          break;
+        }
+      }
+    } catch (e) {}
+    var kind = localPlayback.kind;
+    var rel = localPlayback.rel;
+    var token = localPlayback.token;
+    getApi(
+      '/hls/prepare?vod=1&type=' + encodeURIComponent(kind) +
+        '&name=' + encodeURIComponent(rel) + '&audio=' + encodeURIComponent(index),
+      token,
+      function (err, prep) {
+        localPlayback.switching = false;
+        if (err || !prep || !prep.key) {
+          toast('Не удалось переключить дорожку: ' + ((err && err.message) || 'ошибка'), 5000);
+          return;
+        }
+        localPlayback.audioIndex = Number(index);
+        localPlayback.url = localHlsUrl(prep.key, token);
+        var data = Lampa.Player.playdata();
+        if (data) data.url = localPlayback.url;
+        try { Lampa.Player.subtitles([]); } catch (e) {}
+        try { Lampa.PlayerVideo.destroy(true); } catch (e) {}
+        var applied = false;
+        Lampa.PlayerVideo.listener.follow('loadeddata', function () {
+          if (applied) return;
+          applied = true;
+          try { Lampa.PlayerVideo.to(time); } catch (e) {}
+          try {
+            if (localPlayback.subtitles && localPlayback.subtitles.length) {
+              Lampa.Player.subtitles(localPlayback.subtitles);
+              if (selectedSub >= 0) {
+                var fresh = Lampa.PlayerVideo.video();
+                var freshSubs = fresh && fresh.customSubs;
+                for (var j = 0; freshSubs && j < freshSubs.length; j++) {
+                  if (Number(freshSubs[j].index) === selectedSub) {
+                    freshSubs[j].mode = 'showing';
+                    freshSubs[j].selected = true;
+                    break;
+                  }
+                }
+              }
+            }
+          } catch (e) {}
+        });
+        Lampa.PlayerVideo.url(localPlayback.url, true);
+      },
+      30000
+    );
+  }
+
+  function startLocalLampa(options) {
+    var subtitles = buildLocalSubtitles(
+      options.kind,
+      options.rel,
+      options.token,
+      options.sidecars || [],
+      options.embedded || []
+    );
+    var audio = options.audio || [];
+    var voiceovers = buildLocalVoiceovers(audio, options.audioIndex);
+    localPlayback.kind = options.kind;
+    localPlayback.rel = options.rel;
+    localPlayback.token = options.token;
+    localPlayback.url = options.url;
+    localPlayback.audioIndex = options.audioIndex;
+    localPlayback.audio = audio;
+    localPlayback.subtitles = subtitles;
+    localPlayback.switching = false;
+
+    var data = {
+      url: options.url,
+      title: options.title || options.fname || '',
+      fname: options.fname || options.title || '',
+      subtitle: options.subtitle || '',
+      air_date: options.air_date || '',
+      card: options.card || undefined,
+      img: options.img || undefined,
+      season: options.season || undefined,
+      episode: options.episode || undefined,
+      timeline: options.timeline || undefined,
+      subtitles: subtitles,
+      launch_player: 'inner',
+      hls_manifest_timeout: 65000,
+      hls_retry_timeout: 120000
+    };
+    if (voiceovers) data.voiceovers = voiceovers;
+    hideEntryStatus();
+    stopLampaPlayer();
+    Lampa.Player.play(data);
+    warmLocalSubtitles(options.kind, options.rel, options.token, options.embedded || []);
+  }
+
+  function prepareLocalHls(kind, rel, token, audioIndex, callback) {
+    var query = '/hls/prepare?vod=1&type=' + encodeURIComponent(kind) +
+      '&name=' + encodeURIComponent(rel);
+    if (audioIndex !== null && audioIndex !== undefined) {
+      query += '&audio=' + encodeURIComponent(audioIndex);
+    }
+    getApi(query, token, function (err, prep) {
+      if (err || !prep || !prep.key) {
+        hideEntryStatus();
+        toast('Не удалось подготовить видео: ' + ((err && err.message) || 'ошибка'), 6000);
+        return;
+      }
+      callback(prep);
+    }, 30000);
+  }
+
+  function localPrepareAndPlay(kind, rel, meta, token) {
+    meta = meta || {};
+    showEntryStatus('Готовлю видео…');
+    getApi(
+      '/probe?type=' + encodeURIComponent(kind) +
+        '&name=' + encodeURIComponent(rel),
+      token,
+      function (err, probe) {
+        if (err) {
+          hideEntryStatus();
+          toast('Не удалось прочитать файл: ' + (err.message || 'ошибка'), 6000);
+          return;
+        }
+        var audio = (probe && probe.audio) || [];
+        var embedded = (probe && probe.subtitles) || [];
+        var direct = Boolean(probe && probe.ok && probe.compatible && audio.length <= 1);
+        var timeline = localTimeline(meta.card, meta.season, meta.episode, rel);
+        if (direct) {
+          startLocalLampa({
+            kind: kind,
+            rel: rel,
+            token: token,
+            url: localStreamUrl(kind, rel, token),
+            card: meta.card,
+            season: meta.season,
+            episode: meta.episode,
+            title: meta.title,
+            fname: meta.fname,
+            subtitle: meta.subtitle,
+            air_date: meta.air_date,
+            img: meta.img,
+            sidecars: meta.sidecars || [],
+            embedded: embedded,
+            audio: audio,
+            audioIndex: audio.length ? audio[0].index : null,
+            timeline: timeline
+          });
+          return;
+        }
+        var audioIndex = pickLocalAudio(audio);
+        prepareLocalHls(kind, rel, token, audioIndex, function (prep) {
+          startLocalLampa({
+            kind: kind,
+            rel: rel,
+            token: token,
+            url: localHlsUrl(prep.key, token),
+            card: meta.card,
+            season: meta.season,
+            episode: meta.episode,
+            title: meta.title,
+            fname: meta.fname,
+            subtitle: meta.subtitle,
+            air_date: meta.air_date,
+            img: meta.img,
+            sidecars: meta.sidecars || [],
+            embedded: (prep && prep.subtitles) || embedded,
+            audio: (prep && prep.audio) || audio,
+            audioIndex: prep && prep.audio_index !== undefined ? prep.audio_index : audioIndex,
+            timeline: timeline
+          });
+        });
+      },
+      30000
+    );
+  }
+
+  function localCardImage(card) {
+    if (!card) return '';
+    try {
+      if (card.backdrop_path) return Lampa.Api.img(card.backdrop_path, 'w780');
+      if (card.poster_path) return Lampa.Api.img(card.poster_path, 'w500');
+    } catch (e) {}
+    return card.img || '';
+  }
+
+  function playLocalEpisode(card, season, episode) {
+    var token = getToken();
+    if (!token) {
+      ensureAuth(function () { playLocalEpisode(card, season, episode); });
+      return;
+    }
+    season = Number(season) || 1;
+    episode = Number(episode) || 1;
+    localSeasonsMerged(card, [season], function (map) {
+      var seasonData = map[season];
+      var found = null;
+      if (seasonData && seasonData.episodes) {
+        for (var i = 0; i < seasonData.episodes.length; i++) {
+          if (Number(seasonData.episodes[i].episode_number) === episode) {
+            found = seasonData.episodes[i];
+            break;
+          }
+        }
+      }
+      if (!found || !found._local || !found._local.play_rel) {
+        toast('Файл этой серии не найден', 5000);
+        openLocalEpisodes(card, season);
+        return;
+      }
+      var title = found.name || ('Серия ' + episode);
+      var img = found.still_path ? Lampa.Api.img(found.still_path) : localCardImage(card);
+      localPrepareAndPlay('series', found._local.play_rel, {
+        card: card,
+        season: season,
+        episode: episode,
+        title: episode + ' / ' + title,
+        fname: title,
+        subtitle: 'Серия: ' + episode,
+        air_date: found.air_date || '',
+        img: img,
+        sidecars: found._local.subtitles || []
+      }, token);
+    });
+  }
+
+  function playLocalMovie(card, rel) {
+    var local = card && card._local;
+    var token = getToken();
+    if (!token) {
+      ensureAuth(function () { playLocalMovie(card, rel); });
+      return;
+    }
+    var kind = (local && local.kind) || 'movies';
+    getApi(
+      '/library/subtitles?type=' + encodeURIComponent(kind) +
+        '&name=' + encodeURIComponent(rel),
+      token,
+      function (err, data) {
+        var sidecars = (!err && data && data.items) || (local && local.subtitles) || [];
+        var title = (card && (card.title || card.name)) || (local && local.title) || '';
+        localPrepareAndPlay(kind, rel, {
+          card: card,
+          title: title,
+          fname: title,
+          subtitle: (local && local.year) || '',
+          img: localCardImage(card),
+          sidecars: sidecars
+        }, token);
+      },
+      15000
+    );
+  }
+
+  function openLocalEpisodes(card, season) {
+    if (!window.Lampa || !Lampa.Activity) return;
+    var number = Number(season) || 0;
+    if (!number) {
+      // Like a torrent, open the newest season when the card has one.
+      var list = (card && card.seasons) || [];
+      for (var i = 0; i < list.length; i++) {
+        var value = Number(list[i] && list[i].season_number) || 0;
+        if (value > number) number = value;
+      }
+    }
+    Lampa.Activity.push({
+      url: '',
+      title: (card && (card.title || card.name)) || 'Серии',
+      component: 'episodes',
+      card: card,
+      season: number || 1,
+      page: 1
+    });
+  }
+
+  function sameLocalCard(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    return String(a.id || '') === String(b.id || '') &&
+      String(a.source || '') === String(b.source || '');
+  }
+
+  function playLocalCard(card, context) {
+    var local = card && card._local;
+    if (!local) return;
+    var token = getToken();
+    if (!token) {
+      ensureAuth(function () { playLocalCard(card, context); });
+      return;
+    }
+    context = context || {};
+    if (local.kind === 'series') {
+      var captured = sameLocalCard(state.localEpisodeCard, card) ? state.localEpisode : null;
+      var wantSeason = Number(context.season) || (captured && Number(captured.season)) || 0;
+      if (captured && captured.episode && (!wantSeason || Number(captured.season) === wantSeason)) {
+        playLocalEpisode(card, captured.season, captured.episode);
+        return;
+      }
+      if (local.play_rel) {
+        localPrepareAndPlay('series', local.play_rel, {
+          card: card,
+          season: Number(local.season) || 1,
+          episode: Number(local.episode) || 1,
+          title: card.title || card.name || local.title,
+          fname: local.title || card.title || '',
+          subtitle: local.episode ? ('Серия: ' + local.episode) : '',
+          img: localCardImage(card),
+          sidecars: local.subtitles || []
+        }, token);
+        return;
+      }
+      openLocalEpisodes(card, wantSeason || 0);
+      return;
+    }
+    if (local.play_rel) {
+      playLocalMovie(card, local.play_rel);
+      return;
+    }
+    openLibraryBrowse('movies', {
+      rel: local.rel,
+      name: local.name || local.title
+    });
+  }
+
   function startLibrarySeasonDownload(kind, rel, season) {
     var card = librarySeriesCard(kind, rel);
     var payload = {
@@ -3146,7 +3958,9 @@
           return;
         }
         if (choice.action === 'play') {
-          playLibraryItem(kind, item, token);
+          var playCard = libraryLocalCard(kind, item);
+          if (item.kind === 'video' || item.play_rel) playLocalCard(playCard, {});
+          else openLibraryFull(kind, item);
           return;
         }
         if (choice.action === 'season') {
@@ -3419,16 +4233,14 @@
         try { scroll.update($(this)); } catch (e) {}
       });
       tile.on('hover:enter', function () {
-        if (kind === 'series' && item.is_dir) openLibraryBrowse(kind, item);
-        else openLibraryFull(kind, item);
+        openLibraryFull(kind, item);
       });
       tile.on('hover:long', function () {
         openLibraryActions(kind, item);
       });
       tile.on('click', function (event) {
         event.preventDefault();
-        if (kind === 'series' && item.is_dir) openLibraryBrowse(kind, item);
-        else openLibraryFull(kind, item);
+        openLibraryFull(kind, item);
       });
       tile.on('contextmenu', function (event) {
         event.preventDefault();
@@ -3990,13 +4802,24 @@
           var discussReady = false;
           var discussTimer = null;
           var fallbackTimer = null;
+          var localData = null;
+          var localReady = false;
 
           function finish(data) {
             if (finished) return;
             finished = true;
             if (discussTimer) clearTimeout(discussTimer);
             if (fallbackTimer) clearTimeout(fallbackTimer);
-            if (oncomplete) oncomplete(data || libraryLocalData(card));
+            var out = data || libraryLocalData(card);
+            // Merge the real files into the TMDB card so the native episodes
+            // screen and the episode row show the same season/episode layout
+            // as a torrent does.
+            try {
+              if (out && out.movie && localData && localData.seasons) {
+                applyLocalFull(out, out.movie, localData);
+              }
+            } catch (e) {}
+            if (oncomplete) oncomplete(out);
           }
 
           function collectDiscuss() {
@@ -4033,7 +4856,7 @@
           }
 
           function maybeFinish() {
-            if (finished || !onlineReady) return;
+            if (finished || !onlineReady || !localReady) return;
             if (online) applyDiscuss(online);
             finish(online || libraryLocalData(card));
           }
@@ -4139,49 +4962,46 @@
             );
           }
 
+          // Local seasons are small and come from our own server; fetch them
+          // before the card is rendered so Watch opens the real episode list.
+          if (local.kind === 'series') {
+            loadLocalSeasons(local.kind, local.rel, function (data) {
+              localData = data || null;
+              localReady = true;
+              maybeFinish();
+            });
+          } else {
+            localReady = true;
+          }
+
           // A local card must always open, even when TMDB/CUB are slow or
-          // unreachable.  Six seconds is a generous upper bound.
-          fallbackTimer = setTimeout(function () {
+          // unreachable.  Six seconds is a generous upper bound, but never
+          // drop the local seasons to satisfy that bound.
+          function fallbackFinish() {
+            if (finished) return;
+            if (!localReady) {
+              fallbackTimer = setTimeout(fallbackFinish, 1000);
+              return;
+            }
             finish(libraryLocalData(card));
-          }, 6000);
+          }
+          fallbackTimer = setTimeout(fallbackFinish, 6000);
 
           try {
             libraryTmdbResolve(local, startOnline);
           } catch (e) {
+            localReady = true;
             finish(libraryLocalData(card));
           }
+        },
+        seasons: function (tv, from, oncomplete) {
+          localSeasonsMerged(tv, from, oncomplete);
         }
       };
       return true;
     } catch (e) {
       return false;
     }
-  }
-
-  function playLocalCard(card) {
-    var local = card && card._local;
-    if (!local) return;
-    var token = getToken();
-    if (!token) {
-      ensureAuth(function () { playLocalCard(card); });
-      return;
-    }
-    if (local.play_rel) {
-      playLibraryItem(local.kind, {
-        kind: 'video',
-        rel: local.play_rel,
-        title: local.title,
-        year: local.year,
-        season: local.season,
-        episode: local.episode,
-        subtitles: local.subtitles || []
-      }, token);
-      return;
-    }
-    openLibraryBrowse(local.kind, {
-      rel: local.rel,
-      name: local.name || local.title
-    });
   }
 
   var localMatchCache = {};
@@ -4242,29 +5062,35 @@
     body.data('localMatchPending', true);
     body.data('localMatchFound', false);
 
-    function playMatch(match) {
+    function playMatch(match, context) {
       var fresh = getToken();
       if (!fresh) {
-        ensureAuth(function () { playMatch(match); });
+        ensureAuth(function () { playMatch(match, context); });
         return;
       }
       var matchKind = kind;
-      if (match.play_rel) {
-        playLibraryItem(matchKind, {
-          kind: 'video',
-          rel: match.play_rel,
-          title: match.title,
-          year: match.year,
-          season: match.season,
-          episode: match.episode,
-          subtitles: match.subtitles || []
-        }, fresh);
-        return;
-      }
-      openLibraryBrowse(matchKind, {
-        rel: match.rel,
-        name: match.name || match.title
-      });
+      var local = {
+        kind: matchKind,
+        rel: match.rel || '',
+        play_rel: match.play_rel || '',
+        is_dir: Boolean(match.is_dir),
+        name: match.name || match.title || '',
+        title: match.title || match.name || card.title || card.name || '',
+        year: match.year || year,
+        tmdbid: match.tmdbid || tmdbid,
+        imdbid: match.imdbid || card.imdb_id || '',
+        season: Number(match.season) || 0,
+        episode: Number(match.episode) || 0,
+        videos: match.videos || 0,
+        size: match.size || 0,
+        parent: match.parent || '',
+        subtitles: match.subtitles || []
+      };
+      if (!card._local) card._local = local;
+      // playLocalCard understands the captured episode, a single-file
+      // series and the native season list, so the source button behaves the
+      // same as a local card's Watch button.
+      playLocalCard(card, context || {});
     }
 
     function apply(match) {
@@ -4279,16 +5105,15 @@
           '<span>Локальный</span>' +
         '</div>'
       );
-      button.on('hover:enter', function (event) {
-        if (event && event.preventDefault) event.preventDefault();
-        playMatch(match);
+      button.on('hover:enter', function (context) {
+        playMatch(match, context && typeof context === 'object' ? context : {});
       });
       button.on('click', function (event) {
         if (event) {
           event.preventDefault();
           event.stopPropagation();
         }
-        playMatch(match);
+        playMatch(match, {});
       });
       var container = body.find('.buttons--container');
       if (container.length) container.append(button);
@@ -4326,6 +5151,9 @@
       hideEntryStatus();
       var card = event.data && event.data.movie;
       if (!card) return;
+      // A fresh card must not reuse the episode captured on a previous one.
+      state.localEpisode = null;
+      state.localEpisodeCard = null;
       var body = event.body || $(document);
       if (!card._local) {
         maybeAddLocalMatch(card, body);
@@ -4335,19 +5163,18 @@
       var button = $(
         '<div class="full-start__button selector button--local-play">' +
           '<svg><use xlink:href="#sprite-play"></use></svg>' +
-          '<span>Смотреть локально</span>' +
+          '<span>Локальный</span>' +
         '</div>'
       );
-      button.on('hover:enter', function (event) {
-        if (event && event.preventDefault) event.preventDefault();
-        playLocalCard(card);
+      button.on('hover:enter', function (context) {
+        playLocalCard(card, context && typeof context === 'object' ? context : {});
       });
       button.on('click', function (event) {
         if (event) {
           event.preventDefault();
           event.stopPropagation();
         }
-        playLocalCard(card);
+        playLocalCard(card, {});
       });
       // A local card must have exactly one source.  Lampa's Watch handler
       // triggers a single source directly, so the Watch button becomes the
@@ -4781,6 +5608,7 @@
     registerDownloadsComponent();
     registerLibraryComponent();
     registerLocalFullSource();
+    patchTmdbLocalSeasons();
     if (window.appready) addDownloadsMenu();
     try {
       Lampa.Listener.follow('app', function (event) {
