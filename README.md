@@ -183,6 +183,7 @@ The stack is deliberately small:
 ├── warm_tracker.py             # keeps tracker Cloudflare clearance warm
 ├── health.sh                     # end-to-end health check
 ├── docker-compose.example.yml    # Docker stack example
+├── compose.env.example           # variables for docker compose
 ├── torrserver-gst/
 │   ├── Dockerfile                # Debian + GStreamer + TorrServer
 │   └── docker-entrypoint.sh
@@ -218,7 +219,6 @@ Copy the repository files into `/opt/media`:
 ```bash
 sudo cp media_api.py /opt/media/api/
 sudo cp warm_tracker.py health.sh prepare-lampa.py /opt/media/scripts/
-sudo cp modification.js setup.js /opt/media/lampa/html/plugins/  # setup.js goes one level up, see below
 sudo cp modification.js /opt/media/lampa/html/plugins/
 sudo cp setup.js /opt/media/lampa/html/
 sudo cp media-api.service media-tracker-warm.service media-tracker-warm.timer /etc/systemd/system/
@@ -232,8 +232,8 @@ sudo cp media-api.service media-tracker-warm.service media-tracker-warm.timer /e
 ```bash
 cd /opt/media
 cp /path/to/docker-compose.example.yml docker-compose.yml
-cp /path/to/.env.example .env
-# edit .env: set MOVIES_PATH, SERIES_PATH, MUSIC_PATH and TZ
+cp /path/to/compose.env.example .env
+# edit .env: set MOVIES_PATH, SERIES_PATH, MUSIC_PATH, TZ and LAN_HOST
 docker compose up -d
 ```
 

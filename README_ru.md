@@ -188,6 +188,7 @@ Jellyfin.
 ├── warm_tracker.py             # поддерживает Cloudflare-сессию tracker
 ├── health.sh                     # полная проверка стека
 ├── docker-compose.example.yml    # пример Docker-стека
+├── compose.env.example           # переменные для docker compose
 ├── torrserver-gst/
 │   ├── Dockerfile                # Debian + GStreamer + TorrServer
 │   └── docker-entrypoint.sh
@@ -236,8 +237,8 @@ sudo cp media-api.service media-tracker-warm.service media-tracker-warm.timer /e
 ```bash
 cd /opt/media
 cp /path/to/docker-compose.example.yml docker-compose.yml
-cp /path/to/.env.example .env
-# отредактируйте .env: MOVIES_PATH, SERIES_PATH, MUSIC_PATH и TZ
+cp /path/to/compose.env.example .env
+# отредактируйте .env: MOVIES_PATH, SERIES_PATH, MUSIC_PATH, TZ и LAN_HOST
 docker compose up -d
 ```
 

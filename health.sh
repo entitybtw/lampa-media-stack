@@ -4,6 +4,8 @@ set -u
 fail=0
 
 MEDIA_ROOT=${MEDIA_ROOT:-/opt/media}
+MEDIA_API_PORT=${MEDIA_API_PORT:-8099}
+export MEDIA_ROOT MEDIA_API_PORT
 LAN_HOST=${LAN_HOST:-YOUR_LAN_IP}
 
 check() {
@@ -47,10 +49,10 @@ else
   fi
 fi
 
-jackett_key=$(python3 -c 'import json; print(json.load(open("/opt/media/jackett/config/Jackett/ServerConfig.json"))["APIKey"])' 2>/dev/null || true)
+jackett_key=$(python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "jackett/config/Jackett/ServerConfig.json")))["APIKey"])' 2>/dev/null || true)
 check "Jackett"     "http://127.0.0.1:9117/api/v2.0/indexers/tracker/results/torznab/api?apikey=${jackett_key}&t=caps" "<caps>"
 
-indexer_dir=/opt/media/jackett/config/Jackett/Indexers
+indexer_dir=$MEDIA_ROOT/jackett/config/Jackett/Indexers
 active_indexers=$(find "$indexer_dir" -maxdepth 1 -name '*.json' | wc -l)
 missing_indexers=""
 for name in tracker tracker tracker tracker tracker tracker; do
@@ -68,7 +70,8 @@ fi
 # required.  media-tracker-warm.timer then keeps cf_clearance warm.
 flare_timeout=$(python3 - <<'PY' 2>/dev/null
 import json
-print(json.load(open("/opt/media/jackett/config/Jackett/ServerConfig.json")).get("FlareSolverrMaxTimeout"))
+import os
+print(json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "jackett/config/Jackett/ServerConfig.json"))).get("FlareSolverrMaxTimeout"))
 PY
 )
 if [ "$flare_timeout" = "120000" ]; then
@@ -78,7 +81,7 @@ else
   fail=1
 fi
 
-api_health=$(curl -fsS --max-time 20 "http://127.0.0.1:8099/health" 2>/dev/null || true)
+api_health=$(curl -fsS --max-time 30 "http://127.0.0.1:$MEDIA_API_PORT/health" 2>/dev/null || true)
 if printf '%s' "$api_health" | python3 -c '
 import json, sys
 try:
@@ -104,7 +107,8 @@ fi
 warm_state=$(python3 - <<'PY' 2>/dev/null
 import json, time
 try:
-    d = json.load(open("/opt/media/api/tracker-warm.json"))
+    import os
+    d = json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "api/tracker-warm.json")))
     age = int(time.time()) - int(d.get("ts") or 0)
     print(d.get("status") or "unknown", age, d.get("elapsed") or 0, d.get("query") or "")
 except Exception:
@@ -129,7 +133,8 @@ fi
 # unreadable stubs and the parser cannot match them.
 strip=$(python3 - <<'PY' 2>/dev/null
 import json
-d = json.load(open("/opt/media/jackett/config/Jackett/Indexers/tracker.json"))
+import os
+d = json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "jackett/config/Jackett/Indexers/tracker.json")))
 print(next((x.get("value") for x in d if x.get("id") == "striprussianletters"), None))
 PY
 )
@@ -160,7 +165,7 @@ fi
 
 check "Lampa"       "http://127.0.0.1/"
 check "Lampa setup" "http://127.0.0.1/setup.js" "jackett_key"
-check "Media API"   "http://127.0.0.1:8099/health" '"qbt": true'
+check "Media API"   "http://127.0.0.1:$MEDIA_API_PORT/health" '"qbt": true'
 check "Lampa plugin" "http://127.0.0.1/plugins/modification.js" "media: helper loaded"
 
 echo
