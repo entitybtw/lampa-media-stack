@@ -72,10 +72,11 @@ The stack is deliberately small:
 ### Library
 
 * **Медиатека / Library** screen with separate Movies and Series sections.
-* Selecting a movie opens a local Lampa full card (description, file details
-  and local recommendations) instead of starting playback immediately. The
-  **Watch** button on that card streams the local file; the card itself does
-  not wait for online metadata services.
+* Selecting a movie opens the full Lampa card with online description,
+  poster, reviews and comments (TMDB/CUB). A downloaded file keeps a
+  **«Смотреть локально» / Watch locally** action; if the online services do
+  not answer, the card falls back to local data after a few seconds instead
+  of hanging.
 * Browse folders recursively, play a video directly, or run actions on a
   folder/file with a long press (or right click).
 * Create, rename, move and delete folders and files, including cross-type

@@ -3391,6 +3391,9 @@
     var title = String(item.title || item.name || '').trim();
     if (!title) title = 'Без названия';
     var year = String(item.year || '').trim();
+    var rawPath = String(item.rel || item.title_rel || item.name || '');
+    var tmdbid = String(item.tmdbid || (rawPath.match(/\[tmdbid-(\d+)\]/i) || [])[1] || '').trim();
+    var imdbid = String(item.imdbid || (rawPath.match(/\[imdbid-(tt\d+)\]/i) || [])[1] || '').trim();
     var lines = ['Локальная медиатека'];
     if (item.videos) {
       lines.push('Файлов: ' + item.videos);
@@ -3426,8 +3429,13 @@
         name: item.name || title,
         title: title,
         year: year,
+        tmdbid: tmdbid,
+        imdbid: imdbid,
         season: item.season || 0,
         episode: item.episode || 0,
+        videos: item.videos || 0,
+        size: item.size || 0,
+        parent: item.parent || '',
         subtitles: item.subtitles || []
       }
     };
@@ -3441,6 +3449,162 @@
     return card;
   }
 
+  function libraryLocalData(card) {
+    var recomend = [];
+    try {
+      var pool = librarySectionsCache[card._local.kind] || [];
+      for (var i = 0; i < pool.length && recomend.length < 10; i++) {
+        var candidate = pool[i];
+        if (!candidate || candidate.rel === card._local.rel) continue;
+        recomend.push(libraryLocalCard(card._local.kind, candidate));
+      }
+    } catch (e) {}
+    return {
+      movie: card,
+      persons: { cast: [], crew: [] },
+      // No online comments: an empty discuss object would add a blank
+      // "Комментарии" row, so leave it out entirely.
+      discuss: null,
+      recomend: { results: recomend },
+      simular: { results: [] },
+      videos: { results: [] },
+      reactions: { result: [] },
+      metadata: {},
+      episodes: null
+    };
+  }
+
+  function libraryTmdbNormalize(text) {
+    return String(text || '')
+      .toLowerCase()
+      .replace(/ё/g, 'е')
+      .replace(/[^0-9a-zа-я]+/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function libraryTmdbItemYear(item) {
+    var value = String((item && (item.release_date || item.first_air_date)) || '');
+    var match = value.match(/((?:19|20)\d{2})/);
+    return match ? match[1] : '';
+  }
+
+  function libraryTmdbPick(results, title, year, isSeries) {
+    var wanted = libraryTmdbNormalize(title);
+    var best = null;
+    var bestScore = -999;
+    results = results || [];
+    for (var i = 0; i < results.length; i++) {
+      var item = results[i] || {};
+      var names = [item.title, item.name, item.original_title, item.original_name];
+      var score = 0;
+      for (var j = 0; j < names.length; j++) {
+        var candidate = libraryTmdbNormalize(names[j]);
+        if (!candidate || !wanted) continue;
+        if (candidate === wanted) score = Math.max(score, 5);
+        else if (candidate.indexOf(wanted) >= 0 || wanted.indexOf(candidate) >= 0) score = Math.max(score, 3);
+      }
+      var itemYear = libraryTmdbItemYear(item);
+      if (year && itemYear) {
+        if (itemYear === year) score += 2;
+        else if (Math.abs(parseInt(itemYear, 10) - parseInt(year, 10)) <= 1) score += 1;
+        else score -= 3;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = item;
+      }
+    }
+    return bestScore >= 2 ? best : null;
+  }
+
+  function libraryTmdbSearch(local, callback) {
+    var isSeries = local.kind === 'series';
+    var method = isSeries ? 'tv' : 'movie';
+    var title = String(local.title || '').trim();
+    var year = String(local.year || '').replace(/\D/g, '').slice(0, 4);
+    if (!title || !Lampa.Api.sources.tmdb.get) {
+      callback(null, null);
+      return;
+    }
+    function attempt(withYear) {
+      var params = { query: title, page: 1 };
+      if (withYear && year) {
+        params.filter = {};
+        params.filter[isSeries ? 'first_air_date_year' : 'year'] = year;
+      }
+      Lampa.Api.sources.tmdb.get(
+        'search/' + method,
+        params,
+        function (json) {
+          var picked = libraryTmdbPick((json && json.results) || [], title, year, isSeries);
+          if (picked && picked.id) {
+            callback(method, String(picked.id));
+            return;
+          }
+          if (withYear) attempt(false);
+          else callback(null, null);
+        },
+        function () {
+          if (withYear) attempt(false);
+          else callback(null, null);
+        }
+      );
+    }
+    attempt(true);
+  }
+
+  function libraryTmdbResolve(local, callback) {
+    var isSeries = local.kind === 'series';
+    var method = isSeries ? 'tv' : 'movie';
+    var tmdb = String(local.tmdbid || '').replace(/\D/g, '');
+    if (tmdb) {
+      callback(method, tmdb);
+      return;
+    }
+    var imdb = String(local.imdbid || '').replace(/[^A-Za-z0-9]/g, '');
+    if (imdb && Lampa.Api.sources.tmdb.get) {
+      Lampa.Api.sources.tmdb.get(
+        'find/' + imdb + '?external_source=imdb_id',
+        {},
+        function (json) {
+          var list = (json && (isSeries ? json.tv_results : json.movie_results)) || [];
+          if (list.length && list[0] && list[0].id) {
+            callback(method, String(list[0].id));
+            return;
+          }
+          libraryTmdbSearch(local, callback);
+        },
+        function () { libraryTmdbSearch(local, callback); }
+      );
+      return;
+    }
+    libraryTmdbSearch(local, callback);
+  }
+
+  function libraryTmdbReviews(json) {
+    var list = (json && json.results) || [];
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var review = list[i] || {};
+      var text = String(review.content || '')
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/&(?:#\d+|#x[0-9a-f]+|[a-z]+);/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!text) continue;
+      out.push({
+        id: 'tmdb-review-' + (review.id || i),
+        email: String(review.author || 'TMDB'),
+        comment: text,
+        text: text,
+        liked: 0,
+        params: {}
+      });
+    }
+    return out;
+  }
+
   function registerLocalFullSource() {
     if (!window.Lampa || !Lampa.Api || !Lampa.Api.sources) return false;
     if (Lampa.Api.sources[LOCAL_FULL_SOURCE]) return true;
@@ -3452,33 +3616,167 @@
             if (onerror) onerror();
             return;
           }
-          var recomend = [];
-          try {
-            var pool = librarySectionsCache[card._local.kind] || [];
-            for (var i = 0; i < pool.length && recomend.length < 10; i++) {
-              var candidate = pool[i];
-              if (!candidate || candidate.rel === card._local.rel) continue;
-              recomend.push(libraryLocalCard(card._local.kind, candidate));
+          var local = card._local;
+          var finished = false;
+          var online = null;
+          var onlineReady = false;
+          var cubDiscuss = null;
+          var cubReady = false;
+          var tmdbReviewItems = [];
+          var reviewsReady = false;
+          var discussReady = false;
+          var discussTimer = null;
+          var fallbackTimer = null;
+
+          function finish(data) {
+            if (finished) return;
+            finished = true;
+            if (discussTimer) clearTimeout(discussTimer);
+            if (fallbackTimer) clearTimeout(fallbackTimer);
+            if (oncomplete) oncomplete(data || libraryLocalData(card));
+          }
+
+          function collectDiscuss() {
+            var items = [];
+            var seen = {};
+            function add(list) {
+              list = list || [];
+              for (var i = 0; i < list.length; i++) {
+                var item = list[i];
+                if (!item) continue;
+                var key = String(item.id || (String(item.email || '') + ':' + String(item.comment || item.text || '')));
+                key = key.slice(0, 200);
+                if (seen[key]) continue;
+                seen[key] = true;
+                items.push(item);
+              }
             }
-          } catch (e) {}
-          var data = {
-            movie: card,
-            persons: { cast: [], crew: [] },
-            // No online comments: an empty discuss object would add a blank
-            // "Комментарии" row, so leave it out entirely.
-            discuss: null,
-            recomend: { results: recomend },
-            simular: { results: [] },
-            videos: { results: [] },
-            reactions: { result: [] },
-            metadata: {},
-            episodes: null
-          };
-          // Never wait on a network request here: a local card must open
-          // immediately, even when the box is offline.
-          setTimeout(function () {
-            if (oncomplete) oncomplete(data);
-          }, 0);
+            if (online && online.discuss && online.discuss.result) add(online.discuss.result);
+            if (cubDiscuss && cubDiscuss.result) add(cubDiscuss.result);
+            add(tmdbReviewItems);
+            return items.slice(0, 20);
+          }
+
+          function applyDiscuss(data) {
+            if (!data) return;
+            var items = collectDiscuss();
+            if (items.length) {
+              data.discuss = data.discuss || { page: 1 };
+              data.discuss.result = items;
+              data.discuss.page = data.discuss.page || 1;
+            } else if (data.discuss) {
+              delete data.discuss;
+            }
+          }
+
+          function maybeFinish() {
+            if (finished || !onlineReady || !discussReady) return;
+            if (online) applyDiscuss(online);
+            finish(online || libraryLocalData(card));
+          }
+
+          function discussCheck() {
+            if (cubReady && reviewsReady) {
+              discussReady = true;
+              if (discussTimer) clearTimeout(discussTimer);
+              maybeFinish();
+            }
+          }
+
+          function startDiscuss(method, id) {
+            // Comments are useful but must never hold the card hostage.  Wait
+            // at most four seconds, then render with whatever we have.
+            discussTimer = setTimeout(function () {
+              discussReady = true;
+              maybeFinish();
+            }, 4000);
+            try {
+              var cub = Lampa.Api.sources.cub;
+              if (cub && cub.discussGet) {
+                cub.discussGet(
+                  { method: method, id: id, page: 1 },
+                  function (json) {
+                    cubDiscuss = json;
+                    cubReady = true;
+                    discussCheck();
+                  },
+                  function () {
+                    cubReady = true;
+                    discussCheck();
+                  }
+                );
+              } else {
+                cubReady = true;
+              }
+            } catch (e) {
+              cubReady = true;
+            }
+            try {
+              if (Lampa.Api.sources.tmdb.get) {
+                Lampa.Api.sources.tmdb.get(
+                  method + '/' + id + '/reviews',
+                  { page: 1 },
+                  function (json) {
+                    tmdbReviewItems = libraryTmdbReviews(json);
+                    reviewsReady = true;
+                    discussCheck();
+                  },
+                  function () {
+                    reviewsReady = true;
+                    discussCheck();
+                  }
+                );
+              } else {
+                reviewsReady = true;
+              }
+            } catch (e) {
+              reviewsReady = true;
+            }
+            discussCheck();
+          }
+
+          function startOnline(method, id) {
+            if (!method || !id) {
+              onlineReady = true;
+              discussReady = true;
+              maybeFinish();
+              return;
+            }
+            local.tmdbid = String(id);
+            startDiscuss(method, id);
+            Lampa.Api.sources.tmdb.full(
+              { method: method, id: id, source: 'tmdb', page: 1 },
+              function (data) {
+                online = data;
+                onlineReady = true;
+                if (online && online.movie) {
+                  online.movie._local = local;
+                  if (!online.movie.title && !online.movie.name) online.movie.title = local.title;
+                  if (!online.movie.overview) online.movie.overview = card.overview;
+                  if (!online.recomend || !online.recomend.results || !online.recomend.results.length) {
+                    online.recomend = libraryLocalData(card).recomend;
+                  }
+                }
+                maybeFinish();
+              },
+              function () {
+                // No online card: do not wait for comments on a card that
+                // will be rendered from local data anyway.
+                onlineReady = true;
+                discussReady = true;
+                if (discussTimer) clearTimeout(discussTimer);
+                maybeFinish();
+              }
+            );
+          }
+
+          // A local card must always open, even when TMDB/CUB are slow or
+          // unreachable.  Twelve seconds is a generous upper bound.
+          fallbackTimer = setTimeout(function () {
+            finish(libraryLocalData(card));
+          }, 12000);
+
+          libraryTmdbResolve(local, startOnline);
         }
       };
       return true;
@@ -3519,7 +3817,7 @@
     Lampa.Listener.follow('full', function (event) {
       if (!event || event.type !== 'complite') return;
       var card = event.data && event.data.movie;
-      if (!card || card.source !== LOCAL_FULL_SOURCE || !card._local) return;
+      if (!card || !card._local) return;
       var body = event.body || $(document);
       body.find('.button--local-play').remove();
       var button = $(
@@ -3537,8 +3835,17 @@
       // event, so take it over on the next tick.  The visible button then
       // always plays the local file, even if another plugin adds a source.
       setTimeout(function () {
+        // Some extensions append their own source buttons after the
+        // "complite" event.  Re-apply the single-source rule on the next
+        // tick so the local action stays the only real choice.
+        body.find('.buttons--container > .full-start__button').not('.button--local-play').addClass('hide');
+        if (!body.find('.buttons--container > .button--local-play').length) {
+          body.find('.buttons--container').append(button);
+        }
         var play = body.find('.full-start-new__buttons .button--play');
         if (!play.length) return;
+        play.removeClass('hide');
+        play.find('span').text('Смотреть локально');
         play.off('hover:enter').on('hover:enter', function () { playLocalCard(card); });
       }, 0);
     });
@@ -5021,9 +5328,10 @@
       if (!event || event.type !== 'complite') return;
       var card = event.data && event.data.movie;
       if (!card) return;
-      // Local library cards are rendered from disk only.  Do not start the
-      // online torrent parser for them: that was what made the card hang.
-      if (card.source === LOCAL_FULL_SOURCE) return;
+      // Local library cards are enriched online but still play from disk.
+      // Do not start the online torrent parser for them: that was what made
+      // the card hang.
+      if (card._local) return;
       // Keep the full component card separate: torrent/file elements often
       // carry a trimmed card that would otherwise erase seasons and
       // original_language needed by the whole-series search.
