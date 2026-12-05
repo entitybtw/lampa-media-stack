@@ -3533,6 +3533,14 @@
       // source picker (torrent parser, external plugins) instead of playing.
       body.find('.buttons--container > .full-start__button').not('.button--local-play').addClass('hide');
       body.find('.buttons--container').append(button);
+      // Lampa re-binds the main Watch button right after the "complite"
+      // event, so take it over on the next tick.  The visible button then
+      // always plays the local file, even if another plugin adds a source.
+      setTimeout(function () {
+        var play = body.find('.full-start-new__buttons .button--play');
+        if (!play.length) return;
+        play.off('hover:enter').on('hover:enter', function () { playLocalCard(card); });
+      }, 0);
     });
   }
 
