@@ -154,7 +154,10 @@
       // A larger forward buffer gives ffmpeg more time to stay ahead.
       next.maxBufferLength = Math.max(Number(next.maxBufferLength) || 30, 60);
       next.maxMaxBufferLength = Math.max(Number(next.maxMaxBufferLength) || 600, 600);
-      next.backBufferLength = Math.max(Number(next.backBufferLength) || 90, 90);
+      // hls.js defaults to an unlimited back buffer (Infinity); cap it so a
+      // long movie does not keep every played fragment in memory.
+      var back = Number(next.backBufferLength);
+      next.backBufferLength = isFinite(back) && back > 0 ? Math.max(back, 90) : 90;
       Hls.DefaultConfig = next;
       Hls.__mediaTuned = true;
     } catch (e) {}
