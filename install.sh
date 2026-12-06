@@ -182,17 +182,22 @@ banner() {
   _cols=$(tput cols 2>/dev/null || printf '80')
   case "$_cols" in ''|*[!0-9]*) _cols=80 ;; esac
   printf '\n'
-  if [ "$_cols" -ge 58 ]; then
-    printf '%s\n' "  ${C_MAGENTA}  __                       __  __${C_RESET}"
-    printf '%s\n' "  ${C_BLUE} / /  __ _ _ __ ___  _ __ |  \\/  | __ _${C_RESET}"
-    printf '%s\n' "  ${C_CYAN}/ /  / _\` | '_ \` _ \\| '_ \\| |\\/| |/ _\` |${C_RESET}"
-    printf '%s\n' "  ${C_GREEN}/ /__| (_| | | | | | | |_) | |  | | (_| |${C_RESET}"
-    printf '%s\n' "  ${C_YELLOW}\\____/\\__,_|_| |_| |_| .__/|_|  |_|\\__,_|${C_RESET}"
-    printf '%s\n' "  ${C_DIM}                     |_|${C_RESET}"
+  if [ "$_cols" -ge 66 ]; then
+    printf '  %s██╗      █████╗ ███╗   ███╗██████╗  █████╗   ███╗   ███╗███████╗%s\n' "$C_MAGENTA" "$C_RESET"
+    printf '  %s██║     ██╔══██╗████╗ ████║██╔══██╗██╔══██╗  ████╗ ████║██╔════╝%s\n' "$C_BLUE" "$C_RESET"
+    printf '  %s██║     ███████║██╔████╔██║██████╔╝███████║  ██╔████╔██║███████╗%s\n' "$C_CYAN" "$C_RESET"
+    printf '  %s██║     ██╔══██║██║╚██╔╝██║██╔═══╝ ██╔══██║  ██║╚██╔╝██║╚════██║%s\n' "$C_BGREEN" "$C_RESET"
+    printf '  %s███████╗██║  ██║██║ ╚═╝ ██║██║     ██║  ██║  ██║ ╚═╝ ██║███████║%s\n' "$C_YELLOW" "$C_RESET"
+    printf '  %s╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝     ╚═╝  ╚═╝  ╚═╝     ╚═╝╚══════╝%s\n' "$C_MAGENTA" "$C_RESET"
+  elif [ "$_cols" -ge 48 ]; then
+    printf '  %s██╗      █████╗ ███╗   ███╗██████╗  █████╗%s\n' "$C_MAGENTA" "$C_RESET"
+    printf '  %s██║     ██╔══██╗████╗ ████║██╔══██╗██╔══██╗%s\n' "$C_BLUE" "$C_RESET"
+    printf '  %s███████╗██║  ██║██║ ╚═╝ ██║██████╔╝███████║%s\n' "$C_CYAN" "$C_RESET"
+    printf '  %s╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚═════╝ ╚═╝  ╚═╝%s  %sMS%s\n' "$C_BGREEN" "$C_RESET" "$C_BOLD$C_YELLOW" "$C_RESET"
   else
-    printf '  %s%sLAMPA%s %smedia stack%s\n' "$C_BOLD$C_MAGENTA" "" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf '  %s%sLAMPA MS%s\n' "$C_BOLD" "$C_MAGENTA" "$C_RESET"
   fi
-  printf '  %s%s%s\n' "$C_DIM" "$(pick 'установка и настройка' 'installation and configuration')" "$C_RESET"
+  printf '  %s%s%s\n' "$C_DIM" "$(pick 'media stack · установка и настройка' 'media stack · installation and configuration')" "$C_RESET"
   hr
 }
 
