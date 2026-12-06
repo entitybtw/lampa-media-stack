@@ -75,19 +75,140 @@ fi
 
 UI_LANG="ru"
 
+# --------------------------------------------------------------------------
+# Colours and little UI helpers
+# --------------------------------------------------------------------------
+
+if [ -t 1 ] && [ "${TERM:-dumb}" != "dumb" ] && [ -z "${NO_COLOR:-}" ]; then
+  USE_COLOR=1
+else
+  USE_COLOR=0
+fi
+
+if [ "$USE_COLOR" = "1" ]; then
+  C_RESET=$(printf '\033[0m')
+  C_BOLD=$(printf '\033[1m')
+  C_DIM=$(printf '\033[2m')
+  C_RED=$(printf '\033[31m')
+  C_GREEN=$(printf '\033[32m')
+  C_YELLOW=$(printf '\033[33m')
+  C_BLUE=$(printf '\033[34m')
+  C_MAGENTA=$(printf '\033[35m')
+  C_CYAN=$(printf '\033[36m')
+  C_WHITE=$(printf '\033[37m')
+  C_BRED=$(printf '\033[91m')
+  C_BGREEN=$(printf '\033[92m')
+  C_BCYAN=$(printf '\033[96m')
+else
+  C_RESET=""; C_BOLD=""; C_DIM=""; C_RED=""; C_GREEN=""
+  C_YELLOW=""; C_BLUE=""; C_MAGENTA=""; C_CYAN=""; C_WHITE=""
+  C_BRED=""; C_BGREEN=""; C_BCYAN=""
+fi
+
+# Pick the Russian or English string without printing a newline.
+pick() {
+  if [ "$UI_LANG" = "en" ]; then
+    printf '%s' "$2"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+hr() {
+  printf '  %s%s%s\n' "$C_DIM" "────────────────────────────────────────────────────────" "$C_RESET"
+}
+
+section() {
+  printf '\n  %s%s%s\n' "$C_BOLD$C_CYAN" "$(pick "$1" "$2")" "$C_RESET"
+  hr
+}
+
+ok_line() {
+  printf '  %s✔%s %s\n' "$C_GREEN" "$C_RESET" "$(pick "$1" "$2")"
+}
+
+menu_opt() {
+  printf '  %s%s)%s %s\n' "$C_BOLD$C_CYAN" "$1" "$C_RESET" "$(pick "$2" "$3")"
+}
+
+kv2() {
+  if [ "$UI_LANG" = "en" ]; then
+    printf '  %s%-19s%s %s\n' "$C_DIM" "$2" "$C_RESET" "$3"
+  else
+    printf '  %s%-19s%s %s\n' "$C_DIM" "$1" "$C_RESET" "$3"
+  fi
+}
+
+# Run a long command with a small spinner.  Output is captured and shown only
+# when the command fails, so the installer stays quiet and smooth.
+spin() {
+  _spin_msg=$1
+  shift
+  if [ "$USE_COLOR" != "1" ] || [ -z "$TTY" ]; then
+    printf '  %s…%s %s\n' "$C_DIM" "$C_RESET" "$_spin_msg"
+    if "$@"; then return 0; else return $?; fi
+  fi
+  _spin_log=$(mktemp "${TMPDIR:-/tmp}/lampa-spin.XXXXXX" 2>/dev/null || printf '%s' "/tmp/lampa-spin.$$")
+  _spin_rcfile="${_spin_log}.rc"
+  ( if "$@" >"$_spin_log" 2>&1; then _rc=0; else _rc=$?; fi; printf '%s' "$_rc" >"$_spin_rcfile" ) &
+  _spin_pid=$!
+  _spin_i=0
+  while [ ! -f "$_spin_rcfile" ]; do
+    case $((_spin_i % 4)) in
+      0) _spin_sym='|' ;;
+      1) _spin_sym='/' ;;
+      2) _spin_sym='-' ;;
+      *) _spin_sym='\' ;;
+    esac
+    printf '\r  %s%s%s %s%s%s' "$C_BCYAN" "$_spin_sym" "$C_RESET" "$C_DIM" "$_spin_msg" "$C_RESET"
+    _spin_i=$((_spin_i + 1))
+    sleep 0.12 2>/dev/null || sleep 1
+  done
+  wait "$_spin_pid" 2>/dev/null || true
+  _spin_rc=$(cat "$_spin_rcfile" 2>/dev/null || true)
+  [ -n "$_spin_rc" ] || _spin_rc=1
+  printf '\r\033[K'
+  if [ "$_spin_rc" -eq 0 ]; then
+    printf '  %s✔%s %s\n' "$C_GREEN" "$C_RESET" "$_spin_msg"
+  else
+    printf '  %s✖%s %s\n' "$C_RED" "$C_RESET" "$_spin_msg"
+    tail -n 40 "$_spin_log" 2>/dev/null | sed 's/^/    /'
+  fi
+  rm -f "$_spin_log" "$_spin_rcfile" 2>/dev/null || true
+  return "$_spin_rc"
+}
+
+banner() {
+  _cols=$(tput cols 2>/dev/null || printf '80')
+  case "$_cols" in ''|*[!0-9]*) _cols=80 ;; esac
+  printf '\n'
+  if [ "$_cols" -ge 58 ]; then
+    printf '%s\n' "  ${C_MAGENTA}  __                       __  __${C_RESET}"
+    printf '%s\n' "  ${C_BLUE} / /  __ _ _ __ ___  _ __ |  \\/  | __ _${C_RESET}"
+    printf '%s\n' "  ${C_CYAN}/ /  / _\` | '_ \` _ \\| '_ \\| |\\/| |/ _\` |${C_RESET}"
+    printf '%s\n' "  ${C_GREEN}/ /__| (_| | | | | | | |_) | |  | | (_| |${C_RESET}"
+    printf '%s\n' "  ${C_YELLOW}\\____/\\__,_|_| |_| |_| .__/|_|  |_|\\__,_|${C_RESET}"
+    printf '%s\n' "  ${C_DIM}                     |_|${C_RESET}"
+  else
+    printf '  %s%sLAMPA%s %smedia stack%s\n' "$C_BOLD$C_MAGENTA" "" "$C_RESET" "$C_DIM" "$C_RESET"
+  fi
+  printf '  %s%s%s\n' "$C_DIM" "$(pick 'установка и настройка' 'installation and configuration')" "$C_RESET"
+  hr
+}
+
 log() {
-  printf '  %s\n' "$*"
+  printf '  %s›%s %s\n' "$C_CYAN" "$C_RESET" "$*"
 }
 
 warn() {
-  printf '  ! %s\n' "$*" >&2
+  printf '  %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2
 }
 
 die() {
   if [ "$UI_LANG" = "en" ]; then
-    printf '\nError: %s\n' "$*" >&2
+    printf '\n  %s✖ Error:%s %s\n' "$C_BRED" "$C_RESET" "$*" >&2
   else
-    printf '\nОшибка: %s\n' "$*" >&2
+    printf '\n  %s✖ Ошибка:%s %s\n' "$C_BRED" "$C_RESET" "$*" >&2
   fi
   exit 1
 }
@@ -96,10 +217,10 @@ ask() {
   _prompt=$1
   _default=${2-}
   if [ -n "$TTY" ]; then
-    printf '%s' "$_prompt" >"$TTY"
+    printf '%s%s%s' "$C_CYAN" "$_prompt" "$C_RESET" >"$TTY"
     IFS= read -r ANSWER <"$TTY" || ANSWER=""
   else
-    printf '%s' "$_prompt"
+    printf '%s%s%s' "$C_CYAN" "$_prompt" "$C_RESET"
     IFS= read -r ANSWER || ANSWER=""
   fi
   if [ -z "$ANSWER" ]; then
@@ -112,7 +233,7 @@ ask_secret() {
   _prompt=$1
   _default=${2-}
   if [ -n "$TTY" ]; then
-    printf '%s' "$_prompt" >"$TTY"
+    printf '%s%s%s' "$C_CYAN" "$_prompt" "$C_RESET" >"$TTY"
     if command -v stty >/dev/null 2>&1; then
       stty -echo <"$TTY" 2>/dev/null || true
       IFS= read -r ANSWER <"$TTY" || ANSWER=""
@@ -122,7 +243,7 @@ ask_secret() {
       IFS= read -r ANSWER <"$TTY" || ANSWER=""
     fi
   else
-    printf '%s' "$_prompt"
+    printf '%s%s%s' "$C_CYAN" "$_prompt" "$C_RESET"
     IFS= read -r ANSWER || ANSWER=""
   fi
   if [ -z "$ANSWER" ]; then
@@ -352,13 +473,15 @@ prepare_source() {
     return 0
   fi
   if command -v git >/dev/null 2>&1; then
-    if git clone --depth 1 "$REPO_URL" "$WORKDIR/repo" >/dev/null 2>&1; then
+    if spin "$(pick 'Скачиваю файлы проекта...' 'Downloading project files...')" \
+         git clone --depth 1 "$REPO_URL" "$WORKDIR/repo"; then
       SRC="$WORKDIR/repo"
       return 0
     fi
   fi
   for _url in "$REPO_ARCHIVE" "${REPO_URL%.git}/archive/refs/heads/main.tar.gz"; do
-    if curl -fsSL "$_url" -o "$WORKDIR/repo.tar.gz" 2>/dev/null; then
+    if spin "$(pick 'Скачиваю архив проекта...' 'Downloading the project archive...')" \
+         curl -fsSL "$_url" -o "$WORKDIR/repo.tar.gz"; then
       mkdir -p "$WORKDIR/repo"
       tar -xzf "$WORKDIR/repo.tar.gz" -C "$WORKDIR/repo" --strip-components=1 2>/dev/null || continue
       SRC="$WORKDIR/repo"
@@ -379,11 +502,13 @@ install_lampa_files() {
   fi
   _tmp="$WORKDIR/lampa"
   mkdir -p "$_tmp"
-  log2 "Скачиваю Lampa..." "Downloading Lampa..."
-  curl -fsSL "$LAMPA_URL" -o "$_tmp/lampa.tar.gz" || die2 "Не удалось скачать Lampa" "Could not download Lampa"
+  if ! spin "$(pick 'Скачиваю Lampa...' 'Downloading Lampa...')" \
+       curl -fsSL "$LAMPA_URL" -o "$_tmp/lampa.tar.gz"; then
+    die2 "Не удалось скачать Lampa" "Could not download Lampa"
+  fi
   tar -xzf "$_tmp/lampa.tar.gz" -C "$_tmp" --strip-components=1 || die2 "Не удалось распаковать Lampa" "Could not unpack Lampa"
   cp -a "$_tmp/." "$_html/"
-  log2 "Lampa: файлы установлены" "Lampa: files installed"
+  ok_line "Lampa: файлы установлены" "Lampa: files installed"
 }
 
 install_torrserver_binary() {
@@ -398,11 +523,13 @@ install_torrserver_binary() {
   _bin="$ROOT/torrserver-gst/$TORRSERVER_BINARY"
   mkdir -p "$ROOT/torrserver-gst"
   if [ -x "$_bin" ]; then
-    log2 "TorrServer: бинарник уже есть" "TorrServer: binary already present"
+    ok_line "TorrServer: бинарник уже на месте" "TorrServer: binary already present"
     return 0
   fi
-  log2 "Скачиваю TorrServer ($TS_ARCH)..." "Downloading TorrServer ($TS_ARCH)..."
-  curl -fL "$TORRSERVER_RELEASE/$TORRSERVER_BINARY" -o "$_bin" || die2 "Не удалось скачать TorrServer" "Could not download TorrServer"
+  if ! spin "$(pick "Скачиваю TorrServer ($TS_ARCH)..." "Downloading TorrServer ($TS_ARCH)...")" \
+       curl -fL "$TORRSERVER_RELEASE/$TORRSERVER_BINARY" -o "$_bin"; then
+    die2 "Не удалось скачать TorrServer" "Could not download TorrServer"
+  fi
   chmod +x "$_bin"
 }
 
@@ -632,12 +759,14 @@ compose_up() {
     # Drop a dispatcher left over from a previous run.
     $COMPOSE --profile gateway rm -sf gateway-proxy >/dev/null 2>&1 || true
   fi
-  $COMPOSE $_profiles up -d --build
+  spin "$(pick 'Собираю и запускаю контейнеры...' 'Building and starting containers...')" \
+    $COMPOSE $_profiles up -d --build
 }
 
 compose_restart() {
   cd "$ROOT"
-  $COMPOSE restart "$@" >/dev/null 2>&1 || true
+  spin "$(pick 'Перезапускаю сервисы...' 'Restarting services...')" \
+    $COMPOSE restart "$@" || true
 }
 
 # Apply configuration without rebuilding images.  Used by the settings-only
@@ -651,7 +780,12 @@ compose_apply() {
   else
     $COMPOSE --profile gateway rm -sf gateway-proxy >/dev/null 2>&1 || true
   fi
-  $COMPOSE $_profiles up -d
+  spin "$(pick 'Применяю настройки...' 'Applying the settings...')" \
+    $COMPOSE $_profiles up -d
+}
+
+rebuild_torrserver() {
+  cd "$ROOT" && $COMPOSE build torrserver && $COMPOSE up -d torrserver
 }
 
 # Recreate the dispatcher so it picks up a rewritten gateway.env.
@@ -662,16 +796,33 @@ compose_reload_gateway() {
     $COMPOSE --profile gateway up -d gateway-proxy >/dev/null 2>&1 || true
 }
 
+_WAIT_DOTS=0
+wait_dot() {
+  if [ "$USE_COLOR" = "1" ] && [ -n "$TTY" ]; then
+    printf '%s·%s' "$C_DIM" "$C_RESET" >&2
+    _WAIT_DOTS=1
+  fi
+}
+
+wait_dot_end() {
+  if [ "$_WAIT_DOTS" = "1" ]; then
+    printf '\n' >&2
+    _WAIT_DOTS=0
+  fi
+}
+
 wait_for_file() {
   _file=$1
   _name=$2
   _tries=${3:-90}
   _i=0
   while [ "$_i" -lt "$_tries" ]; do
-    [ -f "$_file" ] && return 0
+    [ -f "$_file" ] && { wait_dot_end; return 0; }
     _i=$((_i + 1))
+    wait_dot
     sleep 1
   done
+  wait_dot_end
   warn2 "$_name не создал конфигурацию: $_file" "$_name did not create its configuration: $_file"
   return 1
 }
@@ -684,11 +835,13 @@ wait_for_http() {
   while [ "$_i" -lt "$_tries" ]; do
     _code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$_url" 2>/dev/null || true)
     case "$_code" in
-      200|204|301|302|401|403) return 0 ;;
+      200|204|301|302|401|403) wait_dot_end; return 0 ;;
     esac
     _i=$((_i + 1))
+    wait_dot
     sleep 1
   done
+  wait_dot_end
   warn2 "$_name не отвечает: $_url" "$_name is not responding: $_url"
   return 1
 }
@@ -1065,11 +1218,12 @@ ask_pin_session() {
   fi
 
   while :; do
-    lprintf '\n  Срок жизни сессии PIN (сколько действует ввод PIN):\n' '\n  PIN session lifetime (how long an entered PIN stays valid):\n'
-    lprintf '    1) секунды\n' '    1) seconds\n'
-    lprintf '    2) минуты\n' '    2) minutes\n'
-    lprintf '    3) часы\n' '    3) hours\n'
-    lprintf '    4) дни\n' '    4) days\n'
+    section "Срок жизни сессии PIN (сколько действует ввод PIN)" "PIN session lifetime (how long an entered PIN stays valid)"
+    menu_opt 1 "секунды" "seconds"
+    menu_opt 2 "минуты" "minutes"
+    menu_opt 3 "часы" "hours"
+    menu_opt 4 "дни" "days"
+    printf '\n'
     ask2 "  Единица [$_unit]: " "  Unit [$_unit]: " "$_unit"
     case "$ANSWER" in
       1|2|3|4) _unit=$ANSWER ;;
@@ -1135,9 +1289,10 @@ ask_gateway() {
     *) warn2 "Неизвестный тип, использую http" "Unknown type, using http"; GATEWAY_TYPE="http" ;;
   esac
 
-  lprintf '\n  Куда отправлять трафик выбранных индексов:\n' '\n  Where to send traffic for the selected indexers:\n'
-  lprintf '    1) Локальный адрес этой машины + порт прокси/VPN-клиента\n' '    1) A local address of this machine + the proxy/VPN client port\n'
-  lprintf '    2) Отдельный (удалённый) gateway host:port\n' '    2) A separate (remote) gateway host:port\n'
+  section "Куда отправлять трафик выбранных индексов" "Where to send traffic for the selected indexers"
+  menu_opt 1 "Локальный адрес этой машины + порт прокси/VPN-клиента" "A local address of this machine + the proxy/VPN client port"
+  menu_opt 2 "Отдельный (удалённый) gateway host:port" "A separate (remote) gateway host:port"
+  printf '\n'
   ask2 "  Вариант [1]: " "  Option [1]: " "1"
   _where=$ANSWER
 
@@ -1250,7 +1405,7 @@ EOF
 }
 
 fresh_questionnaire() {
-  lprintf '\n=== Установка с нуля ===\n\n' '\n=== Fresh install ===\n\n'
+  section "Установка с нуля" "Fresh install"
   ask2 "Корень установки [$DEFAULT_ROOT]: " "Install root [$DEFAULT_ROOT]: " "$DEFAULT_ROOT"
   ROOT=$ANSWER
   case "$ROOT" in
@@ -1541,18 +1696,18 @@ step_indexers() {
 
 existing_advanced_menu() {
   while :; do
+    section "Шаги настройки" "Configuration steps"
+    menu_opt 1 "Порты" "Ports"
+    menu_opt 2 "Папки медиатеки" "Media directories"
+    menu_opt 3 "Логин/пароль qBittorrent" "qBittorrent username/password"
+    menu_opt 4 "PIN для скачивания" "Download PIN"
+    menu_opt 5 "Защита PIN" "PIN protection"
+    menu_opt 6 "Срок сессии PIN" "PIN session lifetime"
+    menu_opt 7 "Мета-поиск" "Meta-search"
+    menu_opt 8 "Gateway/прокси" "Gateway/proxy"
+    menu_opt 9 "Индексы Jackett" "Jackett indexers"
+    menu_opt 0 "Готово, применить" "Done, apply"
     printf '\n'
-    lprintf '  Шаги настройки:\n' '  Configuration steps:\n'
-    lprintf '    1) Порты\n' '    1) Ports\n'
-    lprintf '    2) Папки медиатеки\n' '    2) Media directories\n'
-    lprintf '    3) Логин/пароль qBittorrent\n' '    3) qBittorrent username/password\n'
-    lprintf '    4) PIN для скачивания\n' '    4) Download PIN\n'
-    lprintf '    5) Защита PIN\n' '    5) PIN protection\n'
-    lprintf '    6) Срок сессии PIN\n' '    6) PIN session lifetime\n'
-    lprintf '    7) Мета-поиск\n' '    7) Meta-search\n'
-    lprintf '    8) Gateway/прокси\n' '    8) Gateway/proxy\n'
-    lprintf '    9) Индексы Jackett\n' '    9) Jackett indexers\n'
-    lprintf '    0) Готово, применить\n\n' '    0) Done, apply\n\n'
     ask2 "  Шаг [0]: " "  Step [0]: " "0"
     case "$ANSWER" in
       1) step_ports ;;
@@ -1571,7 +1726,7 @@ existing_advanced_menu() {
 }
 
 existing_questionnaire() {
-  lprintf '\n=== Настройка уже установленного экземпляра ===\n\n' '\n=== Configure an existing instance ===\n\n'
+  section "Настройка уже установленного экземпляра" "Configure an existing instance"
   ask2 "Корень установки [$DEFAULT_ROOT]: " "Install root [$DEFAULT_ROOT]: " "$DEFAULT_ROOT"
   ROOT=$ANSWER
   [ -d "$ROOT" ] || die2 "Каталог не найден: $ROOT" "Directory not found: $ROOT"
@@ -1582,10 +1737,11 @@ existing_questionnaire() {
   ask2 "LAN-адрес сервера [$_ip]: " "Server LAN address [$_ip]: " "$_ip"
   LAN_IP=$ANSWER
 
-  lprintf '\n  Что сделать?\n' '\n  What would you like to do?\n'
-  lprintf '    1) Полная настройка (все шаги)\n' '    1) Full configuration (all steps)\n'
-  lprintf '    2) Advanced: выбрать отдельные шаги\n' '    2) Advanced: choose individual steps\n'
-  lprintf '    3) Применить без изменений\n\n' '    3) Apply without changes\n\n'
+  section "Что сделать?" "What would you like to do?"
+  menu_opt 1 "Полная настройка (все шаги)" "Full configuration (all steps)"
+  menu_opt 2 "Advanced: выбрать отдельные шаги" "Advanced: choose individual steps"
+  menu_opt 3 "Применить без изменений" "Apply without changes"
+  printf '\n'
   ask2 "  Вариант [1]: " "  Option [1]: " "1"
   case "$ANSWER" in
     2|a|A|advanced|Advanced|адванс|расширенный|Расширенный)
@@ -1612,7 +1768,7 @@ existing_questionnaire() {
 }
 
 settings_questionnaire() {
-  lprintf '\n=== Изменение настроек ===\n\n' '\n=== Change settings ===\n\n'
+  section "Изменение настроек" "Change settings"
   ask2 "Корень установки [$DEFAULT_ROOT]: " "Install root [$DEFAULT_ROOT]: " "$DEFAULT_ROOT"
   ROOT=$ANSWER
   [ -d "$ROOT" ] || die2 "Каталог не найден: $ROOT" "Directory not found: $ROOT"
@@ -1671,7 +1827,6 @@ fresh_install() {
   write_qbt_config
   write_gateway_env
 
-  log2 "Запускаю Docker-стек..." "Starting the Docker stack..."
   compose_up || die2 "docker compose завершился с ошибкой" "docker compose failed"
 
   log2 "Жду Jackett..." "Waiting for Jackett..."
@@ -1777,13 +1932,10 @@ existing_install() {
     _rebuild="1"
   fi
 
-  log2 "Применяю настройки..." "Applying the settings..."
   compose_apply || warn2 "docker compose завершился с ошибкой" "docker compose failed"
   if [ "$_rebuild" = "1" ]; then
-    log2 "Пересобираю TorrServer (это может занять несколько минут)..." \
-      "Rebuilding TorrServer (this can take a few minutes)..."
-    ( cd "$ROOT" && $COMPOSE build torrserver && $COMPOSE up -d torrserver ) || \
-      warn2 "Не удалось пересобрать TorrServer" "Could not rebuild TorrServer"
+    spin "$(pick 'Пересобираю TorrServer (это может занять несколько минут)...' 'Rebuilding TorrServer (this can take a few minutes)...')" \
+      rebuild_torrserver || warn2 "Не удалось пересобрать TorrServer" "Could not rebuild TorrServer"
   fi
   [ -n "$_restart" ] && compose_restart $_restart
   if [ "$_media_restart" = "1" ] && command -v systemctl >/dev/null 2>&1; then
@@ -1853,7 +2005,6 @@ settings_install() {
     _restart="$_restart torrserver"
   fi
 
-  log2 "Применяю настройки..." "Applying the settings..."
   compose_apply || warn2 "docker compose завершился с ошибкой" "docker compose failed"
   [ -n "$_restart" ] && compose_restart $_restart
   if [ "$_h_api" != "$(file_hash "/etc/default/media-api")" ] && command -v systemctl >/dev/null 2>&1; then
@@ -1898,6 +2049,13 @@ service_state() {
   esac
 }
 
+state_color() {
+  case "$1" in
+    OK) printf '%s%s%s' "$C_BGREEN" "OK" "$C_RESET" ;;
+    *)  printf '%s%s%s' "$C_RED" "$1" "$C_RESET" ;;
+  esac
+}
+
 print_summary() {
   _lampa_url=$(host_url "$LAMPA_PORT")
   _api_url=$(host_url "$MEDIA_API_PORT")
@@ -1916,58 +2074,64 @@ print_summary() {
     _jellyfin_state=$(service_state "$JELLYFIN_PORT")
   fi
 
-  printf '\n'
-  printf '============================================================\n'
-  lprintf '  Готово. Стек запущен.\n' '  Done. The stack is running.\n'
-  printf '%s\n' '------------------------------------------------------------'
-  lprintf '  Открыть Lampa:  %s\n' '  Open Lampa:     %s\n' "$_lampa_url"
-  printf '\n'
-  if [ "$UI_LANG" = "en" ]; then
-    printf '  %-14s %-46s %s\n' "Service" "URL" "Status"
-  else
-    printf '  %-14s %-46s %s\n' "Сервис" "Адрес" "Статус"
-  fi
-  printf '  %-14s %-46s %s\n' "Lampa" "$_lampa_url" "$_lampa_state"
-  printf '  %-14s %-46s %s\n' "media-api" "$_api_url" "$_api_state"
-  printf '  %-14s %-46s %s\n' "Jackett" "$_jackett_url" "$_jackett_state"
-  printf '  %-14s %-46s %s\n' "TorrServer" "$_ts_url" "$_ts_state"
-  printf '  %-14s %-46s %s\n' "qBittorrent" "$_qbt_url" "$_qbt_state"
+  section "Готово. Стек запущен" "Done. The stack is running"
+  printf '  %s%s%s  %s%s%s\n\n' "$C_BOLD" "$(pick 'Открыть Lampa:' 'Open Lampa:')" "$C_RESET" \
+    "$C_BOLD$C_BCYAN" "$_lampa_url" "$C_RESET"
+
+  printf '  %s%-14s %-46s %s%s\n' "$C_BOLD" \
+    "$(pick 'Сервис' 'Service')" "$(pick 'Адрес' 'URL')" "$(pick 'Статус' 'Status')" "$C_RESET"
+  hr
+  printf '  %-14s %-46s ' "Lampa" "$_lampa_url"; state_color "$_lampa_state"; printf '\n'
+  printf '  %-14s %-46s ' "media-api" "$_api_url"; state_color "$_api_state"; printf '\n'
+  printf '  %-14s %-46s ' "Jackett" "$_jackett_url"; state_color "$_jackett_state"; printf '\n'
+  printf '  %-14s %-46s ' "TorrServer" "$_ts_url"; state_color "$_ts_state"; printf '\n'
+  printf '  %-14s %-46s ' "qBittorrent" "$_qbt_url"; state_color "$_qbt_state"; printf '\n'
   if [ -n "$_jellyfin_url" ]; then
-    printf '  %-14s %-46s %s\n' "Jellyfin" "$_jellyfin_url" "$_jellyfin_state"
+    printf '  %-14s %-46s ' "Jellyfin" "$_jellyfin_url"; state_color "$_jellyfin_state"; printf '\n'
   fi
   if printf '%s %s %s %s %s %s' "$_lampa_state" "$_api_state" "$_jackett_state" "$_ts_state" "$_qbt_state" "$_jellyfin_state" | grep -q -- '--'; then
-    printf '\n'
-    lprintf '  Некоторые сервисы ещё не отвечают. Проверьте: bash %s/scripts/health.sh\n' '  Some services are not responding yet. Check: bash %s/scripts/health.sh\n' "$ROOT"
+    printf '\n  %s! %s%s\n' "$C_YELLOW" \
+      "$(pick "Некоторые сервисы ещё не отвечают. Проверьте: bash $ROOT/scripts/health.sh" "Some services are not responding yet. Check: bash $ROOT/scripts/health.sh")" "$C_RESET"
   fi
-  printf '\n'
-  lprintf '  PIN для скачивания: %s\n' '  Download PIN:        %s\n' "$DOWNLOAD_PIN"
+
+  section "Настройки" "Settings"
+  kv2 "PIN для скачивания:" "Download PIN:" "$DOWNLOAD_PIN"
   if [ "$PIN_MAX_ATTEMPTS" -gt 0 ] && [ "$PIN_LOCKOUT_SECONDS" -gt 0 ]; then
-    lprintf '  Защита PIN:         %s попыток, блокировка %s ч\n' '  PIN protection:     %s attempts, %s h lockout\n' "$PIN_MAX_ATTEMPTS" "$((PIN_LOCKOUT_SECONDS / 3600))"
+    if [ "$UI_LANG" = "en" ]; then
+      _pin_policy="$PIN_MAX_ATTEMPTS attempts, $((PIN_LOCKOUT_SECONDS / 3600)) h lockout"
+    else
+      _pin_policy="$PIN_MAX_ATTEMPTS попыток, блокировка $((PIN_LOCKOUT_SECONDS / 3600)) ч"
+    fi
   else
-    lprintf '  Защита PIN:         без ограничения попыток\n' '  PIN protection:     unlimited attempts\n'
+    _pin_policy=$(pick "без ограничения попыток" "unlimited attempts")
   fi
-  lprintf '  Сессия PIN:         %s (%s сек)\n' '  PIN session:        %s (%s s)\n' "$(format_duration "$PIN_SESSION_SECONDS")" "$PIN_SESSION_SECONDS"
-  printf '  qBittorrent:        %s / %s\n' "$QBT_USER" "$QBT_PASS"
+  kv2 "Защита PIN:" "PIN protection:" "$_pin_policy"
+  kv2 "Сессия PIN:" "PIN session:" \
+    "$(format_duration "$PIN_SESSION_SECONDS") ($PIN_SESSION_SECONDS $(pick 'сек.' 's'))"
+  kv2 "qBittorrent:" "qBittorrent:" "$QBT_USER / $QBT_PASS"
   if [ "$GATEWAY_ENABLED" = "1" ]; then
     [ -n "$GATEWAY_UPSTREAM" ] || GATEWAY_UPSTREAM=$(build_upstream_url)
-    printf '  Gateway:            %s (%s)\n' "$GATEWAY_UPSTREAM" "$GATEWAY_MODE"
+    kv2 "Gateway:" "Gateway:" "$GATEWAY_UPSTREAM ($GATEWAY_MODE)"
     if [ "$GATEWAY_MODE" = "selected" ]; then
-      printf '  Gateway hosts:      %s\n' "${GATEWAY_HOSTS:-—}"
+      kv2 "Gateway hosts:" "Gateway hosts:" "${GATEWAY_HOSTS:-—}"
     fi
   fi
   if [ -n "$INDEXER_ALLOWLIST" ]; then
-    lprintf '  Индексы:            %s\n' '  Indexers:           %s\n' "$INDEXER_ALLOWLIST"
+    kv2 "Индексы:" "Indexers:" "$INDEXER_ALLOWLIST"
   fi
+
+  printf '\n  %s%s%s\n' "$C_DIM" \
+    "$(pick "Секреты: $ROOT/secrets/secrets.json и /etc/default/media-api" "Secrets: $ROOT/secrets/secrets.json and /etc/default/media-api")" "$C_RESET"
+  printf '  %s%s%s\n' "$C_DIM" \
+    "$(pick 'Не публикуйте эти файлы и сгенерированный setup.js.' 'Do not publish these files or the generated setup.js.')" "$C_RESET"
+  hr
   printf '\n'
-  lprintf '  Секреты лежат в %s/secrets/secrets.json и /etc/default/media-api.\n' '  Secrets are stored in %s/secrets/secrets.json and /etc/default/media-api.\n' "$ROOT"
-  lprintf '  Не публикуйте эти файлы и сгенерированный setup.js.\n' '  Do not publish these files or the generated setup.js.\n'
-  printf '============================================================\n\n'
 }
 
 select_language() {
-  printf '\n  Language / Язык:\n'
-  printf '    1) Русский\n'
-  printf '    2) English\n\n'
+  printf '\n  %sLanguage / Язык%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+  printf '  %s1)%s Русский\n' "$C_BOLD$C_CYAN" "$C_RESET"
+  printf '  %s2)%s English\n\n' "$C_BOLD$C_CYAN" "$C_RESET"
   ask "  Выберите / Choose [1]: " "1"
   case "$ANSWER" in
     2|en|EN|English|english) UI_LANG="en" ;;
@@ -1981,15 +2145,12 @@ main() {
   WORKDIR=$(mktemp -d)
   trap 'rm -rf "$WORKDIR"' EXIT INT TERM
 
+  banner
+  menu_opt 1 "Установить с нуля" "Fresh install"
+  menu_opt 2 "Настроить уже установленный экземпляр (полная / advanced)" "Configure an existing instance (full / advanced)"
+  menu_opt 3 "Изменить только настройки (PIN, пути, порты, gateway, индексы)" "Change settings only (PIN, paths, ports, gateway, indexers)"
+  menu_opt 4 "Выход" "Exit"
   printf '\n'
-  printf '============================================================\n'
-  printf '  Lampa media stack\n'
-  lprintf '  Установка и настройка\n' '  Installation and configuration\n'
-  printf '============================================================\n\n'
-  lprintf '  1) Установить с нуля\n' '  1) Fresh install\n'
-  lprintf '  2) Настроить уже установленный экземпляр (полная / advanced)\n' '  2) Configure an existing instance (full / advanced)\n'
-  lprintf '  3) Изменить только настройки (PIN, пути, порты, gateway, индексы)\n' '  3) Change settings only (PIN, paths, ports, gateway, indexers)\n'
-  lprintf '  4) Выход\n\n' '  4) Exit\n\n'
   ask2 "Выберите пункт [1]: " "Choose an option [1]: " "1"
   case "$ANSWER" in
     1) MODE="fresh" ;;
