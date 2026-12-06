@@ -530,6 +530,19 @@ install_lampa_files() {
   ok_line "Lampa: файлы установлены" "Lampa: files installed"
 }
 
+install_legal_docs() {
+  for _doc in DISCLAIMER.md DISCLAIMER_ru.md PRIVACY.md PRIVACY_ru.md \
+              SECURITY.md THIRD_PARTY.md LICENSE; do
+    if [ -f "$SRC/$_doc" ]; then
+      cp "$SRC/$_doc" "$ROOT/$_doc"
+    fi
+  done
+  if [ -d "$SRC/licenses" ]; then
+    mkdir -p "$ROOT/licenses"
+    cp -a "$SRC/licenses/." "$ROOT/licenses/"
+  fi
+}
+
 install_torrserver_binary() {
   case "$(uname -m)" in
     x86_64|amd64) TS_ARCH="amd64" ;;
@@ -1960,6 +1973,8 @@ fresh_install() {
   cp "$SRC/gateway_proxy.py" "$ROOT/scripts/gateway_proxy.py"
   chmod +x "$ROOT/scripts/prepare-lampa.py" "$ROOT/scripts/health.sh" "$ROOT/scripts/warm_indexer.py"
 
+  install_legal_docs
+
   install_lampa_files
   cp "$SRC/modification.js" "$ROOT/lampa/html/plugins/modification.js"
   cp "$SRC/docker-compose.example.yml" "$ROOT/docker-compose.yml"
@@ -2038,6 +2053,8 @@ existing_install() {
   cp "$SRC/modification.js" "$ROOT/lampa/html/plugins/modification.js"
   chmod +x "$ROOT/scripts/prepare-lampa.py" "$ROOT/scripts/health.sh" "$ROOT/scripts/warm_indexer.py"
 
+  install_legal_docs
+
   # Keep the compose file and TorrServer build in sync with the current
   # templates, but never overwrite the user's media paths or secrets.
   cp "$SRC/docker-compose.example.yml" "$ROOT/docker-compose.yml"
@@ -2115,6 +2132,7 @@ settings_install() {
   done
   chmod +x "$ROOT/scripts/health.sh" "$ROOT/scripts/prepare-lampa.py" \
     "$ROOT/scripts/warm_indexer.py" 2>/dev/null || true
+  install_legal_docs
   if [ ! -f "$ROOT/docker-compose.yml" ]; then
     cp "$SRC/docker-compose.example.yml" "$ROOT/docker-compose.yml"
   fi
@@ -2269,6 +2287,8 @@ print_summary() {
     "$(pick "Секреты: $ROOT/secrets/secrets.json и /etc/default/media-api" "Secrets: $ROOT/secrets/secrets.json and /etc/default/media-api")" "$C_RESET"
   printf '  %s%s%s\n' "$C_DIM" \
     "$(pick 'Не публикуйте эти файлы и сгенерированный setup.js.' 'Do not publish these files or the generated setup.js.')" "$C_RESET"
+  printf '  %s%s%s\n' "$C_DIM" \
+    "$(pick "Правовая информация: $ROOT/DISCLAIMER.md · жалобы: me@entitybtw.ru" "Legal: $ROOT/DISCLAIMER.md · complaints: me@entitybtw.ru")" "$C_RESET"
   hr
   printf '\n'
 }

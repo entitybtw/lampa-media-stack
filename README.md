@@ -38,7 +38,8 @@ The stack is deliberately small:
 10. [Troubleshooting](#troubleshooting)
 11. [Security](#security)
 12. [Maintenance](#maintenance)
-13. [License](#license)
+13. [Legal](#legal)
+14. [License](#license)
 
 ---
 
@@ -258,6 +259,13 @@ The stack is deliberately small:
 ├── media-indexer-warm.timer
 ├── .env.example
 ├── secrets.example.json
+├── DISCLAIMER.md                 # disclaimer and acceptable use
+├── DISCLAIMER_ru.md
+├── PRIVACY.md                    # privacy and log policy
+├── PRIVACY_ru.md
+├── SECURITY.md                   # vulnerability reporting
+├── THIRD_PARTY.md                # third-party components and licences
+├── licenses/                     # licence texts
 ├── LICENSE
 ├── README.md                     # this file
 └── README_ru.md                  # Russian translation
@@ -1160,6 +1168,21 @@ Back up at least:
 
 ---
 
+## Legal
+
+- [Disclaimer and acceptable use](DISCLAIMER.md)
+- [Privacy and log policy](PRIVACY.md)
+- [Security policy](SECURITY.md)
+- [Third-party components and licences](THIRD_PARTY.md), with licence texts in
+  [`licenses/`](licenses/)
+
+The project ships no media, tracker catalogue, indexer names or credentials.
+You are responsible for the indexers and content you configure and for
+complying with the law in your jurisdiction. Copyright or other complaints:
+**me@entitybtw.ru**.
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+The project is MIT-licensed. See [LICENSE](LICENSE). Third-party components
+keep their own licences; see [THIRD_PARTY.md](THIRD_PARTY.md).
+
