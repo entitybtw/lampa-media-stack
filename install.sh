@@ -1709,7 +1709,7 @@ fresh_install() {
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
     LAMPA_PORT="$LAMPA_PORT" JACKETT_PORT="$JACKETT_PORT" TORRSERVER_PORT="$TORRSERVER_PORT" \
     JELLYFIN_PORT="$JELLYFIN_PORT" JELLYFIN_ENABLED="$INSTALL_JELLYFIN" \
-    bash "$ROOT/scripts/health.sh" || true
+    HEALTH_QUICK=1 bash "$ROOT/scripts/health.sh" || true
 
   print_summary
 }
@@ -1718,6 +1718,15 @@ existing_install() {
   existing_questionnaire
   check_prerequisites
   prepare_source
+
+  # Snapshot the current state before updating files, so the script can skip
+  # expensive rebuilds and restarts when nothing relevant changed.
+  _h_media=$(file_hash "$ROOT/api/media_api.py")
+  _h_dockerfile=$(file_hash "$ROOT/torrserver-gst/Dockerfile")
+  _h_entrypoint=$(file_hash "$ROOT/torrserver-gst/docker-entrypoint.sh")
+  _h_qbt=$(file_hash "$ROOT/qbittorrent/config/qBittorrent/qBittorrent.conf")
+  _h_api=$(file_hash "/etc/default/media-api")
+  _h_jack=$(file_hash "$ROOT/jackett/config/Jackett/ServerConfig.json")
 
   log2 "Обновляю файлы проекта..." "Updating project files..."
   cp "$SRC/media_api.py" "$ROOT/api/media_api.py"
@@ -1738,17 +1747,49 @@ existing_install() {
 
   write_compose_env
   write_secrets
-  write_qbt_config
+  # qBittorrent's hash uses a fresh salt on every write, so only regenerate it
+  # when the credentials actually changed (or the file is missing).
+  if [ "$QBT_USER_OLD" != "$QBT_USER" ] || [ "$QBT_PASS_OLD" != "$QBT_PASS" ] || \
+     [ ! -f "$ROOT/qbittorrent/config/qBittorrent/qBittorrent.conf" ]; then
+    write_qbt_config
+  fi
   write_media_api_env
   write_systemd_units
   write_jackett_config || warn2 "Не удалось записать конфигурацию Jackett" "Could not write the Jackett configuration"
   write_gateway_env
 
-  log2 "Перезапускаю сервисы..." "Restarting services..."
-  compose_up || warn2 "docker compose завершился с ошибкой" "docker compose failed"
-  compose_restart jackett torrserver
-  if command -v systemctl >/dev/null 2>&1; then
+  _restart=""
+  [ "$_h_qbt" != "$(file_hash "$ROOT/qbittorrent/config/qBittorrent/qBittorrent.conf")" ] && _restart="$_restart qbittorrent"
+  [ "$_h_jack" != "$(file_hash "$ROOT/jackett/config/Jackett/ServerConfig.json")" ] && _restart="$_restart jackett"
+
+  _media_restart="0"
+  [ "$_h_media" != "$(file_hash "$ROOT/api/media_api.py")" ] && _media_restart="1"
+  [ "$_h_api" != "$(file_hash "/etc/default/media-api")" ] && _media_restart="1"
+
+  # Rebuilding TorrServer means apt-get installing ffmpeg and GStreamer, which
+  # takes minutes.  Only do it when the image is missing or its build files
+  # actually changed - a PIN or path change must not trigger a rebuild.
+  _rebuild="0"
+  [ "$_h_dockerfile" != "$(file_hash "$ROOT/torrserver-gst/Dockerfile")" ] && _rebuild="1"
+  [ "$_h_entrypoint" != "$(file_hash "$ROOT/torrserver-gst/docker-entrypoint.sh")" ] && _rebuild="1"
+  if command -v docker >/dev/null 2>&1 && \
+     ! docker image inspect local/torrserver-gst:latest >/dev/null 2>&1; then
+    _rebuild="1"
+  fi
+
+  log2 "Применяю настройки..." "Applying the settings..."
+  compose_apply || warn2 "docker compose завершился с ошибкой" "docker compose failed"
+  if [ "$_rebuild" = "1" ]; then
+    log2 "Пересобираю TorrServer (это может занять несколько минут)..." \
+      "Rebuilding TorrServer (this can take a few minutes)..."
+    ( cd "$ROOT" && $COMPOSE build torrserver && $COMPOSE up -d torrserver ) || \
+      warn2 "Не удалось пересобрать TorrServer" "Could not rebuild TorrServer"
+  fi
+  [ -n "$_restart" ] && compose_restart $_restart
+  if [ "$_media_restart" = "1" ] && command -v systemctl >/dev/null 2>&1; then
     systemctl restart media-api.service >/dev/null 2>&1 || warn2 "Не удалось перезапустить media-api" "Could not restart media-api"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
     systemctl enable --now media-indexer-warm.timer >/dev/null 2>&1 || true
   fi
 
@@ -1761,7 +1802,7 @@ existing_install() {
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
     LAMPA_PORT="$LAMPA_PORT" JACKETT_PORT="$JACKETT_PORT" TORRSERVER_PORT="$TORRSERVER_PORT" \
     JELLYFIN_PORT="$JELLYFIN_PORT" JELLYFIN_ENABLED="$INSTALL_JELLYFIN" \
-    bash "$ROOT/scripts/health.sh" || true
+    HEALTH_QUICK=1 bash "$ROOT/scripts/health.sh" || true
 
   print_summary
 }
@@ -1831,7 +1872,7 @@ settings_install() {
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
     LAMPA_PORT="$LAMPA_PORT" JACKETT_PORT="$JACKETT_PORT" TORRSERVER_PORT="$TORRSERVER_PORT" \
     JELLYFIN_PORT="$JELLYFIN_PORT" JELLYFIN_ENABLED="$INSTALL_JELLYFIN" \
-    bash "$ROOT/scripts/health.sh" || true
+    HEALTH_QUICK=1 bash "$ROOT/scripts/health.sh" || true
 
   print_summary
 }

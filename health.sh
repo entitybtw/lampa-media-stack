@@ -11,12 +11,14 @@ TORRSERVER_PORT=${TORRSERVER_PORT:-8090}
 JELLYFIN_PORT=${JELLYFIN_PORT:-8096}
 JELLYFIN_ENABLED=${JELLYFIN_ENABLED:-0}
 LAN_HOST=${LAN_HOST:-YOUR_LAN_IP}
+QUICK=${HEALTH_QUICK:-0}
 export MEDIA_ROOT MEDIA_API_PORT
 
 check() {
   local name=$1 url=$2 pattern=${3:-}
-  local body
-  body=$(curl -fsS --max-time 20 "$url" 2>/dev/null) || {
+  local body max=20
+  [ "$QUICK" = "1" ] && max=5
+  body=$(curl -fsS --max-time "$max" "$url" 2>/dev/null) || {
     echo "FAIL  $name  ($url)"
     fail=1
     return
@@ -33,7 +35,11 @@ if [ "$JELLYFIN_ENABLED" = "1" ]; then
   check "Jellyfin" "http://127.0.0.1:$JELLYFIN_PORT/health"
 fi
 check "TorrServer" "http://127.0.0.1:$TORRSERVER_PORT/echo"
-check "TorrServer search" "http://127.0.0.1:$TORRSERVER_PORT/search/?query=%D0%BC%D0%B0%D1%82%D1%80%D0%B8%D1%86%D0%B0" '"Title"'
+if [ "$QUICK" = "1" ]; then
+  echo "skip  TorrServer search (quick mode)"
+else
+  check "TorrServer search" "http://127.0.0.1:$TORRSERVER_PORT/search/?query=%D0%BC%D0%B0%D1%82%D1%80%D0%B8%D1%86%D0%B0" '"Title"'
+fi
 
 indexer_dir="$MEDIA_ROOT/jackett/config/Jackett/Indexers"
 indexers=""
@@ -66,6 +72,9 @@ fi
 # The aggregate feed should answer with at least one release.  A cold indexer
 # can legitimately miss the first query, so try a few titles.
 sources=""
+if [ "$QUICK" = "1" ]; then
+  echo "skip  Sources (quick mode)"
+else
 for query in \
   "%D0%9C%D0%B5%D0%BD%D1%82%D0%B0%D0%BB%D0%B8%D1%81%D1%82" \
   "%D0%9A%D1%83%D1%85%D0%BD%D1%8F" \
@@ -84,6 +93,7 @@ elif ! grep -q "<item>" <<<"$sources"; then
 else
   echo "ok    Sources (aggregate feed returns releases)"
 fi
+fi
 
 # A cold indexer can take ~64 seconds to solve Cloudflare.  Jackett's 60-second
 # default times out before the challenge finishes; 120 seconds is required.
@@ -100,7 +110,9 @@ else
   fail=1
 fi
 
-api_health=$(curl -fsS --max-time 30 "http://127.0.0.1:$MEDIA_API_PORT/health" 2>/dev/null || true)
+api_timeout=30
+[ "$QUICK" = "1" ] && api_timeout=5
+api_health=$(curl -fsS --max-time "$api_timeout" "http://127.0.0.1:$MEDIA_API_PORT/health" 2>/dev/null || true)
 if printf '%s' "$api_health" | python3 -c '
 import json, sys
 try:
@@ -190,16 +202,23 @@ else
   fail=1
 fi
 
+cyrillic=""
+if [ "$QUICK" = "1" ]; then
+  echo "skip  Cyrillic search (quick mode)"
+else
 cyrillic=$(curl -fsS --max-time 120 "http://127.0.0.1:$TORRSERVER_PORT/torznab/search/?query=%D0%9C%D0%B5%D0%BD%D1%82%D0%B0%D0%BB%D0%B8%D1%81%D1%82" 2>/dev/null || true)
 if grep -q "Менталист" <<<"$cyrillic"; then
   echo "ok    Cyrillic search"
 else
   echo "warn  Cyrillic search (no Cyrillic titles in the first answer)"
 fi
+fi
 
 # AVI releases need the GStreamer transcode flag or playback fails with
 # "unsupported container; only Matroska/WebM is supported: AVI".
-gst=$(curl -fsS --max-time 20 "http://127.0.0.1:$TORRSERVER_PORT/gst/settings" 2>/dev/null || true)
+gst_timeout=20
+[ "$QUICK" = "1" ] && gst_timeout=5
+gst=$(curl -fsS --max-time "$gst_timeout" "http://127.0.0.1:$TORRSERVER_PORT/gst/settings" 2>/dev/null || true)
 if python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d["config"].get("TranscodeAVI") else 1)' <<<"$gst" 2>/dev/null; then
   echo "ok    GStreamer (TranscodeAVI=true)"
 else

@@ -296,7 +296,9 @@ The installer offers three modes:
    directories, credentials and gateway settings, then offers full
    configuration, an **Advanced** step menu (ports, directories, qBittorrent,
    PIN, PIN protection, PIN session, meta-search, gateway, indexers) or
-   "apply without changes", and restarts the services.
+   "apply without changes".  Only the services whose settings changed are
+   restarted; the TorrServer image is rebuilt only when its Dockerfile, entry
+   script or binary changes, so changing a PIN or a path takes seconds.
 3. **Change settings only** — opens the same Advanced step menu and applies
    the changes without reinstalling files or rebuilding images.  Use it to
    change the PIN, PIN policy or session lifetime, media paths, ports, the
