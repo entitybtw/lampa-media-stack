@@ -197,7 +197,12 @@ banner() {
   else
     printf '  %s%sLAMPA MS%s\n' "$C_BOLD" "$C_MAGENTA" "$C_RESET"
   fi
-  printf '  %s%s%s\n' "$C_DIM" "$(pick 'media stack · установка и настройка' 'media stack · installation and configuration')" "$C_RESET"
+  if [ "${1:-}" = "prelang" ]; then
+    _banner_tag='media stack · выберите язык / choose language'
+  else
+    _banner_tag=$(pick 'media stack · установка и настройка' 'media stack · installation and configuration')
+  fi
+  printf '  %s%s%s\n' "$C_DIM" "$_banner_tag" "$C_RESET"
   hr
 }
 
@@ -2145,6 +2150,7 @@ select_language() {
 }
 
 main() {
+  banner prelang
   select_language
   need_root
   WORKDIR=$(mktemp -d)
