@@ -641,6 +641,29 @@ Additional tuning variables exist in `media_api.py`
 (`INDEXER_FAIL_COOLDOWN`, `INDEXER_FAIL_THRESHOLD`, `TORZNAB_CACHE_TTL`,
 `META_SEARCH_CACHE_TTL`).
 
+### Optional indexer list for the installer
+
+The installer ships no indexer names or domains. If you already maintain a
+list, point the installer at it. The list is read at runtime and never written
+into this repository:
+
+| Variable | Meaning |
+|---|---|
+| `LAMPA_INDEXERS` | Comma- or space-separated ids |
+| `LAMPA_INDEXERS_FILE` | Path to a file with one id per line (default: `/opt/media/secrets/indexers.txt` if it exists) |
+| `LAMPA_INDEXERS_URL` | URL returning the same plain-text list |
+
+Priority: `LAMPA_INDEXERS` → `LAMPA_INDEXERS_FILE` → `LAMPA_INDEXERS_URL`.
+Lines starting with `#` are ignored. The installer shows which ids are already
+present in Jackett and which are missing, then asks whether to use the list as
+`INDEXER_ALLOWLIST`. Ids that are not configured in Jackett are skipped.
+
+The fresh-install questionnaire also accepts a URL or a local path, so you can
+paste your list without exporting anything.
+
+Use only indexers you are allowed to use. The project provides the plumbing,
+not a catalogue, and is not responsible for third-party services.
+
 ### `/opt/media/secrets/secrets.json`
 
 ```json

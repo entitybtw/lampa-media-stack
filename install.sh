@@ -6,8 +6,11 @@
 #
 # The script contains no indexer names or tracker domains.  It discovers the
 # indexers that are already configured in Jackett and lets the user choose
-# which of them this installation should use.  Secrets are written only to
-# the install root and /etc/default/media-api, never into this repository.
+# which of them this installation should use.  Optionally the operator can
+# supply their own list through LAMPA_INDEXERS, LAMPA_INDEXERS_FILE or
+# LAMPA_INDEXERS_URL; that list stays outside this repository.  Secrets are
+# written only to the install root and /etc/default/media-api, never into this
+# repository.
 
 set -eu
 
@@ -58,6 +61,12 @@ META_SEARCH_BASE=""
 META_SEARCH_NAME="Meta"
 INDEXER_ALLOWLIST=""
 INDEXER_PRIORITY=""
+# Optional operator-supplied indexer list.  The repository itself never stores
+# indexer names or domains; these variables only point at a list the operator
+# controls (environment, local file or URL).
+INDEXERS_INLINE="${LAMPA_INDEXERS:-}"
+INDEXERS_FILE="${LAMPA_INDEXERS_FILE:-}"
+INDEXERS_URL="${LAMPA_INDEXERS_URL:-}"
 TS_ARCH=""
 TORRSERVER_BINARY=""
 WORKDIR=""
@@ -877,6 +886,115 @@ list_indexers() {
   done | sort
 }
 
+# Normalise a user-supplied list: one ID per line or comma-separated, with
+# optional # comments.  Unknown characters are dropped so a malformed line
+# cannot inject shell syntax into the installer.
+normalize_indexer_list() {
+  tr ',' '\n' | tr -d '\r' | sed 's/#.*//' \
+    | awk 'NF { print $1 }' \
+    | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' \
+    | awk '!seen[$0]++'
+}
+
+indexer_list_source() {
+  if [ -n "$INDEXERS_INLINE" ]; then
+    pick 'переменная окружения' 'environment variable'
+    return 0
+  fi
+  _src_file="$INDEXERS_FILE"
+  [ -n "$_src_file" ] || _src_file="$ROOT/secrets/indexers.txt"
+  if [ -f "$_src_file" ]; then
+    printf '%s %s' "$(pick 'файл' 'file')" "$_src_file"
+    return 0
+  fi
+  if [ -n "$INDEXERS_URL" ]; then
+    printf '%s' 'URL'
+    return 0
+  fi
+  return 1
+}
+
+# Print the operator-supplied list, if one is configured.  Priority:
+# LAMPA_INDEXERS -> LAMPA_INDEXERS_FILE (or $ROOT/secrets/indexers.txt) ->
+# LAMPA_INDEXERS_URL.
+provided_indexer_list() {
+  if [ -n "$INDEXERS_INLINE" ]; then
+    printf '%s\n' "$INDEXERS_INLINE" | normalize_indexer_list
+    return 0
+  fi
+  _src_file="$INDEXERS_FILE"
+  [ -n "$_src_file" ] || _src_file="$ROOT/secrets/indexers.txt"
+  if [ -f "$_src_file" ]; then
+    _normalized=$(normalize_indexer_list <"$_src_file")
+    if [ -n "$_normalized" ]; then
+      printf '%s\n' "$_normalized"
+      return 0
+    fi
+    warn2 "Файл списка индексов пуст: $_src_file" "The indexer list file is empty: $_src_file"
+    return 1
+  fi
+  if [ -n "$INDEXERS_URL" ]; then
+    _tmp=$(mktemp "${TMPDIR:-/tmp}/lampa-indexers.XXXXXX" 2>/dev/null || printf '%s' "/tmp/lampa-indexers.$$")
+    if curl -fsSL --max-time 20 "$INDEXERS_URL" -o "$_tmp" 2>/dev/null; then
+      _normalized=$(normalize_indexer_list <"$_tmp")
+      rm -f "$_tmp" 2>/dev/null || true
+      if [ -n "$_normalized" ]; then
+        printf '%s\n' "$_normalized"
+        return 0
+      fi
+      warn2 "Список индексов пуст или в неверном формате" "The indexer list is empty or malformed"
+      return 1
+    fi
+    rm -f "$_tmp" 2>/dev/null || true
+    warn2 "Не удалось загрузить список индексов" "Could not download the indexer list"
+  fi
+  return 1
+}
+
+# Use the operator-supplied list as the allowlist.  Returns 0 when applied,
+# 1 when no list is configured and 2 when the user declines it.
+apply_provided_indexers() {
+  _provided=$(provided_indexer_list) || return 1
+  [ -n "$_provided" ] || return 1
+  _provided_csv=$(printf '%s\n' "$_provided" | paste -sd, -)
+
+  _available=$(list_indexers)
+  _matched=""
+  _missing=""
+  _count=0
+  for _id in $_provided; do
+    _count=$((_count + 1))
+    if [ -n "$_available" ] && printf '%s\n' "$_available" | grep -qxF "$_id"; then
+      _matched="${_matched}${_matched:+,}$_id"
+    else
+      _missing="${_missing}${_missing:+,}$_id"
+    fi
+  done
+
+  section "Список индексов" "Indexer list"
+  kv2 "Источник:" "Source:" "$(indexer_list_source)"
+  kv2 "Получено:" "Received:" "$_count"
+  if [ -n "$_matched" ]; then
+    kv2 "Есть в Jackett:" "Present in Jackett:" "$_matched"
+  fi
+  if [ -n "$_missing" ]; then
+    kv2 "Нет в Jackett:" "Missing from Jackett:" "$_missing"
+    warn2 "Добавьте отсутствующие индексы в Jackett, иначе они будут пропущены" \
+      "Add the missing indexers to Jackett or they will be skipped"
+  fi
+
+  INDEXER_ALLOWLIST=$_provided_csv
+  INDEXER_PRIORITY=$_provided_csv
+  printf '  %s%s%s\n' "$C_DIM" \
+    "$(pick 'Используйте только те индексы, которые вам разрешено использовать.' 'Use only indexers you are allowed to use.')" \
+    "$C_RESET"
+  printf '\n'
+  if confirm2 "Использовать этот список?" "Use this list?" "y"; then
+    return 0
+  fi
+  return 2
+}
+
 show_indexers() {
   _list=$1
   _n=0
@@ -893,6 +1011,14 @@ EOF
 
 select_indexers() {
   _current=${1-}
+
+  # If the operator supplied a list (env, file or URL), offer it first.  The
+  # list is never part of this repository - it only lives on the operator's
+  # side.
+  if apply_provided_indexers; then
+    return 0
+  fi
+
   _list=$(list_indexers)
   if [ -z "$_list" ]; then
     lprintf '\n  В Jackett пока нет добавленных индексов.\n' '\n  No indexers have been added to Jackett yet.\n'
@@ -1481,6 +1607,15 @@ fresh_questionnaire() {
   if [ -n "$META_SEARCH_BASE" ]; then
     ask2 "Название мета-поиска в интерфейсе [$META_SEARCH_NAME]: " "Meta-search display name [$META_SEARCH_NAME]: " "$META_SEARCH_NAME"
     META_SEARCH_NAME=$ANSWER
+  fi
+
+  if [ -z "$INDEXERS_INLINE" ] && [ -z "$INDEXERS_FILE" ] && [ -z "$INDEXERS_URL" ]; then
+    ask2 "URL или путь к списку индексов (необязательно): " "URL or path to an indexer list (optional): " ""
+    case "$ANSWER" in
+      "") ;;
+      http://*|https://*|ftp://*) INDEXERS_URL=$ANSWER ;;
+      *) INDEXERS_FILE=$ANSWER ;;
+    esac
   fi
 
   ask_gateway
