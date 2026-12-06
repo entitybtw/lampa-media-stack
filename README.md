@@ -24,22 +24,36 @@ The stack is deliberately small:
 
 ---
 
+## Screenshots
+
+![Library with posters, disk usage and folder actions](docs/screenshots/library.jpg)
+
+![Movie card with torrent, trailer and local sources](docs/screenshots/movie-card.jpg)
+
+![Downloads with progress and status](docs/screenshots/downloads.jpg)
+
+*Screenshots show the interface with example media. Titles and artwork belong
+to their respective rights holders and are shown for illustration only.*
+
+---
+
 ## Contents
 
-1. [Features](#features)
-2. [Architecture](#architecture)
-3. [Requirements](#requirements)
-4. [Repository layout](#repository-layout)
-5. [Installation](#installation)
-6. [Configuration](#configuration)
-7. [Using the Lampa plugin](#using-the-lampa-plugin)
-8. [API reference](#api-reference)
-9. [Local playback limitations](#local-playback-limitations)
-10. [Troubleshooting](#troubleshooting)
-11. [Security](#security)
-12. [Maintenance](#maintenance)
-13. [Legal](#legal)
-14. [License](#license)
+1. [Screenshots](#screenshots)
+2. [Features](#features)
+3. [Architecture](#architecture)
+4. [Requirements](#requirements)
+5. [Repository layout](#repository-layout)
+6. [Installation](#installation)
+7. [Configuration](#configuration)
+8. [Using the Lampa plugin](#using-the-lampa-plugin)
+9. [API reference](#api-reference)
+10. [Local playback limitations](#local-playback-limitations)
+11. [Troubleshooting](#troubleshooting)
+12. [Security](#security)
+13. [Maintenance](#maintenance)
+14. [Legal](#legal)
+15. [License](#license)
 
 ---
 
@@ -266,6 +280,7 @@ The stack is deliberately small:
 ├── SECURITY.md                   # vulnerability reporting
 ├── THIRD_PARTY.md                # third-party components and licences
 ├── licenses/                     # licence texts
+├── docs/screenshots/             # README screenshots
 ├── LICENSE
 ├── README.md                     # this file
 └── README_ru.md                  # Russian translation
