@@ -3090,6 +3090,10 @@ HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
 
 _probe_cache = {}
 _probe_lock = threading.Lock()
+_probe_cache_path = BASE / "api" / "probe-cache.json"
+_probe_cache_loaded = False
+_warm_running = False
+_warm_lock = threading.Lock()
 _hls_jobs = {}
 _hls_lock = threading.Lock()
 
@@ -3102,11 +3106,97 @@ def _file_stamp(path):
     return (stat.st_size, int(stat.st_mtime))
 
 
+def _load_probe_cache():
+    global _probe_cache_loaded
+    if _probe_cache_loaded:
+        return
+    with _probe_lock:
+        if _probe_cache_loaded:
+            return
+        _probe_cache_loaded = True
+        try:
+            raw = json.loads(_probe_cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        for key, info in raw.items():
+            if isinstance(info, dict) and info.get("ok"):
+                _probe_cache[key] = info
+
+
+def _remember_probe(cache_key, info):
+    with _probe_lock:
+        _probe_cache[cache_key] = info
+        if len(_probe_cache) > 5000:
+            for stale in list(_probe_cache)[: len(_probe_cache) - 4000]:
+                _probe_cache.pop(stale, None)
+        snapshot = dict(_probe_cache)
+    try:
+        _probe_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _probe_cache_path.parent / (_probe_cache_path.name + ".tmp")
+        tmp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, _probe_cache_path)
+    except OSError as exc:
+        log.debug("probe cache save failed: %s", exc)
+
+
+def warm_probes(paths, limit=16):
+    """Probe a few files in the background so the next play is instant.
+
+    Opening a series means the user is about to play one of its episodes.
+    Probing a bounded slice of them while they browse turns a cold, slow
+    ffprobe into a cache hit at playback time.
+    """
+    _load_probe_cache()
+    targets = []
+    seen = set()
+    for path in paths:
+        try:
+            path = Path(path)
+            size, mtime = _file_stamp(path)
+        except Exception:
+            continue
+        key = "%s|%d|%d" % (str(path), size, mtime)
+        if key in seen:
+            continue
+        seen.add(key)
+        with _probe_lock:
+            if key in _probe_cache:
+                continue
+        targets.append(path)
+        if len(targets) >= limit:
+            break
+    if not targets:
+        return
+    global _warm_running
+    with _warm_lock:
+        if _warm_running:
+            return
+        _warm_running = True
+
+    def run():
+        global _warm_running
+        try:
+            for target in targets:
+                try:
+                    probe_media(target)
+                except Exception:
+                    pass
+                time.sleep(0.2)
+        finally:
+            with _warm_lock:
+                _warm_running = False
+
+    threading.Thread(target=run, name="probe-warm", daemon=True).start()
+
+
 def probe_media(path):
     """Return the streams that matter for browser playback."""
     path = Path(path)
     size, mtime = _file_stamp(path)
-    cache_key = (str(path), size, mtime)
+    cache_key = "%s|%d|%d" % (str(path), size, mtime)
+    _load_probe_cache()
     with _probe_lock:
         cached = _probe_cache.get(cache_key)
     if cached is not None:
@@ -3115,21 +3205,22 @@ def probe_media(path):
     info = {"ok": False, "video": None, "audio": [], "subtitles": [], "duration": 0.0}
     if not os.path.exists(FFPROBE):
         info["error"] = "ffprobe missing"
-        with _probe_lock:
-            _probe_cache[cache_key] = info
         return info
 
     try:
+        # -analyzeduration 0 keeps ffprobe to the container header.  The
+        # default (5 s of content) makes it read megabytes from a cold,
+        # heavily loaded disk, which used to exceed the client timeout and
+        # abort local playback with a misleading "HTTP 0".
         proc = subprocess.run(
-            [FFPROBE, "-v", "error", "-print_format", "json",
-             "-show_streams", "-show_format", str(path)],
-            capture_output=True, text=True, timeout=40,
+            [FFPROBE, "-v", "error", "-analyzeduration", "0",
+             "-print_format", "json", "-show_streams", "-show_format",
+             str(path)],
+            capture_output=True, text=True, timeout=55,
         )
         data = json.loads(proc.stdout or "{}")
     except Exception as exc:
         info["error"] = str(exc)[:200]
-        with _probe_lock:
-            _probe_cache[cache_key] = info
         return info
 
     streams = data.get("streams") or []
@@ -3184,8 +3275,11 @@ def probe_media(path):
     except (TypeError, ValueError):
         info["duration"] = 0.0
     info["ok"] = bool(info["video"])
-    with _probe_lock:
-        _probe_cache[cache_key] = info
+    if info["ok"]:
+        # Only remember successful probes.  Caching a transient failure used
+        # to make the file look like "direct play" for the rest of the
+        # process lifetime, so a slow disk permanently broke playback.
+        _remember_probe(cache_key, info)
     return info
 
 
@@ -3203,8 +3297,10 @@ def media_compatibility(path):
         "duration": info.get("duration") or 0.0,
     }
     if not info.get("ok"):
-        # Without a probe we cannot make a good decision, so keep the original.
+        # Without a probe we cannot confirm direct play.  MKV/HEVC would fail
+        # in the browser, so ask for the HLS encode instead of guessing.
         result["reasons"].append("probe-failed")
+        result["compatible"] = False
         return result
 
     video = info["video"]
@@ -3925,6 +4021,8 @@ def ensure_hls_vod_job(path, audio_index=None, width=None):
     """Return (key, meta) for the full-duration VOD session."""
     path = Path(path)
     meta = _hls_vod_meta(path, None, audio_index, width)
+    if not meta.get("video") or float(meta.get("duration") or 0) <= 0:
+        raise ValueError("не удалось прочитать видеофайл")
     key = meta["key"]
     directory = _hls_dir(key)
     directory.mkdir(parents=True, exist_ok=True)
@@ -5427,6 +5525,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"ok": False, "error": str(exc)[:300]})
                 return
             self.send_json(200, result)
+            try:
+                root, _canonical = library_root(kind)
+                warm = []
+                for season in (result.get("seasons") or {}).values():
+                    for episode in (season.get("episodes") or []):
+                        local = episode.get("_local") or {}
+                        episode_rel = local.get("play_rel") or local.get("rel")
+                        if episode_rel:
+                            warm.append(root.joinpath(*_rel_parts(episode_rel)))
+                if warm:
+                    warm_probes(warm)
+            except Exception:
+                pass
             return
         if path == "/library/find":
             if not self.require_auth():

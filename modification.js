@@ -830,6 +830,10 @@
 
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
+      // Status 0 means the connection dropped or the request was aborted.
+      // ontimeout/onerror below report a clearer reason, so ignore it here
+      // instead of showing a confusing "HTTP 0".
+      if (xhr.status === 0) return;
       var data = {};
       try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
       if (xhr.status >= 200 && xhr.status < 300) done(null, data);
@@ -856,6 +860,10 @@
 
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
+      // Status 0 means the connection dropped or the request was aborted.
+      // ontimeout/onerror below report a clearer reason, so ignore it here
+      // instead of showing a confusing "HTTP 0".
+      if (xhr.status === 0) return;
       var data = {};
       try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
       if (xhr.status >= 200 && xhr.status < 300) done(null, data);
@@ -4035,7 +4043,7 @@
         return;
       }
       callback(null, prep);
-    }, 30000);
+    }, 75000);
   }
 
   // Probe the file and decide whether it can be streamed as-is or needs the
@@ -4126,7 +4134,7 @@
           });
         });
       },
-      30000
+      75000
     );
   }
 
@@ -4145,7 +4153,13 @@
     }, function (err, source) {
       hideEntryStatus();
       if (err || !source) {
-        toast('Не удалось подготовить видео: ' + ((err && err.message) || 'ошибка'), 6000);
+        var reason = (err && err.message) || 'ошибка';
+        if (err && err.status === 0) {
+          if (reason === 'timeout') reason = 'сервер не ответил, попробуйте ещё раз';
+          else if (reason === 'network') reason = 'нет связи с сервером';
+          else reason = 'сервер недоступен';
+        }
+        toast('Не удалось подготовить видео: ' + reason, 6000);
         return;
       }
       startLocalLampa(source, meta);

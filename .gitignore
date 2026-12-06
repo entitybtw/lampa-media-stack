@@ -11,4 +11,6 @@ lampa/html/
 downloads/
 __pycache__/
 *.pyc
+probe-cache.json
+probe-cache.json.tmp
 

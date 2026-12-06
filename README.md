@@ -928,6 +928,10 @@ of TorrServer and works without it.
 * Check `journalctl -u media-api` for `transcode:` messages and whether
   `/probe` reports `compatible: true` (direct) or a VOD HLS session.
 * `/hls/status?key=…` shows ready fragments, produced duration and percent.
+* `/probe` results are cached on disk (`api/probe-cache.json`), so the first
+  play of a file can be slow while later plays are instant. An active download
+  on the same disk also slows the header read; `HTTP 0` used to mean a timeout,
+  now the real reason is shown.
 * A `Cannot redefine property: enabled` error would come from an old Lampa
   build; the plugin avoids the code path that triggers it. Update Lampa or
   report the version.
