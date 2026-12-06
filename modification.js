@@ -34,6 +34,15 @@
     fullActivityId: '',
     currentTorrent: null,
     currentFile: null,
+    // The release the user actually opened.  Kept separately from
+    // currentTorrent because Lampa re-renders the full card (and the player
+    // returns to it) with a new activity id, which used to clear the torrent
+    // and made a whole-series download fall back to another tracker.
+    preferredTorrent: null,
+    preferredTracker: '',
+    preferredSource: '',
+    autoPickAt: 0,
+    autoPickElement: null,
     episodeContext: null,
     localEpisode: null,
     localEpisodeCard: null,
@@ -731,12 +740,39 @@
     return String(torrent.MagnetUri || torrent.Link || '').trim();
   }
 
+  // The release the user is browsing/playing.  currentTorrent is cleared when
+  // the full card re-renders, but the tracker preference must survive so a
+  // whole-series download stays on the same tracker.
+  function preferredTorrentElement() {
+    return state.currentTorrent || state.preferredTorrent || null;
+  }
+
+  function preferredTrackerName() {
+    var torrent = preferredTorrentElement();
+    return String((torrent && torrent.Tracker) || state.preferredTracker || '').trim();
+  }
+
+  function preferredTorrentSource() {
+    return torrentSource(preferredTorrentElement()) || String(state.preferredSource || '').trim();
+  }
+
+  function clearTorrentState() {
+    state.currentTorrent = null;
+    state.currentFile = null;
+    state.preferredTorrent = null;
+    state.preferredTracker = '';
+    state.preferredSource = '';
+    state.autoPickAt = 0;
+    state.autoPickElement = null;
+    clearStage();
+  }
+
   function hasTorrent() {
     return Boolean(torrentSource(state.currentTorrent));
   }
 
   function buildPayload() {
-    var torrent = state.currentTorrent || {};
+    var torrent = preferredTorrentElement() || {};
     var file = state.currentFile || {};
     var card = richerCard(state.fullCard, richerCard(state.card, cardFromElement(file))) || {};
     var source = torrentSource(torrent);
@@ -1288,13 +1324,17 @@
     // tracker's pack scored a little higher.  An identical torrent (the
     // opened release itself) wins outright; otherwise the same tracker is
     // preferred over every other indexer.
-    var current = state.currentTorrent;
-    var currentTracker = String((current && current.Tracker) || '').trim();
-    var currentSource = torrentSource(current);
+    var current = preferredTorrentElement();
+    var currentTracker = String((current && current.Tracker) || state.preferredTracker || '').trim();
+    var currentSource = torrentSource(current) || String(state.preferredSource || '').trim();
+    var currentTitle = current ? normalizeText(current.Title) : '';
     var sameSource = Boolean(currentSource) && torrentSource(element) === currentSource;
+    // Jackett download links change between searches, so the exact opened
+    // release is also recognised by its normalised title.
+    var sameRelease = Boolean(currentTitle) && normalizeText(raw) === currentTitle;
     var sameTracker = Boolean(currentTracker) && tracker &&
       tracker.toLowerCase() === currentTracker.toLowerCase();
-    if (sameSource) score += 220;
+    if (sameSource || sameRelease) score += 220;
     else if (sameTracker) score += 90;
 
     return {
@@ -1305,6 +1345,7 @@
       seeds: seeds,
       tracker: tracker,
       sameSource: sameSource,
+      sameRelease: sameRelease,
       sameTracker: sameTracker,
       score: score
     };
@@ -1350,18 +1391,21 @@
   // keep a tracker/other-tracker session from silently switching to a
   // tracker release.
   function currentTrackerPool(list) {
-    var sameSource = [];
-    var sameTracker = [];
+    var preferred = [];
+    var seen = {};
     for (var i = 0; i < list.length; i++) {
       // A tracker match is broader than an exact-source match: when the user
       // opened one season pack, the other seasons from the same tracker are
-      // what make a complete plan possible.
-      if (list[i].sameTracker) sameTracker.push(list[i]);
-      else if (list[i].sameSource) sameSource.push(list[i]);
+      // what make a complete plan possible.  The exact opened release must
+      // stay in the same pool, otherwise it is dropped in favour of a
+      // different (higher-scoring) release from that tracker.
+      if (!(list[i].sameSource || list[i].sameRelease || list[i].sameTracker)) continue;
+      var key = normalizeText(list[i].element.Title) + '|' + String(list[i].element.Size || '');
+      if (seen[key]) continue;
+      seen[key] = true;
+      preferred.push(list[i]);
     }
-    if (sameTracker.length) return sameTracker;
-    if (sameSource.length) return sameSource;
-    return [];
+    return preferred;
   }
 
   function buildSeriesPlan(candidates, total) {
@@ -1498,17 +1542,30 @@
     }
 
     function hasWhole() {
+      var wantTracker = preferredTrackerName().toLowerCase();
+      var wantSource = preferredTorrentSource();
       for (var i = 0; i < candidates.length; i++) {
-        if (candidates[i].coversAll) return true;
+        if (!candidates[i].coversAll) continue;
+        // With no preferred release there is nothing to wait for.  Otherwise
+        // keep searching until the current tracker's own pack is found, so a
+        // fast tracker answer cannot end the search before tracker is seen.
+        if (!wantTracker && !wantSource) return true;
+        if (candidates[i].sameRelease) return true;
+        if (wantSource && candidates[i].sameSource) return true;
+        if (wantTracker && candidates[i].sameTracker) return true;
       }
       return false;
     }
 
     function finish() {
       if (finished) return;
-      finished = true;
       if (timer) clearTimeout(timer);
-      addElement(state.currentTorrent);
+      // The opened release may not be in the parser's result page (tracker
+      // lists are sorted/paged).  Add it before marking the search finished,
+      // otherwise addElement rejects it and the plan can silently fall back
+      // to a different tracker.
+      addElement(preferredTorrentElement());
+      finished = true;
       onDone(candidates, total);
     }
 
@@ -4075,6 +4132,10 @@
 
   function localPrepareAndPlay(kind, rel, meta, token) {
     meta = meta || {};
+    // Local playback is never a torrent.  Drop any torrent left over from a
+    // previously opened online card so the player cannot offer a stale
+    // "download this release" action for a local file.
+    clearTorrentState();
     showEntryStatus('Готовлю видео…');
     resolveLocalSource(kind, rel, token, {
       sidecars: meta.sidecars || [],
@@ -7199,10 +7260,15 @@
     }
 
     state.currentTorrent = best.element;
+    state.preferredTorrent = best.element;
+    state.preferredTracker = String(best.element.Tracker || '').trim();
+    state.preferredSource = torrentSource(best.element);
     state.card = state.card || best.element.card || null;
     state.fileItems = [];
     setStage('files', 30000);
     toast('Автозапуск: ' + shortText(best.element.Title, 56), 3500);
+    state.autoPickAt = Date.now();
+    state.autoPickElement = best.element;
     best.item.trigger('hover:enter');
     // Keep a real, understandable sort after auto-pick.  "Popular" sorts
     // series last-season-first and pushes the season we just started out of
@@ -7576,10 +7642,22 @@
       var previousFull = state.fullCard;
       var fullActivity = '';
       try { fullActivity = String((Lampa.Activity.active() || {}).id || ''); } catch (e) {}
-      if (!previousFull ||
+      var differentCard = !previousFull ||
           String(previousFull.id) !== String(card.id) ||
-          String(previousFull.source || '') !== String(card.source || '') ||
-          state.fullActivityId !== fullActivity) {
+          String(previousFull.source || '') !== String(card.source || '');
+      if (differentCard) {
+        state.currentTorrent = null;
+        state.currentFile = null;
+        state.preferredTorrent = null;
+        state.preferredTracker = '';
+        state.preferredSource = '';
+        state.autoPickAt = 0;
+        state.autoPickElement = null;
+      } else if (state.fullActivityId !== fullActivity) {
+        // The same show was opened again (for example after leaving the
+        // player).  The old torrent is stale, but the tracker the user was
+        // browsing must survive so a whole-series download does not jump to
+        // another indexer.
         state.currentTorrent = null;
         state.currentFile = null;
       }
@@ -7620,7 +7698,23 @@
           state.torrentTimer = setTimeout(pickTorrent, 1100);
         }
       } else if (event.type === 'onenter') {
+        var autoPick = state.autoPickElement
+          ? event.element === state.autoPickElement
+          : Boolean(state.autoPickAt && Date.now() - state.autoPickAt < 2000);
+        state.autoPickAt = 0;
+        state.autoPickElement = null;
+        if (!autoPick) {
+          // A manual pick must cancel the pending auto-pick: otherwise a
+          // higher-seeded release can overwrite the one the user chose a
+          // moment later and the download would follow the wrong tracker.
+          clearTimeout(state.torrentTimer);
+          state.torrentTimer = null;
+          if (state.autoStage === 'torrents' || state.autoStage === 'menu') state.autoStage = null;
+        }
         state.currentTorrent = event.element;
+        state.preferredTorrent = event.element;
+        state.preferredTracker = String(event.element.Tracker || '').trim();
+        state.preferredSource = torrentSource(event.element);
         state.card = event.element.card || state.card;
         if (window.Lampa.Player && Lampa.Player.opened && Lampa.Player.opened()) {
           setTimeout(addPlayerUi, 200);
