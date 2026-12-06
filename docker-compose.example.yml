@@ -13,11 +13,12 @@ services:
     image: jellyfin/jellyfin:latest
     container_name: jellyfin
     restart: unless-stopped
+    profiles: ["jellyfin"]
     environment:
       - PUID=1000
       - PGID=1000
       - TZ=${TZ:-Europe/Moscow}
-      - JELLYFIN_PublishedServerUrl=http://${LAN_HOST:-YOUR_LAN_IP}:8096
+      - JELLYFIN_PublishedServerUrl=http://${LAN_HOST:-YOUR_LAN_IP}:${JELLYFIN_PORT:-8096}
     volumes:
       - ./jellyfin/config:/config
       - ${MOVIES_PATH:-./content/movies}:/data/movies:ro
@@ -26,7 +27,7 @@ services:
     tmpfs:
       - /cache:size=3G,mode=1777
     ports:
-      - "8096:8096"
+      - "${JELLYFIN_PORT:-8096}:8096"
     networks:
       - media-network
     logging:
@@ -36,7 +37,10 @@ services:
         max-file: "3"
 
   torrserver:
-    build: ./torrserver-gst
+    build:
+      context: ./torrserver-gst
+      args:
+        TORRSERVER_BINARY: ${TORRSERVER_BINARY:-TorrServer-gst-linux-amd64}
     image: local/torrserver-gst:latest
     container_name: torrserver
     restart: unless-stopped
@@ -46,10 +50,34 @@ services:
       - TS_DONTKILL=1
       - TS_HTTPAUTH=0
       - TS_RDB=0
+      - TS_PROXYURL=${TS_PROXYURL:-}
+      - TS_PROXYMODE=${TS_PROXYMODE:-tracker}
     volumes:
       - ./torrserver:/opt/ts
     ports:
-      - "8090:8090"
+      - "${TORRSERVER_PORT:-8090}:8090"
+    networks:
+      - media-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  gateway-proxy:
+    # Per-indexer routing: Jackett talks to this proxy, and only the hosts in
+    # GATEWAY_HOSTS go through GATEWAY_UPSTREAM; everything else is direct.
+    image: python:3.12-alpine
+    container_name: gateway-proxy
+    restart: unless-stopped
+    profiles: ["gateway"]
+    command: ["python3", "/opt/gateway_proxy.py"]
+    environment:
+      - TZ=${TZ:-Europe/Moscow}
+    volumes:
+      - ./scripts/gateway_proxy.py:/opt/gateway_proxy.py:ro
+    env_file:
+      - ./secrets/gateway.env
     networks:
       - media-network
     logging:
@@ -71,7 +99,7 @@ services:
       - ./jackett/config:/config
       - ./jackett/downloads:/downloads
     ports:
-      - "9117:9117"
+      - "${JACKETT_PORT:-9117}:9117"
     networks:
       - media-network
     logging:
@@ -90,7 +118,7 @@ services:
       - TZ=${TZ:-Europe/Moscow}
       - LANG=C.UTF-8
     ports:
-      - "8191:8191"
+      - "${FLARESOLVERR_PORT:-8191}:8191"
     networks:
       - media-network
     logging:
@@ -107,7 +135,7 @@ services:
       - ./lampa/html:/usr/share/nginx/html:ro
       - ./lampa/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     ports:
-      - "80:80"
+      - "${LAMPA_PORT:-80}:80"
     networks:
       - media-network
     logging:
@@ -132,7 +160,7 @@ services:
       - ${SERIES_PATH:-./content/series}:/series
       - ${MUSIC_PATH:-./content/music}:/music
     ports:
-      - "8080:8080"
+      - "${QBITTORRENT_PORT:-8080}:8080"
       - "6881:6881"
       - "6881:6881/udp"
     networks:

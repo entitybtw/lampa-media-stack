@@ -5,8 +5,13 @@ fail=0
 
 MEDIA_ROOT=${MEDIA_ROOT:-/opt/media}
 MEDIA_API_PORT=${MEDIA_API_PORT:-8099}
-export MEDIA_ROOT MEDIA_API_PORT
+LAMPA_PORT=${LAMPA_PORT:-80}
+JACKETT_PORT=${JACKETT_PORT:-9117}
+TORRSERVER_PORT=${TORRSERVER_PORT:-8090}
+JELLYFIN_PORT=${JELLYFIN_PORT:-8096}
+JELLYFIN_ENABLED=${JELLYFIN_ENABLED:-0}
 LAN_HOST=${LAN_HOST:-YOUR_LAN_IP}
+export MEDIA_ROOT MEDIA_API_PORT
 
 check() {
   local name=$1 url=$2 pattern=${3:-}
@@ -24,62 +29,64 @@ check() {
   echo "ok    $name"
 }
 
-check "Jellyfin"    "http://127.0.0.1:8096/health"
-check "TorrServer"  "http://127.0.0.1:8090/echo"
-check "TorrServer search" "http://127.0.0.1:8090/search/?query=%D0%BC%D0%B0%D1%82%D1%80%D0%B8%D1%86%D0%B0" '"Title"'
+if [ "$JELLYFIN_ENABLED" = "1" ]; then
+  check "Jellyfin" "http://127.0.0.1:$JELLYFIN_PORT/health"
+fi
+check "TorrServer" "http://127.0.0.1:$TORRSERVER_PORT/echo"
+check "TorrServer search" "http://127.0.0.1:$TORRSERVER_PORT/search/?query=%D0%BC%D0%B0%D1%82%D1%80%D0%B8%D1%86%D0%B0" '"Title"'
 
-# The aggregate feed must contain the Russian trackers and the Knaben
-# meta-search.  tracker is intentionally not required: media-api returns as
-# soon as tracker, tracker and Knaben are in hand, so a slower foreign
-# indexer may legitimately be absent from the first page.
-# The aggregator returns as soon as the useful trackers answer, so a single
-# cold query can legitimately miss one source while it is still solving
-# Cloudflare.  Try a few different titles and accumulate the answers before
-# declaring a source broken.
+indexer_dir="$MEDIA_ROOT/jackett/config/Jackett/Indexers"
+indexers=""
+if [ -d "$indexer_dir" ]; then
+  indexers=$(for f in "$indexer_dir"/*.json; do
+    [ -f "$f" ] || continue
+    name=$(basename "$f" .json)
+    case "$name" in
+      *.bak|*.disabled) continue ;;
+    esac
+    printf '%s\n' "$name"
+  done | sort)
+fi
+indexer_count=$(printf '%s\n' "$indexers" | sed '/^$/d' | wc -l | tr -d ' ')
+if [ "$indexer_count" -gt 0 ]; then
+  echo "ok    Jackett indexers ($indexer_count configured)"
+else
+  echo "FAIL  Jackett indexers (none configured)"
+  fail=1
+fi
+
+jackett_key=$(python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "jackett/config/Jackett/ServerConfig.json")))["APIKey"])' 2>/dev/null || true)
+if [ -n "$jackett_key" ]; then
+  check "Jackett" "http://127.0.0.1:$JACKETT_PORT/api/v2.0/indexers/all/results/torznab/api?apikey=${jackett_key}&t=caps" "<caps>"
+else
+  echo "FAIL  Jackett (no API key)"
+  fail=1
+fi
+
+# The aggregate feed should answer with at least one release.  A cold indexer
+# can legitimately miss the first query, so try a few titles.
 sources=""
-missing=" tracker tracker.org Knaben"
 for query in \
   "%D0%9C%D0%B5%D0%BD%D1%82%D0%B0%D0%BB%D0%B8%D1%81%D1%82" \
   "%D0%9A%D1%83%D1%85%D0%BD%D1%8F" \
   "%D0%A8%D0%B5%D1%80%D0%BB%D0%BE%D0%BA"; do
-  part=$(curl -fsS --max-time 120 "http://127.0.0.1:8090/torznab/search/?query=$query" 2>/dev/null || true)
+  part=$(curl -fsS --max-time 120 "http://127.0.0.1:$TORRSERVER_PORT/torznab/search/?query=$query" 2>/dev/null || true)
   sources="$sources
 $part"
-  missing=""
-  for name in tracker tracker.org Knaben; do
-    grep -q "$name" <<<"$sources" || missing="$missing $name"
-  done
-  [ -z "$missing" ] && break
+  grep -q "<item>" <<<"$sources" && break
 done
 if [ -z "$sources" ]; then
   echo "FAIL  Sources  (no answer)"
   fail=1
-elif [ -n "$missing" ]; then
-  echo "FAIL  Sources  (missing:$missing)"
+elif ! grep -q "<item>" <<<"$sources"; then
+  echo "FAIL  Sources  (no releases)"
   fail=1
 else
-  echo "ok    Sources (tracker, tracker, Knaben)"
+  echo "ok    Sources (aggregate feed returns releases)"
 fi
 
-jackett_key=$(python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "jackett/config/Jackett/ServerConfig.json")))["APIKey"])' 2>/dev/null || true)
-check "Jackett"     "http://127.0.0.1:9117/api/v2.0/indexers/tracker/results/torznab/api?apikey=${jackett_key}&t=caps" "<caps>"
-
-indexer_dir=$MEDIA_ROOT/jackett/config/Jackett/Indexers
-active_indexers=$(find "$indexer_dir" -maxdepth 1 -name '*.json' | wc -l)
-missing_indexers=""
-for name in tracker tracker tracker tracker tracker tracker; do
-  [ -f "$indexer_dir/$name.json" ] || missing_indexers="$missing_indexers $name"
-done
-if [ "$active_indexers" -ge 10 ] && [ -z "$missing_indexers" ]; then
-  echo "ok    Jackett indexers ($active_indexers active)"
-else
-  echo "FAIL  Jackett indexers (active=$active_indexers, missing:$missing_indexers)"
-  fail=1
-fi
-
-# tracker needs ~64 seconds to solve Cloudflare on a cold start.  Jackett's
-# 60-second default times out before the challenge finishes; 120 seconds is
-# required.  media-tracker-warm.timer then keeps cf_clearance warm.
+# A cold indexer can take ~64 seconds to solve Cloudflare.  Jackett's 60-second
+# default times out before the challenge finishes; 120 seconds is required.
 flare_timeout=$(python3 - <<'PY' 2>/dev/null
 import json
 import os
@@ -102,13 +109,12 @@ except Exception:
     sys.exit(1)
 ok = (
     d.get("qbt") is True
-    and int(d.get("torznab_indexers") or 0) >= 10
-    and bool(d.get("knaben"))
+    and int(d.get("torznab_indexers") or 0) > 0
     and bool(d.get("jackett_public"))
 )
 sys.exit(0 if ok else 1)
 ' 2>/dev/null; then
-  echo "ok    Aggregator (Jackett + Knaben)"
+  echo "ok    Aggregator (Jackett)"
 else
   echo "FAIL  Aggregator (bad /health answer)"
   fail=1
@@ -117,15 +123,16 @@ fi
 # The local player and its hls.js are served by media-api itself.  A missing
 # player.html or hls.js silently breaks every local file, so check both.
 check "Player page" "http://127.0.0.1:$MEDIA_API_PORT/player" "Плеер"
-check "hls.js"      "http://127.0.0.1:$MEDIA_API_PORT/hls.js" "Hls"
+check "hls.js" "http://127.0.0.1:$MEDIA_API_PORT/hls.js" "Hls"
 
-# The warm timer rotates through real titles every 10 minutes, so the Cloudflare
-# cookie never goes stale enough for a user search to pay the 64-second solve.
+# The warm timer rotates through real titles every 10 minutes, so the
+# Cloudflare cookie never goes stale enough for a user search to pay the
+# cold-start solve.
 warm_state=$(python3 - <<'PY' 2>/dev/null
 import json, time
 try:
     import os
-    d = json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "api/tracker-warm.json")))
+    d = json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "api/indexer-warm.json")))
     age = int(time.time()) - int(d.get("ts") or 0)
     print(d.get("status") or "unknown", age, d.get("elapsed") or 0, d.get("query") or "")
 except Exception:
@@ -134,45 +141,65 @@ PY
 )
 read -r warm_status warm_age warm_elapsed warm_query <<<"$warm_state"
 if [ "$warm_status" = "ok" ] && [ "$warm_age" -le 1800 ]; then
-  echo "ok    tracker warm (${warm_age}s ago, ${warm_elapsed}s, ${warm_query})"
+  echo "ok    Indexer warm (${warm_age}s ago, ${warm_elapsed}s, ${warm_query})"
+elif [ "$warm_status" = "no-indexer" ]; then
+  echo "skip  Indexer warm (no configured indexer)"
 else
-  echo "FAIL  tracker warm (status=$warm_status, age=${warm_age}s)"
+  echo "FAIL  Indexer warm (status=$warm_status, age=${warm_age}s)"
   fail=1
 fi
-if systemctl is-enabled --quiet media-tracker-warm.timer && systemctl is-active --quiet media-tracker-warm.timer; then
-  echo "ok    tracker warm timer"
+if systemctl is-enabled --quiet media-indexer-warm.timer && systemctl is-active --quiet media-indexer-warm.timer; then
+  echo "ok    Indexer warm timer"
 else
-  echo "FAIL  tracker warm timer is not active"
+  echo "FAIL  Indexer warm timer is not active"
   fail=1
 fi
 
-# tracker must keep Cyrillic titles, otherwise Russian releases turn into
-# unreadable stubs and the parser cannot match them.
-strip=$(python3 - <<'PY' 2>/dev/null
-import json
-import os
-d = json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "jackett/config/Jackett/Indexers/tracker.json")))
-print(next((x.get("value") for x in d if x.get("id") == "striprussianletters"), None))
+# Some indexers transliterate Cyrillic titles unless this option is disabled.
+# Check the first configured indexer that exposes it, without naming any
+# particular indexer.
+strip=""
+for f in "$indexer_dir"/*.json; do
+  [ -f "$f" ] || continue
+  case "$f" in
+    *.bak|*.disabled) continue ;;
+  esac
+  value=$(python3 - "$f" <<'PY' 2>/dev/null
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    raise SystemExit(0)
+for item in data:
+    if isinstance(item, dict) and item.get("id") == "striprussianletters":
+        print(item.get("value"))
+        break
 PY
 )
-if [ "$strip" = "False" ]; then
-  echo "ok    tracker Cyrillic (striprussianletters=false)"
+  if [ -n "$value" ]; then
+    strip="$value"
+    break
+  fi
+done
+if [ -z "$strip" ]; then
+  echo "skip  Cyrillic option (no indexer exposes it)"
+elif [ "$strip" = "False" ]; then
+  echo "ok    Cyrillic titles (striprussianletters=false)"
 else
-  echo "FAIL  tracker Cyrillic (striprussianletters=$strip, want False)"
+  echo "FAIL  Cyrillic titles (striprussianletters=$strip, want False)"
   fail=1
 fi
 
-cyrillic=$(curl -fsS --max-time 120 "http://127.0.0.1:8090/torznab/search/?query=%D0%9C%D0%B5%D0%BD%D1%82%D0%B0%D0%BB%D0%B8%D1%81%D1%82" 2>/dev/null || true)
+cyrillic=$(curl -fsS --max-time 120 "http://127.0.0.1:$TORRSERVER_PORT/torznab/search/?query=%D0%9C%D0%B5%D0%BD%D1%82%D0%B0%D0%BB%D0%B8%D1%81%D1%82" 2>/dev/null || true)
 if grep -q "Менталист" <<<"$cyrillic"; then
-  echo "ok    tracker search (Cyrillic)"
+  echo "ok    Cyrillic search"
 else
-  echo "FAIL  tracker search (no Cyrillic titles)"
-  fail=1
+  echo "warn  Cyrillic search (no Cyrillic titles in the first answer)"
 fi
 
 # AVI releases need the GStreamer transcode flag or playback fails with
 # "unsupported container; only Matroska/WebM is supported: AVI".
-gst=$(curl -fsS --max-time 20 "http://127.0.0.1:8090/gst/settings" 2>/dev/null || true)
+gst=$(curl -fsS --max-time 20 "http://127.0.0.1:$TORRSERVER_PORT/gst/settings" 2>/dev/null || true)
 if python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d["config"].get("TranscodeAVI") else 1)' <<<"$gst" 2>/dev/null; then
   echo "ok    GStreamer (TranscodeAVI=true)"
 else
@@ -180,19 +207,21 @@ else
   fail=1
 fi
 
-check "Lampa"       "http://127.0.0.1/"
-check "Lampa setup" "http://127.0.0.1/setup.js" "jackett_key"
-check "Media API"   "http://127.0.0.1:$MEDIA_API_PORT/health" '"qbt": true'
-check "Lampa plugin" "http://127.0.0.1/plugins/modification.js" "media: helper loaded"
+check "Lampa" "http://127.0.0.1:$LAMPA_PORT/" "Lampa"
+check "Lampa setup" "http://127.0.0.1:$LAMPA_PORT/setup.js" "jackett_key"
+check "Media API" "http://127.0.0.1:$MEDIA_API_PORT/health" '"qbt": true'
+check "Lampa plugin" "http://127.0.0.1:$LAMPA_PORT/plugins/modification.js" "media: helper loaded"
 
 echo
 if [ "$fail" -ne 0 ]; then
-  echo "Some services are unhealthy. Logs: ./stack.sh logs <service>"
+  echo "Some services are unhealthy. Logs: docker compose logs <service>"
   exit 1
 fi
 
 echo "All services are up."
-echo "Lampa:      http://${LAN_HOST}/"
-echo "Jellyfin:   http://${LAN_HOST}:8096/"
-echo "Jackett:    http://${LAN_HOST}:9117/"
-echo "TorrServer: http://${LAN_HOST}:8090/"
+echo "Lampa:      http://${LAN_HOST}:${LAMPA_PORT}/"
+if [ "$JELLYFIN_ENABLED" = "1" ]; then
+  echo "Jellyfin:   http://${LAN_HOST}:${JELLYFIN_PORT}/"
+fi
+echo "Jackett:    http://${LAN_HOST}:${JACKETT_PORT}/"
+echo "TorrServer: http://${LAN_HOST}:${TORRSERVER_PORT}/"

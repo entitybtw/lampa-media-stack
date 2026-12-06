@@ -1,5 +1,5 @@
 [Unit]
-Description=Warm tracker every 10 minutes
+Description=Warm a Jackett indexer every 10 minutes
 Documentation=file:/opt/media/README.md
 
 [Timer]
@@ -7,7 +7,7 @@ OnBootSec=2min
 OnUnitActiveSec=10min
 AccuracySec=30s
 RandomizedDelaySec=20s
-Unit=media-tracker-warm.service
+Unit=media-indexer-warm.service
 
 [Install]
 WantedBy=timers.target

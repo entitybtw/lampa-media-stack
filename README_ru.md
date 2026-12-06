@@ -10,7 +10,7 @@ Jellyfin.
 * **TorrServer** раздаёт торренты и умеет транскодировать AC3/DTS через
   GStreamer.
 * **Jackett + FlareSolverr** ищут на публичных и приватных трекерах,
-  включая tracker и tracker.
+  которые вы добавите в Jackett.
 * **media-api** (этот репозиторий) — Python-сервис без сторонних
   зависимостей: собирает Torznab-результаты, отправляет загрузки в
   qBittorrent, переносит готовые файлы в медиатеку формата Jellyfin и
@@ -57,8 +57,8 @@ Jellyfin.
 * Для сериалов выбирает нужный файл внутри сезонного пака и продолжает с
   последней незаконченной серии (`Lampa.Timeline`).
 * При скачивании сезона или всего сериала остаётся на том трекере, с
-  которого открыта раздача: сессия tracker/Knaben не подменяется
-  tracker-паком только из-за больших сидов. Другой трекер используется,
+  которого открыта раздача: сессия одного индексера не подменяется
+  пачкой другого только из-за больших сидов. Другой индексер используется,
   лишь если текущий не может собрать все сезоны.
 * Автоматически включает GStreamer-транскодирование TorrServer, если оно
   доступно.
@@ -67,7 +67,10 @@ Jellyfin.
 
 * Нативная кнопка **«Скачать»** в панели плеера.
 * Защита PIN: PIN хранится только на сервере, браузер получает токен на
-  12 часов.
+  настраиваемое время (по умолчанию 12 часов, задаётся в секундах, минутах,
+  часах или днях). Неудачные попытки ограничены (по умолчанию 3), после лимита
+  клиент блокируется на настраиваемое время (по умолчанию 5 часов). В
+  диалоге PIN на Lampa desktop можно вводить с физической клавиатуры.
 * Режимы скачивания:
   * `movie` — один фильм;
   * `episode` — только текущая серия, даже из сезонного пака;
@@ -199,7 +202,7 @@ Jellyfin.
 
 * В TorrServer прописан **один** Torznab-адрес:
   `http://YOUR_LAN_IP:8099/torznab/api`.
-* media-api параллельно опрашивает все включённые индексы Jackett и Knaben,
+* media-api параллельно опрашивает все включённые индексы Jackett и (опционально) публичный мета-поиск,
   затем объединяет результаты.
 * qBittorrent качает в `content/.incoming`; media-api переносит готовые
   файлы в `content/movies` или `content/series`.
@@ -229,13 +232,13 @@ Jellyfin.
 | TorrServer | 8090 | да | Потоковая раздача / транскодирование |
 | qBittorrent | 8080 | да | Клиент загрузок |
 | Jackett | 9117 | да | Torznab-индексы |
-| FlareSolverr | 8191 | для tracker/tracker | Решение Cloudflare |
+| FlareSolverr | 8191 | для индексов с Cloudflare | Решение Cloudflare |
 | Jellyfin | 8096 | опционально | Медиасервер / метаданные |
 
 ### Трекеры и аккаунты
 
-* Индексы Jackett, которые вам разрешено использовать. tracker и tracker
-  Club требуют аккаунты и FlareSolverr.
+* Индексы Jackett, которые вам разрешено использовать. Некоторые из них
+  требуют аккаунты и FlareSolverr.
 * API-ключ Jackett (Jackett → Settings → API Key).
 * Логин и пароль qBittorrent WebUI.
 * Числовой PIN для скачивания, который вы выбираете сами.
@@ -251,7 +254,7 @@ Jellyfin.
 ├── modification.js               # плагин Lampa
 ├── setup.js                      # настройки Lampa (замените заглушки)
 ├── prepare-lampa.py              # генерирует setup.js из env/конфига Jackett
-├── warm_tracker.py             # поддерживает Cloudflare-сессию tracker
+├── warm_indexer.py               # поддерживает Cloudflare-сессию индексера
 ├── health.sh                     # полная проверка стека
 ├── docker-compose.example.yml    # пример Docker-стека
 ├── compose.env.example           # переменные для docker compose
@@ -259,8 +262,8 @@ Jellyfin.
 │   ├── Dockerfile                # Debian + GStreamer + TorrServer
 │   └── docker-entrypoint.sh
 ├── media-api.service             # systemd-юнит media-api
-├── media-tracker-warm.service  # systemd-юнит прогрева
-├── media-tracker-warm.timer
+├── media-indexer-warm.service    # systemd-юнит прогрева
+├── media-indexer-warm.timer
 ├── .env.example
 ├── secrets.example.json
 ├── LICENSE
@@ -271,6 +274,67 @@ Jellyfin.
 ---
 
 ## Установка
+
+### Установщик одной командой (рекомендуется)
+
+В репозитории есть `install.sh` — интерактивный установщик. Сначала он
+спрашивает язык (русский или английский), а затем проводит по всей
+настройке стека. В нём нет названий индексов и доменов трекеров: он читает
+индексы, уже добавленные в Jackett, и позволяет выбрать нужные.
+
+```bash
+curl -fsSL https://git.entitybtw.ru/entitybtw/lampa-media-stack/raw/main/install.sh | sudo sh
+```
+
+Либо клонируйте репозиторий и запустите установщик локально:
+
+```bash
+git clone https://git.entitybtw.ru/entitybtw/lampa-media-stack.git
+cd lampa-media-stack
+sudo sh install.sh
+```
+
+Установщик предлагает три режима:
+
+1. **Установка с нуля** — создаёт дерево каталогов, скачивает Lampa и сборку
+   TorrServer с GStreamer, записывает `.env`, конфигурацию qBittorrent и
+   окружение media-api, запускает Docker-стек, находит индексы Jackett и
+   выполняет проверку здоровья.
+2. **Настройка уже установленного экземпляра** — читает текущие порты,
+   папки медиатеки, учётные данные и настройки gateway, затем предлагает
+   полную настройку, режим **Advanced** (меню шагов: порты, папки,
+   qBittorrent, PIN, защита PIN, срок сессии, метапоиск, gateway, индексы)
+   или «применить без изменений», и перезапускает сервисы.
+3. **Изменить только настройки** — открывает то же меню шагов Advanced и
+   применяет изменения без переустановки файлов и пересборки образов.
+   Используйте его, чтобы сменить PIN, политику или срок сессии PIN, пути к
+   медиатеке, порты, gateway или список индексов.
+
+Опросник спрашивает:
+
+* корень установки и LAN-адрес хоста;
+* свои порты для Lampa, media-api, TorrServer, Jackett, qBittorrent,
+  FlareSolverr и (опционально) Jellyfin;
+* папки медиатеки;
+* логин/пароль qBittorrent (если пароль не ввести, он будет сгенерирован);
+* числовой PIN для скачивания, политику его защиты (лимит попыток и
+  длительность блокировки) и срок жизни сессии PIN (секунды, минуты, часы
+  или дни);
+* необязательный URL публичного метапоиска (пусто = выключить);
+* необязательный gateway/прокси для отдельных индексов (HTTP, SOCKS4 или
+  SOCKS5): выберите локальный адрес интерфейса + порт прокси/VPN-клиента или
+  введите удалённый `host:port`, затем укажите все индексы или только
+  выбранные; маршрутизация tracker-трафика TorrServer и запросов media-api
+  спрашивается отдельно;
+* какие индексы Jackett использовать.
+
+В конце установщик печатает сводку с готовым адресом Lampa и статусом
+каждого сервиса (Lampa, media-api, Jackett, TorrServer, qBittorrent,
+Jellyfin).  Всё, что он записывает, остаётся на сервере: `.env`,
+`secrets/secrets.json`, `/etc/default/media-api` и сгенерированный
+`setup.js`. Эти файлы не должны попадать в репозиторий.
+
+### Ручная установка
 
 Примеры используют `/opt/media` как корень установки и `YOUR_LAN_IP` как
 адрес хоста. Замените оба значения на свои.
@@ -289,10 +353,10 @@ sudo chown -R 1000:1000 /opt/media/content /opt/media/jackett /opt/media/qbittor
 
 ```bash
 sudo cp media_api.py player.html /opt/media/api/
-sudo cp warm_tracker.py health.sh prepare-lampa.py /opt/media/scripts/
+sudo cp warm_indexer.py health.sh prepare-lampa.py /opt/media/scripts/
 sudo cp modification.js /opt/media/lampa/html/plugins/
 sudo cp setup.js /opt/media/lampa/html/
-sudo cp media-api.service media-tracker-warm.service media-tracker-warm.timer /etc/systemd/system/
+sudo cp media-api.service media-indexer-warm.service media-indexer-warm.timer /etc/systemd/system/
 ```
 
 > `setup.js` кладётся в корень веб-сервера Lampa
@@ -373,15 +437,47 @@ sudoedit /opt/media/secrets/secrets.json
 ```json
 {
   "download_pin": "1234",
+  "pin_max_attempts": 3,
+  "pin_lockout_seconds": 18000,
+  "pin_session_seconds": 43200,
   "qbittorrent_user": "admin",
   "qbittorrent_password": "CHANGE_ME"
 }
 ```
 
 * `download_pin` — только цифры, используется плагином Lampa.
+* `pin_max_attempts` — число неудачных попыток до блокировки; `0` отключает
+  ограничение.
+* `pin_lockout_seconds` — длительность блокировки в секундах; `0` отключает
+  её.
+* `pin_session_seconds` — сколько действует выданный токен, в секундах
+  (по умолчанию `43200`, то есть 12 часов). В установщике значение можно
+  задать в секундах, минутах, часах или днях.
 * `qbittorrent_user` / `qbittorrent_password` — учётная запись qBittorrent.
-* Учётные данные tracker, если нужны, настраиваются **в Jackett**, а не
+* Учётные данные индексов, если нужны, настраиваются **в Jackett**, а не
   здесь.
+
+### Маршрутизация gateway
+
+Jackett умеет только один глобальный прокси.  Когда gateway включён,
+установщик направляет Jackett на локальный сервис `gateway-proxy`
+(`gateway-proxy:8123`).  Диспетчер отправляет через upstream только хосты
+выбранных индексов, остальное соединяет напрямую.  Внутренние сервисы
+compose всегда идут мимо upstream.
+
+Реальный upstream хранится в `secrets/gateway.env` (в gitignore, права 600):
+
+```bash
+GATEWAY_LISTEN=0.0.0.0:8123
+GATEWAY_MODE=selected
+GATEWAY_HOSTS=example.org,example.net
+GATEWAY_UPSTREAM=socks5://user:password@192.0.2.10:1080
+```
+
+* `GATEWAY_MODE=selected` — через upstream идут только `GATEWAY_HOSTS`.
+* `GATEWAY_MODE=all` — через upstream идут все запросы Jackett.
+* Loopback-адрес upstream заменяется на LAN-адрес хоста: контейнер не видит
+  `127.0.0.1` хоста.
 
 ### 5. Окружение media-api
 
@@ -424,10 +520,10 @@ curl -s http://127.0.0.1:8099/health | python3 -m json.tool
 ### 6. Jackett
 
 1. Откройте `http://YOUR_LAN_IP:9117/`.
-2. Добавьте нужные индексы (tracker, tracker, tracker и т.д.).
+2. Добавьте нужные индексы в Jackett.
 3. Укажите URL FlareSolverr: `http://YOUR_LAN_IP:8191` (или
    `http://flaresolverr:8191` внутри Docker-сети).
-4. Для tracker:
+4. Для индексов, которые требуют Cloudflare:
    * поднимите **FlareSolverr Max Timeout** до `120000` мс (холодный старт
      Cloudflare занимает ~64 с);
    * отключите **Strip Russian Letters** (`striprussianletters = false`),
@@ -472,17 +568,17 @@ IP-адреса.
 
 Перезагрузите Lampa и откройте `http://YOUR_LAN_IP/`.
 
-### 8. Таймер прогрева tracker (рекомендуется)
+### 8. Таймер прогрева индексера (рекомендуется)
 
-Cloudflare-челлендж tracker на холодном старте занимает ~64 секунды.
+Cloudflare-челлендж на холодном старте может занимать ~64 секунды.
 Таймер каждые 10 минут отправляет реальный запрос, чтобы сессия оставалась
 тёплой.
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable --now media-tracker-warm.timer
-systemctl list-timers media-tracker-warm.timer
-cat /opt/media/api/tracker-warm.json
+sudo systemctl enable --now media-indexer-warm.timer
+systemctl list-timers media-indexer-warm.timer
+cat /opt/media/api/indexer-warm.json
 ```
 
 ### 9. Jellyfin (опционально)
@@ -525,8 +621,11 @@ cat /opt/media/api/tracker-warm.json
 | `TORZNAB_TIMEOUT` | `9` | Таймаут одного индекса, секунды |
 | `TORZNAB_WORKERS` | `6` | Параллельные воркеры |
 | `INDEXER_CACHE_TTL` | `180` | Кэш результатов индекса, секунды |
-| `KNABEN_BASE` | `https://knaben.org` | База метапоиска Knaben |
-| `KNABEN_TIMEOUT` | `5` | Таймаут Knaben, секунды |
+| `INDEXER_ALLOWLIST` | пусто (все) | Список id индексов Jackett через запятую |
+| `INDEXER_PRIORITY` | пусто | Те же id в порядке приоритета запросов |
+| `INDEXER_TIMEOUTS` | пусто | Таймауты по индексам, например `id1=4,id2=6` |
+| `META_SEARCH_BASE` | пусто | URL публичного метапоиска (пусто = выключен) |
+| `META_SEARCH_TIMEOUT` | `5` | Таймаут метапоиска, секунды |
 | `MEDIA_TRANSCODE_DIR` | `/opt/media/cache/transcode` | Кэш HLS-заданий |
 | `MEDIA_TRANSCODE_WIDTH` | `1280` | Ширина encode-режима |
 | `MEDIA_TRANSCODE_CRF` | `24` | CRF encode-режима |
@@ -546,13 +645,16 @@ cat /opt/media/api/tracker-warm.json
 
 Дополнительные параметры есть в `media_api.py`
 (`INDEXER_FAIL_COOLDOWN`, `INDEXER_FAIL_THRESHOLD`, `TORZNAB_CACHE_TTL`,
-`KNABEN_CACHE_TTL`).
+`META_SEARCH_CACHE_TTL`).
 
 ### `/opt/media/secrets/secrets.json`
 
 ```json
 {
   "download_pin": "1234",
+  "pin_max_attempts": 3,
+  "pin_lockout_seconds": 18000,
+  "pin_session_seconds": 43200,
   "qbittorrent_user": "admin",
   "qbittorrent_password": "CHANGE_ME"
 }
@@ -920,8 +1022,8 @@ GStreamer. Локальный HLS-транскодер в `media-api` не за�
 ### Нет результатов поиска
 
 * Откройте Jackett и выполните тот же запрос там.
-* tracker/tracker: проверьте FlareSolverr и таймаут 120000 мс.
-* Кириллица tracker: `striprussianletters = false`.
+* Индексы с Cloudflare: проверьте FlareSolverr и таймаут 120000 мс.
+* Кириллица: `striprussianletters = false`.
 * Посмотрите `indexer_failures` в `/health`.
 * Проверьте агрегатор напрямую:
   `curl -s --get --data-urlencode 'q=Matrix' http://127.0.0.1:8099/torznab/api`.
@@ -967,9 +1069,9 @@ GStreamer. Локальный HLS-транскодер в `media-api` не за�
 * Целевые имена конфликтуют. API не перезаписывает файлы. Переименуйте или
   удалите конфликтующий файл.
 
-### Холодный старт tracker долгий
+### Холодный старт индексера долгий
 
-* Включите `media-tracker-warm.timer`; первый поиск после долгого простоя
+* Включите `media-indexer-warm.timer`; первый поиск после долгого простоя
   всё равно может занять ~64 секунды.
 
 ### Lampa показывает старые настройки
@@ -993,7 +1095,8 @@ GStreamer. Локальный HLS-транскодер в `media-api` не за�
 * API-ключ Jackett — это учётные данные. Он лежит в
   `ServerConfig.json` Jackett и в `setup.js` (браузер должен обращаться к
   Jackett). Не публикуйте свой реальный `setup.js`.
-* Токены — случайные 32-байтные URL-safe строки, действуют 12 часов,
+* Токены — случайные 32-байтные URL-safe строки, действуют настраиваемое
+  время (по умолчанию 12 часов),
   хранятся в SQLite. `/auth` ограничивает число неудачных попыток с IP.
 * `/stream` требует токен. Не открывайте порт `8099` в интернет без
   обратного прокси и TLS.

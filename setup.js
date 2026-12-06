@@ -11,7 +11,8 @@
   "torrserver_use_link": "one",
   "torrserver_search_type": "both",
   "torrserver_auth": "false",
-  "torrserver_gts": "true"
+  "torrserver_gts": "true",
+  "media_api_port": "8099"
 };
   try {
     for (var key in defaults) {

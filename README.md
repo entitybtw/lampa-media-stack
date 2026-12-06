@@ -8,8 +8,8 @@ The stack is deliberately small:
 
 * **TorrServer** streams torrents and can transcode AC3/DTS audio with
   GStreamer.
-* **Jackett + FlareSolverr** search public and private trackers, including
-  tracker and tracker.
+* **Jackett + FlareSolverr** search whatever public and private indexers you
+  add to Jackett.
 * **media-api** (this repository) is a dependency-free Python service that
   aggregates Torznab results, sends downloads to qBittorrent, moves finished
   files into a Jellyfin-compatible library, and serves the library over HTTP.
@@ -58,7 +58,10 @@ The stack is deliberately small:
 
 * Native **Download** button in the player panel.
 * PIN-protected: the PIN lives only on the server; the browser receives a
-  12-hour token.
+  token whose lifetime is configurable in seconds, minutes, hours or days
+  (default: 12 hours). Failed attempts are limited (default: 3) and the client
+  is locked out for a configurable cooldown (default: 5 hours). The PIN dialog
+  accepts a physical keyboard on Lampa desktop.
 * Download scopes:
   * `movie` — one movie;
   * `episode` — the current episode only, even from a season pack;
@@ -69,9 +72,9 @@ The stack is deliberately small:
 * qBittorrent file priorities are used so an episode/season download does not
   pull the entire pack.
 * Whole-series and season downloads stay on the tracker the user opened the
-  release from: a tracker/Knaben session is not silently replaced by a
-  tracker pack just because it has more seeders. Another tracker is used
-  only when the current one cannot cover every season.
+  release from: a session opened on one indexer is not silently replaced by a
+  release from another just because it has more seeders. Another indexer is
+  used only when the current one cannot cover every season.
 
 ### Library
 
@@ -190,8 +193,9 @@ The stack is deliberately small:
 
 * TorrServer is configured with **one** Torznab URL:
   `http://YOUR_LAN_IP:8099/torznab/api`.
-* media-api fans the query out to all enabled Jackett indexers in parallel
-  and also queries Knaben, then merges the results.
+* media-api fans the query out to the selected Jackett indexers in parallel
+  and, when configured, to an optional public meta-search, then merges the
+  results.
 * qBittorrent downloads into `content/.incoming`; media-api moves finished
   files into `content/movies` or `content/series`.
 * Lampa talks to TorrServer for playback and to media-api for downloads,
@@ -220,13 +224,13 @@ The stack is deliberately small:
 | TorrServer | 8090 | yes | Torrent streaming / transcoding |
 | qBittorrent | 8080 | yes | Download client |
 | Jackett | 9117 | yes | Torznab indexers |
-| FlareSolverr | 8191 | for tracker/tracker | Cloudflare solver |
+| FlareSolverr | 8191 | for indexers behind Cloudflare | Cloudflare solver |
 | Jellyfin | 8096 | optional | Media server / metadata |
 
 ### Trackers and accounts
 
-* Jackett indexers you are allowed to use. tracker and tracker need
-  accounts and FlareSolverr.
+* Jackett indexers you choose to use. Some of them need accounts and
+  FlareSolverr.
 * A Jackett API key (found in Jackett → Settings → API Key).
 * A qBittorrent WebUI username/password.
 * A numeric download PIN chosen by you.
@@ -242,7 +246,7 @@ The stack is deliberately small:
 ├── modification.js               # Lampa plugin
 ├── setup.js                      # Lampa defaults (edit placeholders)
 ├── prepare-lampa.py              # generates setup.js from env/Jackett config
-├── warm_tracker.py             # keeps tracker Cloudflare clearance warm
+├── warm_indexer.py               # keeps a Jackett indexer's clearance warm
 ├── health.sh                     # end-to-end health check
 ├── docker-compose.example.yml    # Docker stack example
 ├── compose.env.example           # variables for docker compose
@@ -250,8 +254,8 @@ The stack is deliberately small:
 │   ├── Dockerfile                # Debian + GStreamer + TorrServer
 │   └── docker-entrypoint.sh
 ├── media-api.service             # systemd unit for media-api
-├── media-tracker-warm.service  # systemd unit for the warm script
-├── media-tracker-warm.timer
+├── media-indexer-warm.service    # systemd unit for the warm script
+├── media-indexer-warm.timer
 ├── .env.example
 ├── secrets.example.json
 ├── LICENSE
@@ -262,6 +266,65 @@ The stack is deliberately small:
 ---
 
 ## Installation
+
+### One-command installer (recommended)
+
+The repository ships `install.sh`, an interactive installer that asks for the
+language (Russian or English) and then walks through the whole stack. It
+contains no indexer names or tracker domains: it reads the indexers that are
+already configured in Jackett and lets you pick which ones to use.
+
+```bash
+curl -fsSL https://git.entitybtw.ru/entitybtw/lampa-media-stack/raw/main/install.sh | sudo sh
+```
+
+Or clone the repository and run it locally:
+
+```bash
+git clone https://git.entitybtw.ru/entitybtw/lampa-media-stack.git
+cd lampa-media-stack
+sudo sh install.sh
+```
+
+The installer offers three modes:
+
+1. **Fresh install** — creates the directory tree, downloads Lampa and a
+   GStreamer-enabled TorrServer build, writes `.env`, the qBittorrent
+   configuration and the media-api environment, starts the Docker stack,
+   detects the Jackett indexers, and runs the health check.
+2. **Configure an existing instance** — reads the current ports, media
+   directories, credentials and gateway settings, then offers full
+   configuration, an **Advanced** step menu (ports, directories, qBittorrent,
+   PIN, PIN protection, PIN session, meta-search, gateway, indexers) or
+   "apply without changes", and restarts the services.
+3. **Change settings only** — opens the same Advanced step menu and applies
+   the changes without reinstalling files or rebuilding images.  Use it to
+   change the PIN, PIN policy or session lifetime, media paths, ports, the
+   gateway or the indexer list.
+
+The questionnaire asks for:
+
+* the installation root and the host LAN address;
+* custom ports for Lampa, media-api, TorrServer, Jackett, qBittorrent,
+  FlareSolverr and (optionally) Jellyfin;
+* the media directories;
+* a qBittorrent username/password (a password is generated when left empty);
+* a numeric download PIN, its protection policy (attempt limit and lockout
+  duration) and the PIN session lifetime (seconds, minutes, hours or days);
+* an optional public meta-search URL (leave empty to disable it);
+* an optional per-indexer gateway/proxy (HTTP, SOCKS4 or SOCKS5) for Jackett:
+  pick a local interface address + proxy/VPN port, or enter a remote
+  `host:port`, then choose all indexers or only some of them; optional routing
+  for TorrServer tracker traffic and media-api requests is asked separately;
+* which of the Jackett indexers this installation should use.
+
+At the end the installer prints a summary with the ready-to-open Lampa URL
+and the status of every service (Lampa, media-api, Jackett, TorrServer,
+qBittorrent, Jellyfin).  Everything it writes stays on the server: `.env`,
+`secrets/secrets.json`, `/etc/default/media-api` and the generated `setup.js`.
+None of those files belong in the repository.
+
+### Manual installation
 
 The examples below use `/opt/media` as the installation root and
 `YOUR_LAN_IP` as the host address. Replace both with your values.
@@ -280,10 +343,10 @@ Copy the repository files into `/opt/media`:
 
 ```bash
 sudo cp media_api.py player.html /opt/media/api/
-sudo cp warm_tracker.py health.sh prepare-lampa.py /opt/media/scripts/
+sudo cp warm_indexer.py health.sh prepare-lampa.py /opt/media/scripts/
 sudo cp modification.js /opt/media/lampa/html/plugins/
 sudo cp setup.js /opt/media/lampa/html/
-sudo cp media-api.service media-tracker-warm.service media-tracker-warm.timer /etc/systemd/system/
+sudo cp media-api.service media-indexer-warm.service media-indexer-warm.timer /etc/systemd/system/
 ```
 
 > `setup.js` belongs in the Lampa web root (`/opt/media/lampa/html/setup.js`),
@@ -364,15 +427,46 @@ sudoedit /opt/media/secrets/secrets.json
 ```json
 {
   "download_pin": "1234",
+  "pin_max_attempts": 3,
+  "pin_lockout_seconds": 18000,
+  "pin_session_seconds": 43200,
   "qbittorrent_user": "admin",
   "qbittorrent_password": "CHANGE_ME"
 }
 ```
 
 * `download_pin` — digits only, used by the Lampa plugin.
+* `pin_max_attempts` — failed PIN attempts before a lockout; `0` disables
+  limiting.
+* `pin_lockout_seconds` — lockout duration in seconds; `0` disables it.
+* `pin_session_seconds` — how long an issued token stays valid, in seconds
+  (default `43200`, i.e. 12 hours). The installer lets you enter the value in
+  seconds, minutes, hours or days.
 * `qbittorrent_user` / `qbittorrent_password` — qBittorrent WebUI account.
-* tracker credentials, if needed, are configured **inside Jackett**, not in
+* Indexer credentials, if needed, are configured **inside Jackett**, not in
   this file.
+
+### Gateway routing
+
+Jackett supports only one global proxy.  When the gateway is enabled the
+installer points Jackett at the bundled `gateway-proxy` service
+(`gateway-proxy:8123`).  The dispatcher sends only the hosts of the selected
+indexers through the upstream proxy and connects everything else directly.
+Internal compose services always bypass the upstream.
+
+The real upstream lives in `secrets/gateway.env` (gitignored, mode 600):
+
+```bash
+GATEWAY_LISTEN=0.0.0.0:8123
+GATEWAY_MODE=selected
+GATEWAY_HOSTS=example.org,example.net
+GATEWAY_UPSTREAM=socks5://user:password@192.0.2.10:1080
+```
+
+* `GATEWAY_MODE=selected` — only `GATEWAY_HOSTS` use the upstream.
+* `GATEWAY_MODE=all` — every Jackett request uses the upstream.
+* A loopback upstream address is rewritten to the host LAN address, because a
+  container cannot reach the host's `127.0.0.1`.
 
 ### 5. media-api environment
 
@@ -435,10 +529,10 @@ Expected: `"ok": true`, `"qbt": true`, a non-zero `torznab_indexers` and your
 ### 6. Jackett
 
 1. Open `http://YOUR_LAN_IP:9117/`.
-2. Add the indexers you need (tracker, tracker, tracker, etc.).
+2. Add the indexers you need.
 3. Set the FlareSolverr URL to `http://YOUR_LAN_IP:8191` (or
    `http://flaresolverr:8191` from inside the Docker network).
-4. For tracker:
+4. For indexers behind Cloudflare:
    * raise **FlareSolverr Max Timeout** to `120000` ms (Cloudflare can take
      ~64 s on a cold start);
    * disable **Strip Russian Letters** (`striprussianletters = false`),
@@ -483,17 +577,16 @@ IP address.
 
 Restart/reload Lampa and open `http://YOUR_LAN_IP/`.
 
-### 8. tracker warm timer (optional but recommended)
+### 8. Indexer warm timer (optional but recommended)
 
-tracker’s Cloudflare challenge can take ~64 seconds on a cold start. The
-timer sends a rotating real query every 10 minutes so the clearance stays
-warm.
+A Cloudflare challenge can take ~64 seconds on a cold start. The timer sends
+a rotating real query every 10 minutes so the clearance stays warm.
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable --now media-tracker-warm.timer
-systemctl list-timers media-tracker-warm.timer
-cat /opt/media/api/tracker-warm.json
+sudo systemctl enable --now media-indexer-warm.timer
+systemctl list-timers media-indexer-warm.timer
+cat /opt/media/api/indexer-warm.json
 ```
 
 ### 9. Jellyfin (optional)
@@ -536,18 +629,24 @@ file. The plugin’s Library screen and direct playback do not depend on it.
 | `TORZNAB_TIMEOUT` | `9` | Per-indexer timeout, seconds |
 | `TORZNAB_WORKERS` | `6` | Parallel indexer workers |
 | `INDEXER_CACHE_TTL` | `180` | Per-indexer result cache, seconds |
-| `KNABEN_BASE` | `https://knaben.org` | Knaben meta-search base |
-| `KNABEN_TIMEOUT` | `5` | Knaben timeout, seconds |
+| `INDEXER_ALLOWLIST` | empty (all) | Comma-separated Jackett indexer ids to use |
+| `INDEXER_PRIORITY` | empty | Same ids, in query priority order |
+| `INDEXER_TIMEOUTS` | empty | Per-indexer timeouts, e.g. `id1=4,id2=6` |
+| `META_SEARCH_BASE` | empty | Optional public meta-search URL (empty = off) |
+| `META_SEARCH_TIMEOUT` | `5` | Meta-search timeout, seconds |
 
 Additional tuning variables exist in `media_api.py`
 (`INDEXER_FAIL_COOLDOWN`, `INDEXER_FAIL_THRESHOLD`, `TORZNAB_CACHE_TTL`,
-`KNABEN_CACHE_TTL`).
+`META_SEARCH_CACHE_TTL`).
 
 ### `/opt/media/secrets/secrets.json`
 
 ```json
 {
   "download_pin": "1234",
+  "pin_max_attempts": 3,
+  "pin_lockout_seconds": 18000,
+  "pin_session_seconds": 43200,
   "qbittorrent_user": "admin",
   "qbittorrent_password": "CHANGE_ME"
 }
@@ -906,8 +1005,8 @@ of TorrServer and works without it.
 ### No search results
 
 * Open Jackett and run the same query there.
-* tracker/tracker: check FlareSolverr and the 120000 ms timeout.
-* tracker Cyrillic: set `striprussianletters = false`.
+* Indexers behind Cloudflare: check FlareSolverr and the 120000 ms timeout.
+* Cyrillic titles: set `striprussianletters = false`.
 * Check `indexer_failures` in `/health`.
 * Try the aggregate endpoint directly:
   `curl -s --get --data-urlencode 'q=Matrix' http://127.0.0.1:8099/torznab/api`.
@@ -953,9 +1052,9 @@ of TorrServer and works without it.
 * The target names collide. The API refuses to overwrite. Rename or remove
   the conflicting file first.
 
-### tracker cold start is slow
+### An indexer's cold start is slow
 
-* Enable `media-tracker-warm.timer`; the first search after a long idle may
+* Enable `media-indexer-warm.timer`; the first search after a long idle may
   still take ~64 seconds.
 
 ### Lampa shows old settings
@@ -978,7 +1077,8 @@ of TorrServer and works without it.
 * The Jackett API key is a credential. It lives in Jackett’s
   `ServerConfig.json` and in `setup.js` (because the browser must query
   Jackett). Do not publish your real `setup.js`.
-* Tokens are random 32-byte URL-safe strings, valid for 12 hours, stored in
+* Tokens are random 32-byte URL-safe strings, valid for a configurable time
+  (default 12 hours), stored in
   SQLite. `/auth` rate-limits failed attempts per IP.
 * `/stream` requires a token. Do not expose port `8099` to the internet
   without a reverse proxy and TLS.

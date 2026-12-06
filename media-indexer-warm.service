@@ -1,5 +1,5 @@
 [Unit]
-Description=Keep tracker Cloudflare clearance warm
+Description=Keep a Jackett indexer's Cloudflare clearance warm
 Documentation=file:/opt/media/README.md
 Wants=network-online.target
 After=network-online.target docker.service
@@ -7,7 +7,7 @@ After=network-online.target docker.service
 [Service]
 Type=oneshot
 EnvironmentFile=-/etc/default/media-api
-ExecStart=/usr/bin/python3 /opt/media/scripts/warm_tracker.py
+ExecStart=/usr/bin/python3 /opt/media/scripts/warm_indexer.py
 TimeoutStartSec=180
 Nice=10
 IOSchedulingClass=idle

@@ -37,14 +37,16 @@ from pathlib import Path
 BASE = Path(os.environ.get("MEDIA_ROOT", "/opt/media"))
 SECRETS = BASE / "secrets" / "secrets.json"
 DB_PATH = BASE / "api" / "jobs.db"
-INCOMING = BASE / "content" / ".incoming"
-MOVIES = BASE / "content" / "movies"
-SERIES = BASE / "content" / "series"
+INCOMING = Path(os.environ.get("INCOMING_DIR", BASE / "content" / ".incoming"))
+MOVIES = Path(os.environ.get("MOVIES_DIR", BASE / "content" / "movies"))
+SERIES = Path(os.environ.get("SERIES_DIR", BASE / "content" / "series"))
+MUSIC = Path(os.environ.get("MUSIC_DIR", BASE / "content" / "music"))
 QBT_BASE = os.environ.get("QBT_BASE", "http://127.0.0.1:8080").rstrip("/")
 TORRSERVER_BASE = os.environ.get("TORRSERVER_BASE", "http://127.0.0.1:8090").rstrip("/")
 LISTEN_HOST = "0.0.0.0"
 LISTEN_PORT = int(os.environ.get("MEDIA_API_PORT", "8099"))
 TOKEN_TTL = 12 * 3600
+PIN_SESSION_DEFAULT = TOKEN_TTL
 MAX_BODY = 512 * 1024
 
 # Jackett torznab aggregation.  TorrServer queries its TorznabUrls one after
@@ -103,23 +105,31 @@ TORZNAB_ITEM_RE = re.compile(r"<item\b.*?</item>", re.S | re.I)
 _torznab_cache = {}
 _torznab_lock = threading.Lock()
 
-# Query the Russian trackers first: they are the ones the user actually wants
-# for voiceover, and they are also the ones that need FlareSolverr clearance.
-# A small worker pool keeps all indexers from stampeding FlareSolverr at once.
-INDEXER_PRIORITY = [
-    "tracker", "tracker", "tracker", "tracker", "tracker",
-    "tracker", "animetosho-xyz", "magnetcat", "tracker", "tracker",
-    "tracker", "tracker", "tracker",
-]
+# Indexer selection and ordering come from the installer or the environment.
+# The project does not hardcode tracker names or domains: Jackett's Indexers
+# directory is the source of truth for what is configured.
+def _env_list(name):
+    return [
+        part.strip()
+        for part in (os.environ.get(name) or "").split(",")
+        if part.strip()
+    ]
+
+
+INDEXER_ALLOWLIST = set(_env_list("INDEXER_ALLOWLIST"))
+INDEXER_PRIORITY = _env_list("INDEXER_PRIORITY")
 TORZNAB_WORKERS = int(os.environ.get("TORZNAB_WORKERS", "6"))
-# Some trackers are useful but chronically slow.  Give them a shorter budget
-# so they cannot hold the whole aggregate feed until the global deadline.
-INDEXER_TIMEOUTS = {
-    "animetosho-xyz": 4.0,
-    "tracker": 4.0,
-    "tracker": 6.0,
-    "tracker": 6.0,
-}
+TORZNAB_EARLY_INDEXERS = int(os.environ.get("TORZNAB_EARLY_INDEXERS", "3"))
+
+# Optional per-indexer timeouts, e.g. INDEXER_TIMEOUTS=id1=4,id2=6.
+INDEXER_TIMEOUTS = {}
+for _item in _env_list("INDEXER_TIMEOUTS"):
+    if "=" in _item:
+        _key, _value = _item.split("=", 1)
+        try:
+            INDEXER_TIMEOUTS[_key.strip()] = float(_value)
+        except ValueError:
+            pass
 
 
 def _indexer_timeout(name):
@@ -127,8 +137,8 @@ def _indexer_timeout(name):
 
 # Per-indexer result cache and circuit breaker.  Lampa issues several query
 # variants (Russian title, original title, title+year, ...).  Without a cache
-# every variant re-hits every tracker; with it the second and third searches
-# are instant and slow trackers are not hammered.  Indexers that keep failing
+# every variant re-hits every indexer; with it the second and third searches
+# are instant and slow indexers are not hammered.  Indexers that keep failing
 # are skipped for a while instead of costing a worker on every request.
 INDEXER_CACHE_TTL = float(os.environ.get("INDEXER_CACHE_TTL", "180"))
 INDEXER_FAIL_COOLDOWN = float(os.environ.get("INDEXER_FAIL_COOLDOWN", "300"))
@@ -137,15 +147,15 @@ _indexer_cache = {}
 _indexer_failures = {}
 _indexer_lock = threading.Lock()
 
-# Knaben is a public torrent meta-search that indexes many popular trackers
-# (tracker, tracker, tracker mirrors, ...).  It answers fast and needs no account, so
-# it fills the gaps when a release is missing from the configured indexers.
-KNABEN_BASE = os.environ.get("KNABEN_BASE", "https://knaben.org").rstrip("/")
-KNABEN_TIMEOUT = float(os.environ.get("KNABEN_TIMEOUT", "5"))
-KNABEN_CACHE_TTL = float(os.environ.get("KNABEN_CACHE_TTL", "300"))
-KNABEN_ROW_RE = re.compile(r'<tr class="text-nowrap border-start".*?</tr>', re.S | re.I)
-_knaben_cache = {}
-_knaben_lock = threading.Lock()
+# Optional public meta-search.  It is disabled unless META_SEARCH_BASE is set;
+# the installer asks the user for the URL instead of hardcoding one.
+META_SEARCH_BASE = (os.environ.get("META_SEARCH_BASE") or "").rstrip("/")
+META_SEARCH_NAME = os.environ.get("META_SEARCH_NAME", "Meta")
+META_SEARCH_TIMEOUT = float(os.environ.get("META_SEARCH_TIMEOUT", "5"))
+META_SEARCH_CACHE_TTL = float(os.environ.get("META_SEARCH_CACHE_TTL", "300"))
+META_SEARCH_ROW_RE = re.compile(r'<tr class="text-nowrap border-start".*?</tr>', re.S | re.I)
+_meta_cache = {}
+_meta_lock = threading.Lock()
 
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".m2ts", ".wmv", ".webm", ".mpg", ".mpeg", ".flv"}
 SUB_EXT = {".srt", ".ass", ".ssa", ".vtt", ".sub"}
@@ -168,8 +178,10 @@ log = logging.getLogger("media-api")
 
 _db_lock = threading.Lock()
 _auth_lock = threading.Lock()
-_login_attempts = {}
+_pin_failures = {}
 _organize_lock = threading.Lock()
+
+PIN_LOCKOUT_DEFAULT = 5 * 3600
 
 
 # --------------------------------------------------------------------------
@@ -179,6 +191,25 @@ _organize_lock = threading.Lock()
 def load_settings():
     with open(SECRETS, "r", encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def _setting_int(settings, name, default, minimum=0):
+    try:
+        value = int(settings.get(name, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, value)
+
+
+def pin_session_ttl(settings):
+    """Lifetime of a PIN session token, in seconds.
+
+    ``pin_session_seconds`` is written by the installer and may be set to
+    minutes, hours or days there.  A missing or non-positive value keeps the
+    historical 12-hour default.
+    """
+    ttl = _setting_int(settings, "pin_session_seconds", PIN_SESSION_DEFAULT)
+    return ttl if ttl > 0 else PIN_SESSION_DEFAULT
 
 
 def db():
@@ -229,7 +260,11 @@ def init_db():
 
 def issue_token():
     token = secrets.token_urlsafe(32)
-    expires = time.time() + TOKEN_TTL
+    try:
+        ttl = pin_session_ttl(load_settings())
+    except Exception:
+        ttl = TOKEN_TTL
+    expires = time.time() + ttl
     with _db_lock, db() as conn:
         conn.execute("DELETE FROM tokens WHERE expires < ?", (time.time(),))
         conn.execute("INSERT INTO tokens(token, expires) VALUES(?, ?)", (token, expires))
@@ -4391,9 +4426,12 @@ def enabled_indexers():
     try:
         names = []
         for entry in sorted(JACKETT_INDEXERS.glob("*.json")):
-            if entry.name.endswith(".bak"):
+            if entry.name.endswith(".bak") or entry.name.endswith(".disabled"):
                 continue
-            names.append(entry.stem)
+            name = entry.stem
+            if INDEXER_ALLOWLIST and name not in INDEXER_ALLOWLIST:
+                continue
+            names.append(name)
         return names
     except Exception as exc:
         log.warning("cannot list Jackett indexers: %s", exc)
@@ -4471,29 +4509,29 @@ def _parse_size_bytes(text):
     return int(number * (1024 ** power))
 
 
-def _knaben_cache_get(query):
-    with _knaben_lock:
-        entry = _knaben_cache.get(query.lower())
-    if entry and time.time() - entry[0] < KNABEN_CACHE_TTL:
+def _meta_cache_get(query):
+    with _meta_lock:
+        entry = _meta_cache.get(query.lower())
+    if entry and time.time() - entry[0] < META_SEARCH_CACHE_TTL:
         return entry[1]
     return None
 
 
-def _knaben_cache_put(query, items):
-    with _knaben_lock:
-        if len(_knaben_cache) > 500:
-            oldest = sorted(_knaben_cache.items(), key=lambda item: item[1][0])[:200]
+def _meta_cache_put(query, items):
+    with _meta_lock:
+        if len(_meta_cache) > 500:
+            oldest = sorted(_meta_cache.items(), key=lambda item: item[1][0])[:200]
             for old_key, _ in oldest:
-                _knaben_cache.pop(old_key, None)
-        _knaben_cache[query.lower()] = (time.time(), items)
+                _meta_cache.pop(old_key, None)
+        _meta_cache[query.lower()] = (time.time(), items)
 
 
-def _knaben_strip_tags(value):
+def _meta_strip_tags(value):
     value = re.sub(r"<[^>]+>", " ", value)
     return html.unescape(re.sub(r"\s+", " ", value)).strip()
 
 
-def _knaben_item(row, now):
+def _meta_item(row, now):
     cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
     if len(cells) < 5:
         return None
@@ -4504,13 +4542,13 @@ def _knaben_item(row, now):
         if not match:
             return None
         magnet = html.unescape(match.group(1))
-        title = _knaben_strip_tags(match.group(2))
+        title = _meta_strip_tags(match.group(2))
     else:
         title = html.unescape(match.group(1))
         magnet = html.unescape(match.group(2))
 
-    # Knaben truncates long visible titles with "...", but the magnet's dn=
-    # parameter carries the complete release name.
+    # The visible title may be truncated, but the magnet's dn= parameter
+    # carries the complete release name.
     try:
         parsed = urllib.parse.urlparse(magnet)
         params = urllib.parse.parse_qs(parsed.query)
@@ -4523,12 +4561,12 @@ def _knaben_item(row, now):
     if not title or not magnet.lower().startswith("magnet:"):
         return None
 
-    size = _parse_size_bytes(_knaben_strip_tags(cells[2])) if len(cells) > 2 else 0
-    date_text = _knaben_strip_tags(cells[3]) if len(cells) > 3 else ""
-    seeders = _knaben_strip_tags(cells[4]) if len(cells) > 4 else "0"
-    leechers = _knaben_strip_tags(cells[5]) if len(cells) > 5 else "0"
-    source = _knaben_strip_tags(cells[6]) if len(cells) > 6 else "Knaben"
-    category_text = _knaben_strip_tags(cells[0])
+    size = _parse_size_bytes(_meta_strip_tags(cells[2])) if len(cells) > 2 else 0
+    date_text = _meta_strip_tags(cells[3]) if len(cells) > 3 else ""
+    seeders = _meta_strip_tags(cells[4]) if len(cells) > 4 else "0"
+    leechers = _meta_strip_tags(cells[5]) if len(cells) > 5 else "0"
+    source = _meta_strip_tags(cells[6]) if len(cells) > 6 else META_SEARCH_NAME
+    category_text = _meta_strip_tags(cells[0])
     category = "5000" if re.search(r"\bTV\b", category_text, re.I) else "2000"
 
     timestamp = now
@@ -4554,7 +4592,7 @@ def _knaben_item(row, now):
     return (
         "<item>"
         "<title>%s</title>"
-        '<guid isPermaLink="false">knaben-%s</guid>'
+        '<guid isPermaLink="false">meta-%s</guid>'
         "<link>%s</link>"
         '<enclosure url="%s" length="%d" type="application/x-bittorrent" />'
         "<pubDate>%s</pubDate>"
@@ -4563,17 +4601,19 @@ def _knaben_item(row, now):
         '<torznab:attr name="peers" value="%d" />'
         '<torznab:attr name="category" value="%s" />'
         '<torznab:attr name="magneturl" value="%s" />'
-        '<jackettindexer id="knaben">Knaben (%s)</jackettindexer>'
+        '<jackettindexer id="meta">%s (%s)</jackettindexer>'
         "</item>"
     ) % (
         _cdata(title), _xml_escape(info_hash or title), escaped_magnet, escaped_magnet,
         size, pub_date, size, seeders, leechers, category, escaped_magnet,
-        _xml_escape(source or "Knaben"),
+        _xml_escape(META_SEARCH_NAME), _xml_escape(source or META_SEARCH_NAME),
     )
 
 
-def knaben_search(query, timeout):
-    url = KNABEN_BASE + "/search/index.php?" + urllib.parse.urlencode({"q": query})
+def meta_search(query, timeout):
+    if not META_SEARCH_BASE:
+        return []
+    url = META_SEARCH_BASE + "/search/index.php?" + urllib.parse.urlencode({"q": query})
     request = urllib.request.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -4585,8 +4625,8 @@ def knaben_search(query, timeout):
         page = response.read().decode("utf-8", "replace")
     now = time.time()
     blocks = []
-    for row in KNABEN_ROW_RE.findall(page):
-        item = _knaben_item(row, now)
+    for row in META_SEARCH_ROW_RE.findall(page):
+        item = _meta_item(row, now)
         if item:
             blocks.append(item)
     return blocks
@@ -4636,17 +4676,17 @@ def _cache_late_result(future, kind, name, query):
     else:
         items = result or []
         if items:
-            _knaben_cache_put(query, items)
+            _meta_cache_put(query, items)
 
 
 def aggregate_torznab(query):
     """Return a merged Torznab RSS feed for *query*.
 
-    Every enabled Jackett indexer and the Knaben meta-search are queried
+    Every enabled Jackett indexer and the optional meta-search are queried
     concurrently.  Cached answers are reused, indexers that keep failing are
-    skipped for a while, and slow trackers are dropped when the deadline
+    skipped for a while, and slow indexers are dropped when the deadline
     expires, so the caller always gets a usable answer instead of waiting for
-    the slowest tracker.
+    the slowest one.
     """
     query = str(query or "").strip()
     now = time.time()
@@ -4673,25 +4713,26 @@ def aggregate_torznab(query):
             pending.append(indexer)
     pending.sort(key=_indexer_priority)
 
-    knaben_items = _knaben_cache_get(query) if query else []
-    if knaben_items is not None:
-        blocks.extend(knaben_items)
-        completed.add("knaben")
+    meta_items = _meta_cache_get(query) if (query and META_SEARCH_BASE) else []
+    if meta_items is not None:
+        blocks.extend(meta_items)
+        completed.add("meta")
 
-    if query and (pending or knaben_items is None):
-        workers = min(TORZNAB_WORKERS, max(1, len(pending) + (1 if knaben_items is None else 0)))
+    meta_pending = bool(META_SEARCH_BASE) and meta_items is None
+    if query and (pending or meta_pending):
+        workers = min(TORZNAB_WORKERS, max(1, len(pending) + (1 if meta_pending else 0)))
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         if key:
             for indexer in pending:
                 jobs[pool.submit(torznab_fetch, indexer, query, key, _indexer_timeout(indexer))] = ("jackett", indexer)
-        if knaben_items is None:
-            jobs[pool.submit(knaben_search, query, KNABEN_TIMEOUT)] = ("knaben", "knaben")
+        if meta_pending:
+            jobs[pool.submit(meta_search, query, META_SEARCH_TIMEOUT)] = ("meta", "meta")
 
         started = time.time()
-        priority_done = {"knaben"}
-        for required in ("tracker", "tracker"):
-            if required in indexers:
-                priority_done.add(required)
+        target_done = min(
+            len(indexers) + (1 if META_SEARCH_BASE else 0),
+            max(1, TORZNAB_EARLY_INDEXERS),
+        )
         deadline = started + TORZNAB_TIMEOUT + 0.5
         try:
             for future in concurrent.futures.as_completed(jobs, timeout=TORZNAB_TIMEOUT + 0.5):
@@ -4701,7 +4742,7 @@ def aggregate_torznab(query):
                     result = future.result()
                 except Exception as exc:
                     log.info("torznab %s failed: %s", name, str(exc)[:160])
-                    # A cold tracker can be slow for a moment; do not throw it
+                    # A cold indexer can be slow for a moment; do not throw it
                     # out of the rotation just because it missed one deadline.
                     if kind == "jackett" and not _is_timeout(exc):
                         _indexer_failed(name)
@@ -4715,15 +4756,14 @@ def aggregate_torznab(query):
                 else:
                     items = result or []
                     if items:
-                        _knaben_cache_put(query, items)
+                        _meta_cache_put(query, items)
                         blocks.extend(items)
                 if time.time() - started > 2.0:
                     log.info("torznab %s answered after %.1fs (%d items)",
                              name, time.time() - started, len(blocks))
-                # Return early once the Russian trackers and enough releases
-                # are in hand; one slow foreign tracker must not add 7s to
-                # every first search.
-                if priority_done and priority_done <= completed and len(blocks) >= 40:
+                # Return early once enough indexers and releases are in hand;
+                # one slow indexer must not add seconds to every first search.
+                if len(completed) >= target_done and len(blocks) >= 40:
                     break
                 if time.time() >= deadline:
                     break
@@ -5130,7 +5170,7 @@ class Handler(BaseHTTPRequestHandler):
                 "incoming_free_gb": round(free / (1024 ** 3), 1),
                 "torznab_indexers": len(enabled_indexers()),
                 "jackett_public": JACKETT_PUBLIC,
-                "knaben": KNABEN_BASE,
+                "meta_search": META_SEARCH_BASE,
                 "indexer_failures": {name: count for name, (_, count) in _indexer_failures.items()},
             })
             return
@@ -5810,20 +5850,64 @@ class Handler(BaseHTTPRequestHandler):
     def handle_auth(self):
         ip = self.client_address[0]
         now = time.time()
+        settings = load_settings()
+        max_attempts = _setting_int(settings, "pin_max_attempts", 3)
+        lockout = _setting_int(settings, "pin_lockout_seconds", PIN_LOCKOUT_DEFAULT)
+        limited = max_attempts > 0 and lockout > 0
+
+        # A lockout survives further requests from the same address.  The
+        # counters are in memory: restarting the service is a privileged
+        # action, and the PIN file is already readable to root at that point.
         with _auth_lock:
-            attempts = [stamp for stamp in _login_attempts.get(ip, []) if now - stamp < 300]
-            if len(attempts) >= 10:
-                self.send_json(429, {"ok": False, "error": "too many attempts"})
+            entry = _pin_failures.get(ip) or {}
+            locked_until = float(entry.get("locked_until") or 0)
+            if limited and locked_until > now:
+                retry = int(locked_until - now) + 1
+                self.send_json(429, {
+                    "ok": False,
+                    "error": "too many attempts",
+                    "retry_after": retry,
+                    "locked_until": int(locked_until),
+                    "attempts_left": 0,
+                })
                 return
-            _login_attempts[ip] = attempts + [now]
+            if not limited and entry:
+                _pin_failures.pop(ip, None)
 
         payload = json.loads(self.body() or b"{}")
         pin = str(payload.get("pin") or "").strip()
-        expected = str(load_settings().get("download_pin") or "")
+        expected = str(settings.get("download_pin") or "")
         time.sleep(0.25)
         if not expected or not hmac.compare_digest(pin, expected):
-            self.send_json(403, {"ok": False, "error": "bad pin"})
+            if not limited:
+                self.send_json(403, {"ok": False, "error": "bad pin"})
+                return
+            with _auth_lock:
+                entry = _pin_failures.get(ip) or {}
+                count = int(entry.get("count") or 0) + 1
+                if count >= max_attempts:
+                    until = now + lockout
+                    _pin_failures[ip] = {"count": 0, "locked_until": until}
+                else:
+                    _pin_failures[ip] = {"count": count, "locked_until": 0}
+            if count >= max_attempts:
+                self.send_json(429, {
+                    "ok": False,
+                    "error": "too many attempts",
+                    "retry_after": lockout,
+                    "locked_until": int(now + lockout),
+                    "attempts_left": 0,
+                })
+                return
+            self.send_json(403, {
+                "ok": False,
+                "error": "bad pin",
+                "attempts_left": max_attempts - count,
+            })
             return
+
+        with _auth_lock:
+            _pin_failures.pop(ip, None)
         token, expires = issue_token()
         self.send_json(200, {"ok": True, "token": token, "expires": expires})
 

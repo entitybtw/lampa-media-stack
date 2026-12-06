@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
-"""Keep tracker's Cloudflare clearance warm.
+"""Keep a Jackett indexer's Cloudflare clearance warm.
 
-Jackett caches every search answer for 35 minutes (CacheTtl=2100), so asking
-the same title twice would not touch tracker at all.  This script rotates
-through real, popular titles: consecutive runs use different queries, go
-through Jackett -> tracker, and refresh ``cf_clearance`` before a user
-search needs it.
+Jackett caches every search answer, so asking the same title twice would not
+touch the indexer at all.  This script rotates through real, popular titles:
+consecutive runs use different queries, go through Jackett, and refresh the
+clearance cookie before a user search needs it.
 
-A popular title can still be in Jackett's cache because someone searched it
-recently.  When an answer arrives suspiciously fast, the script repeats the
-request with a unique suffix, which is guaranteed to miss the cache and hit
-the tracker.  The script only writes a status file and one log line; it never
-prints the Jackett API key or tracker credentials.
+The indexer is chosen from ``WARM_INDEXER`` or, when it is empty, from the
+first indexer configured in Jackett.  The script only writes a status file and
+one log line; it never prints the Jackett API key or indexer credentials.
 """
 
 import fcntl
@@ -27,19 +24,16 @@ from pathlib import Path
 
 BASE = Path(os.environ.get("MEDIA_ROOT", "/opt/media"))
 CONFIG = BASE / "jackett/config/Jackett/ServerConfig.json"
-STATE = BASE / "api/tracker-warm.json"
-LOCK = BASE / "api/.tracker-warm.lock"
-JACKETT = os.environ.get(
-    "JACKETT_TORZNAB",
-    "http://127.0.0.1:9117/api/v2.0/indexers/tracker/results/torznab/api",
-)
-TIMEOUT = 150
+INDEXERS = BASE / "jackett/config/Jackett/Indexers"
+STATE = BASE / "api/indexer-warm.json"
+LOCK = BASE / "api/.indexer-warm.lock"
+JACKETT_BASE = os.environ.get("JACKETT_BASE", "http://127.0.0.1:9117").rstrip("/")
+TIMEOUT = float(os.environ.get("WARM_TIMEOUT", "150"))
 CACHE_HIT_SECONDS = 0.2
 
-# Popular Russian and foreign shows plus a few films.  All of them are
-# searched often on tracker, so a warm run also leaves a useful cached
-# answer for the next real request.  The list is long enough that a title is
-# not repeated within Jackett's 35-minute cache window.
+# Popular titles are searched often, so a warm run also leaves a useful
+# cached answer for the next real request.  The list is long enough that a
+# title is not repeated within Jackett's cache window.
 QUERIES = [
     "Кухня",
     "Менталист",
@@ -82,6 +76,34 @@ QUERIES = [
 ]
 
 
+def configured_indexers():
+    """Return configured indexer ids without reading their credentials."""
+    names = []
+    try:
+        for entry in sorted(INDEXERS.glob("*.json")):
+            if entry.name.endswith(".bak") or entry.name.endswith(".disabled"):
+                continue
+            names.append(entry.stem)
+    except OSError:
+        pass
+    return names
+
+
+def pick_indexer():
+    wanted = (os.environ.get("WARM_INDEXER") or "").strip()
+    if wanted:
+        return wanted
+    allow = [
+        part.strip()
+        for part in (os.environ.get("INDEXER_ALLOWLIST") or "").split(",")
+        if part.strip()
+    ]
+    if allow:
+        return allow[0]
+    names = configured_indexers()
+    return names[0] if names else ""
+
+
 def read_state():
     try:
         data = json.loads(STATE.read_text())
@@ -98,9 +120,13 @@ def write_state(data):
     tmp.replace(STATE)
 
 
-def query_jackett(key, query):
+def query_jackett(key, indexer, query):
+    url = "%s/api/v2.0/indexers/%s/results/torznab/api" % (
+        JACKETT_BASE,
+        urllib.parse.quote(indexer),
+    )
     params = urllib.parse.urlencode({"apikey": key, "t": "search", "q": query})
-    request = urllib.request.Request(JACKETT + "?" + params)
+    request = urllib.request.Request(url + "?" + params)
     started = time.time()
     with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
         body = response.read().decode("utf-8", "replace")
@@ -111,16 +137,14 @@ def query_jackett(key, query):
 def main():
     override = sys.argv[1].strip() if len(sys.argv) > 1 else ""
     started = time.time()
+    indexer = pick_indexer()
     state = read_state()
-    index = int(state.get("next_index") or 0) % len(QUERIES)
-    query = override or QUERIES[index]
-    if not override:
-        state["next_index"] = (index + 1) % len(QUERIES)
 
     result = {
         "ts": int(started),
         "iso": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "query": query,
+        "indexer": indexer,
+        "query": "",
         "probe": "",
         "status": "error",
         "http": 0,
@@ -129,19 +153,31 @@ def main():
         "runs": int(state.get("runs") or 0) + 1,
     }
 
+    if not indexer:
+        result["status"] = "no-indexer"
+        result["error"] = "no configured indexer"
+        write_state({**state, **result})
+        print("%s warm indexer: no configured indexer" % result["iso"], flush=True)
+        return 0
+
+    index = int(state.get("next_index") or 0) % len(QUERIES)
+    query = override or QUERIES[index]
+    if not override:
+        state["next_index"] = (index + 1) % len(QUERIES)
+    result["query"] = query
+
     try:
         key = json.loads(CONFIG.read_text())["APIKey"]
-        http, body, elapsed = query_jackett(key, query)
+        http, body, elapsed = query_jackett(key, indexer, query)
         result["http"] = http
         result["items"] = len(re.findall(r"<item>", body))
         result["elapsed"] = elapsed
 
-        # 0.2 s is far below a real tracker answer (0.3-1 s warm, 50-65 s
-        # cold) but far above a Jackett cache hit (~0.03 s).  A cache hit does
-        # not refresh cf_clearance, so force a unique query through.
+        # A Jackett cache hit is much faster than a real indexer answer and
+        # does not refresh the clearance cookie, so force a unique query.
         if elapsed < CACHE_HIT_SECONDS:
             probe = "%s %s" % (query, uuid.uuid4().hex[:6])
-            probe_http, probe_body, probe_elapsed = query_jackett(key, probe)
+            probe_http, probe_body, probe_elapsed = query_jackett(key, indexer, probe)
             result["probe"] = probe
             result["http"] = probe_http
             result["items"] = len(re.findall(r"<item>", probe_body))
@@ -160,9 +196,10 @@ def main():
     result["elapsed"] = round(result["elapsed"], 3)
     write_state({**state, **result})
     print(
-        "%s warm tracker q=%r probe=%r status=%s http=%s items=%d %.2fs%s"
+        "%s warm indexer=%s q=%r probe=%r status=%s http=%s items=%d %.2fs%s"
         % (
             result["iso"],
+            indexer,
             query,
             result["probe"],
             result["status"],
@@ -182,6 +219,6 @@ if __name__ == "__main__":
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("warm tracker already running; skipping", flush=True)
+            print("warm indexer already running; skipping", flush=True)
             sys.exit(0)
         sys.exit(main())

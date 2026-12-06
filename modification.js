@@ -22,11 +22,18 @@
   // hls.js is loaded lazily; install the tuning hook before that happens.
   installHlsTuning();
 
-  var API_BASE = (location.protocol === 'https:' ? 'https:' : 'http:') + '//' + (location.hostname || 'localhost') + ':8099';
+  var API_PORT = (function () {
+    try {
+      return window.localStorage.getItem('media_api_port') || '8099';
+    } catch (e) {
+      return '8099';
+    }
+  })();
+  var API_BASE = (location.protocol === 'https:' ? 'https:' : 'http:') + '//' + (location.hostname || 'localhost') + ':' + API_PORT;
   var TOKEN_KEY = 'media_dl_token';
   var TOKEN_EXP_KEY = 'media_dl_token_exp';
   var VIDEO_RE = /\.(mkv|mp4|avi|m4v|mov|ts|m2ts|wmv|webm|mpg|mpeg|flv)$/i;
-  var PIN_TRIES = 3;
+  var PIN_TRIES = 10;
 
   var state = {
     card: null,
@@ -507,7 +514,7 @@
   }
 
   /**
-   * tracker/tracker/tracker/tracker season packs are titled in many ways:
+   * Season packs are titled in many ways:
    *   "S1E1-151 of 151"          full series
    *   "S5E1-22 of 22"            season pack
    *   "S1 / Серия 1-23 (23)"     season pack, Russian
@@ -992,7 +999,7 @@
     if (laidOut && content && !content.querySelector('.media-pin-hint')) {
       var hint = document.createElement('div');
       hint.className = 'media-pin-hint';
-      hint.textContent = 'Стрелки — выбор · Enter — ввод · Back — отмена';
+      hint.textContent = 'Цифры/Enter с клавиатуры · Стрелки — выбор · Back — отмена';
       content.appendChild(hint);
     }
 
@@ -1082,43 +1089,122 @@
 
   function promptPin(callback, cancel) {
     var before = controllerName();
-    if (window.Lampa && Lampa.Input && Lampa.Input.edit) {
-      // Close the player panel before the PIN layer opens so it cannot show
-      // through or steal focus.
-      try {
-        if (Lampa.PlayerPanel && Lampa.PlayerPanel.hide) Lampa.PlayerPanel.hide();
-      } catch (e) {}
-
-      Lampa.Input.edit(
-        {
-          title: 'PIN для скачивания',
-          value: '',
-          nosave: true,
-          password: true,
-          keyboard: 'lampa',
-          layout: 'nums',
-          nomic: true
-        },
-        function (value) {
-          restoreController(before);
-          value = String(value || '').trim();
-          if (value) callback(value);
-          else if (cancel) cancel();
-        }
-      );
-      openPinDecorator();
-    } else {
+    if (!(window.Lampa && Lampa.Input && Lampa.Input.edit)) {
       var value = window.prompt('PIN для скачивания');
       if (value) callback(String(value).trim());
       else if (cancel) cancel();
+      return;
+    }
+
+    // Close the player panel before the PIN layer opens so it cannot show
+    // through or steal focus.
+    try {
+      if (Lampa.PlayerPanel && Lampa.PlayerPanel.hide) Lampa.PlayerPanel.hide();
+    } catch (e) {}
+
+    var cancelled = false;
+    var typed = '';
+    var cleanup = function () {};
+    var keyboard = Lampa.Input.edit(
+      {
+        title: 'PIN для скачивания',
+        value: '',
+        nosave: true,
+        password: true,
+        keyboard: 'lampa',
+        layout: 'nums',
+        nomic: true
+      },
+      function (value) {
+        cleanup();
+        restoreController(before);
+        value = String(value || '').trim();
+        if (!cancelled && value) callback(value);
+        else if (cancel) cancel();
+      }
+    );
+    openPinDecorator();
+    if (!keyboard) return;
+
+    /**
+     * Physical keyboard support for Lampa desktop.  The on-screen pad keeps
+     * working, but digits, Backspace, Enter and Escape are handled directly.
+     * The capture listener on window runs before Lampa's Keypad, so Enter
+     * submits the PIN instead of activating the focused pad button.
+     */
+    var onKeyDown = function (event) {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      var key = event.key || '';
+      if (/^[0-9]$/.test(key)) {
+        event.preventDefault();
+        event.stopPropagation();
+        typed += key;
+        keyboard.value(typed);
+      } else if (key === 'Backspace') {
+        event.preventDefault();
+        event.stopPropagation();
+        typed = typed.slice(0, -1);
+        keyboard.value(typed);
+      } else if (key === 'Enter' || key === 'NumpadEnter') {
+        event.preventDefault();
+        event.stopPropagation();
+        keyboard.listener.send('enter');
+      } else if (key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelled = true;
+        keyboard.listener.send('back');
+      }
+    };
+    var onKeyUp = function (event) {
+      var key = event.key || '';
+      if (key === 'Enter' || key === 'NumpadEnter') {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+
+    // Touch devices already type into the native input; only intercept
+    // physical keys where Lampa draws its own numeric pad.
+    var mobile = false;
+    try {
+      mobile = Boolean(Lampa.Platform && Lampa.Platform.screen && Lampa.Platform.screen('mobile'));
+    } catch (e) {}
+    if (!mobile) {
+      window.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('keyup', onKeyUp, true);
+      cleanup = function () {
+        window.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('keyup', onKeyUp, true);
+        cleanup = function () {};
+      };
     }
   }
 
-  function authErrorText(err) {
+  function formatWait(seconds) {
+    seconds = Math.max(0, Math.ceil(Number(seconds) || 0));
+    if (seconds >= 3600) {
+      var hours = Math.floor(seconds / 3600);
+      var minutes = Math.round((seconds % 3600) / 60);
+      return hours + ' ч' + (minutes ? ' ' + minutes + ' мин' : '');
+    }
+    if (seconds >= 60) return Math.ceil(seconds / 60) + ' мин';
+    return seconds + ' сек';
+  }
+
+  function authErrorText(err, data) {
+    data = data || {};
     if (!err) return 'Неверный PIN для скачивания';
-    if (err.status === 429) return 'Слишком много попыток. Подождите 5 минут';
+    if (err.status === 429) {
+      return 'Слишком много попыток. Повторите через ' + formatWait(data.retry_after || 300);
+    }
     if (err.status === 0) return 'Сервер скачивания недоступен';
-    if (err.status === 403) return 'Неверный PIN для скачивания';
+    if (err.status === 403) {
+      if (typeof data.attempts_left === 'number' && data.attempts_left > 0) {
+        return 'Неверный PIN. Осталось попыток: ' + data.attempts_left;
+      }
+      return 'Неверный PIN для скачивания';
+    }
     return 'Ошибка проверки PIN: ' + (err.message || 'сервер недоступен');
   }
 
@@ -1136,12 +1222,14 @@
           api('/auth', { pin: pin }, '', function (err, result) {
             if (err || !result.token) {
               attempt++;
-              if (attempt < PIN_TRIES && err && err.status === 403) {
-                toast('Неверный PIN. Попробуйте ещё раз', 2500);
+              var left = result && typeof result.attempts_left === 'number' ? result.attempts_left : null;
+              var retry = err && err.status === 403 && (left === null || left > 0);
+              if (retry && attempt < PIN_TRIES) {
+                toast(left !== null ? 'Неверный PIN. Осталось попыток: ' + left : 'Неверный PIN. Попробуйте ещё раз', 2500);
                 setTimeout(ask, 350);
               } else {
                 state.authing = false;
-                toast(authErrorText(err), 5000);
+                toast(authErrorText(err, result), 5000);
               }
               return;
             }
@@ -1328,10 +1416,10 @@
     if (seeds === 0) score -= 25;
 
     // Stay on the tracker the user is browsing.  A release opened from
-    // tracker must not silently turn into a tracker download just because
-    // tracker's pack scored a little higher.  An identical torrent (the
-    // opened release itself) wins outright; otherwise the same tracker is
-    // preferred over every other indexer.
+    // one indexer must not silently turn into a download from another just
+    // because the other pack scored a little higher.  An identical torrent
+    // (the opened release itself) wins outright; otherwise the same tracker
+    // is preferred over every other indexer.
     var current = preferredTorrentElement();
     var currentTracker = String((current && current.Tracker) || state.preferredTracker || '').trim();
     var currentSource = torrentSource(current) || String(state.preferredSource || '').trim();
@@ -1396,8 +1484,7 @@
   }
 
   // Candidates found on the tracker the user is currently browsing.  Used to
-  // keep a tracker/other-tracker session from silently switching to a
-  // tracker release.
+  // keep a session from silently switching to a release from another indexer.
   function currentTrackerPool(list) {
     var preferred = [];
     var seen = {};
@@ -1447,9 +1534,9 @@
     }
 
     // If the current tracker can supply every season on its own, plan only
-    // from it.  This is what stops a tracker session from offering a
-    // tracker release.  When it cannot cover the show, fall back to all
-    // trackers so a mixed plan is still possible.
+    // from it.  This is what stops a session from offering a release from
+    // another indexer.  When it cannot cover the show, fall back to all
+    // indexers so a mixed plan is still possible.
     var preferred = currentTrackerPool(list);
     if (preferred.length) {
       var coveredByPreferred = {};
@@ -1556,7 +1643,8 @@
         if (!candidates[i].coversAll) continue;
         // With no preferred release there is nothing to wait for.  Otherwise
         // keep searching until the current tracker's own pack is found, so a
-        // fast tracker answer cannot end the search before tracker is seen.
+        // fast answer from one indexer cannot end the search before the
+        // opened indexer is seen.
         if (!wantTracker && !wantSource) return true;
         if (candidates[i].sameRelease) return true;
         if (wantSource && candidates[i].sameSource) return true;
@@ -6761,8 +6849,8 @@
 
     add(base);
 
-    // Foreign trackers index the original (usually English) title, while
-    // tracker/tracker index the Russian one.  Search both early so a great
+    // Foreign indexers index the original (usually English) title, while
+    // other indexers may use the Russian one.  Search both early so a great
     // release on either side is not missed just because the first query was
     // "good enough".
     for (var o = 0; o < originals.length; o++) {
@@ -6863,9 +6951,9 @@
     var order = [];
 
     function keyOf(item) {
-      // The same release is often returned by the built-in tracker scraper and
-      // by Torznab (tracker / tracker).  Collapse those duplicates by
-      // release name + size, keeping the healthiest copy below.
+      // The same release is often returned by the built-in scraper and by
+      // Torznab indexers.  Collapse those duplicates by release name + size,
+      // keeping the healthiest copy below.
       var titleKey = normalizeText(item.Title);
       if (titleKey) return 't:' + titleKey + '|' + String(item.Size || item.size || '');
       var source = String(item.MagnetUri || item.Link || '');
@@ -7109,7 +7197,7 @@
     if (/\b3d\b/.test(title)) score -= 60;
 
     // Audio books, music, documents and soundtracks are never the movie or
-    // series the user asked for, but tracker happily returns them.
+    // series the user asked for, but indexers happily return them.
     if (/\b(mp3|flac|lossless|audiobook|fb2|pdf|epub|djvu|soundtrack|ost)\b/.test(title) ||
         /(?:аудиокниг|дискографи|саундтрек)/i.test(raw)) score -= 420;
 
@@ -7453,7 +7541,7 @@
             // Episode menu: "Смотреть" is the first item.
             pick = first;
           } else if (first && first.btn) {
-            // Source menu (TorrServer / Jackett / tracker ...): prefer
+            // Source menu (TorrServer / Jackett / built-in ...): prefer
             // TorrServer, otherwise take the first source.
             pick = null;
             for (var i = 0; i < options.items.length; i++) {

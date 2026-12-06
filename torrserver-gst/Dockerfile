@@ -23,9 +23,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY docker-entrypoint.sh /docker-entrypoint.sh
-# Put a GStreamer-enabled TorrServer build here, named exactly like this.
-# Download it from https://github.com/YouROK/TorrServer/releases
-COPY TorrServer-gst-linux-amd64 /usr/bin/torrserver
+# The installer downloads the GStreamer-enabled TorrServer build and passes
+# its file name here, so the same Dockerfile works on amd64, arm64 and arm7.
+ARG TORRSERVER_BINARY=TorrServer-gst-linux-amd64
+COPY ${TORRSERVER_BINARY} /usr/bin/torrserver
 RUN chmod +x /usr/bin/torrserver /docker-entrypoint.sh
 
 CMD ["/bin/sh", "-c", "/docker-entrypoint.sh"]
