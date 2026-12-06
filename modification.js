@@ -3076,7 +3076,13 @@
   // A small status box shown while a local card is being opened.  Lampa's
   // own loader is not visible for custom sources, so without this the user
   // sees a frozen screen for several seconds.
-  function showEntryStatus(text) {
+  //
+  // For local playback this box must stay until Lampa's player has really
+  // started: probing, choosing an audio track and starting ffmpeg can take
+  // much longer than the old 10-second timer, and hiding it early looked
+  // like a frozen screen.  The caller passes untilPlayer: true and the
+  // player listener hides the box on 'start'/'error'.
+  function showEntryStatus(text, options) {
     injectPlayerStyle();
     hideEntryStatus();
     var el = $(
@@ -3088,14 +3094,35 @@
     el.find('.media-dl-entry-text').text(text || 'Загрузка…');
     $('body').append(el);
     window.__mediaDlEntryStatus = el;
-    window.__mediaDlEntryTimer = setTimeout(hideEntryStatus, 10000);
+    window.__mediaDlEntryWaitPlayer = Boolean(options && options.untilPlayer);
+    if (window.__mediaDlEntryWaitPlayer) {
+      // Safety net only.  A live 'start' event normally removes the box; a
+      // five-minute limit prevents a permanent overlay if Lampa never emits
+      // it (for example, the player failed before opening).
+      window.__mediaDlEntryTimer = setTimeout(hideEntryStatus, 300000);
+    } else {
+      window.__mediaDlEntryTimer = setTimeout(hideEntryStatus, 15000);
+    }
   }
 
   function hideEntryStatus() {
     clearTimeout(window.__mediaDlEntryTimer);
+    window.__mediaDlEntryTimer = null;
+    window.__mediaDlEntryWaitPlayer = false;
     var el = window.__mediaDlEntryStatus;
     if (el && el.length) el.remove();
     window.__mediaDlEntryStatus = null;
+  }
+
+  function installEntryStatusHooks() {
+    if (!window.Lampa || !Lampa.Player || !Lampa.Player.listener) return;
+    var listener = Lampa.Player.listener;
+    if (listener.__mediaEntryStatusHooks) return;
+    listener.__mediaEntryStatusHooks = true;
+    var finish = function () { hideEntryStatus(); };
+    listener.follow('start', finish);
+    listener.follow('error', finish);
+    listener.follow('destroy', finish);
   }
 
   function stopLampaPlayer() {
@@ -4112,9 +4139,16 @@
       data.playlist = meta.playlist;
       applyLocalPlaylistSource(meta.playlistItem, source);
     }
-    hideEntryStatus();
+    // Keep the preparation overlay visible until the player reports that it
+    // has started.  installEntryStatusHooks() hides it on 'start'/'error'.
     stopLampaPlayer();
-    Lampa.Player.play(data);
+    try {
+      Lampa.Player.play(data);
+    } catch (e) {
+      hideEntryStatus();
+      toast('Не удалось открыть плеер: ' + ((e && e.message) || 'ошибка'), 6000);
+      return;
+    }
     warmLocalSubtitles(source.kind, source.rel, source.token, source.embedded || []);
   }
 
@@ -4232,15 +4266,15 @@
     // previously opened online card so the player cannot offer a stale
     // "download this release" action for a local file.
     clearTorrentState();
-    showEntryStatus('Готовлю видео…');
+    showEntryStatus('Готовлю видео…', { untilPlayer: true });
     resolveLocalSource(kind, rel, token, {
       sidecars: meta.sidecars || [],
       audioIndex: meta.audioIndex !== undefined ? meta.audioIndex : null,
       width: meta.width || null,
       direct: meta.direct === true
     }, function (err, source) {
-      hideEntryStatus();
       if (err || !source) {
+        hideEntryStatus();
         var reason = (err && err.message) || 'ошибка';
         if (err && err.status === 0) {
           if (reason === 'timeout') reason = 'сервер не ответил, попробуйте ещё раз';
@@ -4250,6 +4284,7 @@
         toast('Не удалось подготовить видео: ' + reason, 6000);
         return;
       }
+      // The overlay stays up while startLocalLampa() opens the player.
       startLocalLampa(source, meta);
     });
   }
@@ -8250,6 +8285,7 @@
     window.__mediaHelperState = state;
     installHlsTuning();
     installPlayerErrorFilter();
+    installEntryStatusHooks();
     installLocalHistory();
     installPipBridge();
     window.__mediaHelper = {

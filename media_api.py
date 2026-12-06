@@ -34,13 +34,30 @@ import xml.sax.saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-BASE = Path(os.environ.get("MEDIA_ROOT", "/opt/media"))
+def _absolute_path(value, fallback):
+    """Resolve a configured path against the install root.
+
+    Older installers wrote relative values such as
+    ``MOVIES_DIR=./content/movies`` into /etc/default/media-api.  The API
+    process happens to start in the install root, so reading those files
+    works, but child processes (ffmpeg, ffprobe) run inside their own cache
+    directory.  A relative source path then points at nothing and every HLS
+    session fails with an empty playlist.  Make every media path absolute
+    once, at startup, so no caller can reintroduce that bug.
+    """
+    path = Path(value) if value else Path(fallback)
+    if not path.is_absolute():
+        path = BASE / path
+    return path.resolve()
+
+
+BASE = Path(os.environ.get("MEDIA_ROOT", "/opt/media")).resolve()
 SECRETS = BASE / "secrets" / "secrets.json"
 DB_PATH = BASE / "api" / "jobs.db"
-INCOMING = Path(os.environ.get("INCOMING_DIR", BASE / "content" / ".incoming"))
-MOVIES = Path(os.environ.get("MOVIES_DIR", BASE / "content" / "movies"))
-SERIES = Path(os.environ.get("SERIES_DIR", BASE / "content" / "series"))
-MUSIC = Path(os.environ.get("MUSIC_DIR", BASE / "content" / "music"))
+INCOMING = _absolute_path(os.environ.get("INCOMING_DIR"), BASE / "content" / ".incoming")
+MOVIES = _absolute_path(os.environ.get("MOVIES_DIR"), BASE / "content" / "movies")
+SERIES = _absolute_path(os.environ.get("SERIES_DIR"), BASE / "content" / "series")
+MUSIC = _absolute_path(os.environ.get("MUSIC_DIR"), BASE / "content" / "music")
 QBT_BASE = os.environ.get("QBT_BASE", "http://127.0.0.1:8080").rstrip("/")
 TORRSERVER_BASE = os.environ.get("TORRSERVER_BASE", "http://127.0.0.1:8090").rstrip("/")
 LISTEN_HOST = "0.0.0.0"
@@ -3568,7 +3585,7 @@ def _keyframe_before(path, moment):
 
 def _hls_meta(path, info=None, audio_index=None, mode="encode", start=0.0, width=None):
     """Build (but do not start) the description of one transcode session."""
-    path = Path(path)
+    path = _absolute_path(path, path)
     info = info or probe_media(path)
     try:
         duration = float(info.get("duration") or 0.0)
@@ -3696,7 +3713,7 @@ def _hls_complete(key, text=None, produced=None):
 
 
 def _start_hls_job(path, key, meta):
-    path = Path(path)
+    path = _absolute_path(path, path)
     directory = _hls_dir(key)
     directory.mkdir(parents=True, exist_ok=True)
     for pattern in ("seg_*.m4s", "seg_*.ts"):
@@ -3809,7 +3826,7 @@ def _start_hls_job(path, key, meta):
 
 def _hls_vod_meta(path, info=None, audio_index=None, width=None):
     """Describe a full-duration on-demand session for Lampa's own player."""
-    path = Path(path)
+    path = _absolute_path(path, path)
     info = info or probe_media(path)
     try:
         duration = float(info.get("duration") or 0.0)
@@ -3876,7 +3893,7 @@ def _start_vod_job(path, key, meta, start_index):
     The output is numbered with -start_number, so fragments from previous
     windows stay in place and remain usable after the user seeks back.
     """
-    path = Path(path)
+    path = _absolute_path(path, path)
     directory = _hls_dir(key)
     directory.mkdir(parents=True, exist_ok=True)
     segment = max(1, int(meta.get("segment") or TRANSCODE_SEGMENT))
@@ -4054,7 +4071,7 @@ def ensure_vod_segment(key, index):
 
 def ensure_hls_vod_job(path, audio_index=None, width=None):
     """Return (key, meta) for the full-duration VOD session."""
-    path = Path(path)
+    path = _absolute_path(path, path)
     meta = _hls_vod_meta(path, None, audio_index, width)
     if not meta.get("video") or float(meta.get("duration") or 0) <= 0:
         raise ValueError("не удалось прочитать видеофайл")
@@ -4125,7 +4142,7 @@ def _stop_hls_job(key):
 
 def ensure_hls_job(path, audio_index=None, mode="encode", start=0.0, width=None):
     """Return (key, meta) and make sure a job for that seek window runs."""
-    path = Path(path)
+    path = _absolute_path(path, path)
     meta = _hls_meta(path, None, audio_index, mode, start, width)
     key = meta["key"]
     with _hls_lock:

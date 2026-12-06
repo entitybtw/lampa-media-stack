@@ -16,8 +16,16 @@ set -eu
 
 REPO_URL="${REPO_URL:-https://git.entitybtw.ru/entitybtw/lampa-media-stack.git}"
 REPO_ARCHIVE="${REPO_ARCHIVE:-${REPO_URL%.git}/archive/main.tar.gz}"
+REPO_ARCHIVE_SHA256="${REPO_ARCHIVE_SHA256:-}"
 LAMPA_URL="${LAMPA_URL:-https://github.com/yumata/lampa/archive/refs/heads/main.tar.gz}"
-TORRSERVER_RELEASE="${TORRSERVER_RELEASE:-https://github.com/YouROK/TorrServer/releases/latest/download}"
+LAMPA_SHA256="${LAMPA_SHA256:-}"
+TORRSERVER_VERSION="${TORRSERVER_VERSION:-latest}"
+if [ "$TORRSERVER_VERSION" = "latest" ]; then
+  TORRSERVER_RELEASE="${TORRSERVER_RELEASE:-https://github.com/YouROK/TorrServer/releases/latest/download}"
+else
+  TORRSERVER_RELEASE="${TORRSERVER_RELEASE:-https://github.com/YouROK/TorrServer/releases/download/$TORRSERVER_VERSION}"
+fi
+TORRSERVER_SHA256="${TORRSERVER_SHA256:-}"
 DEFAULT_ROOT="/opt/media"
 DEFAULT_PIN="1234"
 TZ_DEFAULT="${TZ:-Europe/Moscow}"
@@ -41,6 +49,9 @@ QBT_USER="admin"
 QBT_PASS=""
 QBT_USER_OLD=""
 QBT_PASS_OLD=""
+QBT_CSRF="${QBT_CSRF:-1}"
+QBT_HOST_HEADER_VALIDATION="${QBT_HOST_HEADER_VALIDATION:-0}"
+QBT_SERVER_DOMAINS="${QBT_SERVER_DOMAINS:-}"
 DOWNLOAD_PIN=""
 PIN_MAX_ATTEMPTS="3"
 PIN_LOCKOUT_SECONDS="18000"
@@ -73,6 +84,21 @@ WORKDIR=""
 SRC=""
 COMPOSE=""
 
+# Unattended mode.  NONINTERACTIVE uses the default answer for every prompt;
+# ASSUME_YES additionally approves installing missing packages and Docker.
+NONINTERACTIVE="${LAMPA_NONINTERACTIVE:-0}"
+ASSUME_YES="${LAMPA_YES:-0}"
+case "$ASSUME_YES" in
+  1|y|Y|yes|YES|true|TRUE) ASSUME_YES=1; NONINTERACTIVE=1 ;;
+  *) ASSUME_YES=0 ;;
+esac
+case "$NONINTERACTIVE" in
+  1|y|Y|yes|YES|true|TRUE) NONINTERACTIVE=1 ;;
+  *) NONINTERACTIVE=0 ;;
+esac
+LAMPA_MODE="${LAMPA_MODE:-}"
+LAMPA_LANG="${LAMPA_LANG:-}"
+
 # --------------------------------------------------------------------------
 # Small helpers
 # --------------------------------------------------------------------------
@@ -83,6 +109,10 @@ if ( : </dev/tty ) 2>/dev/null; then
 fi
 
 UI_LANG="ru"
+case "$LAMPA_LANG" in
+  en|EN|English|english) UI_LANG="en" ;;
+  ru|RU|Russian|russian) UI_LANG="ru" ;;
+esac
 
 # --------------------------------------------------------------------------
 # Colours and little UI helpers
@@ -235,6 +265,10 @@ die() {
 ask() {
   _prompt=$1
   _default=${2-}
+  if [ "$NONINTERACTIVE" = "1" ]; then
+    ANSWER="$_default"
+    return 0
+  fi
   if [ -n "$TTY" ]; then
     printf '%s%s%s' "$C_CYAN" "$_prompt" "$C_RESET" >"$TTY"
     IFS= read -r ANSWER <"$TTY" || ANSWER=""
@@ -251,6 +285,10 @@ ask() {
 ask_secret() {
   _prompt=$1
   _default=${2-}
+  if [ "$NONINTERACTIVE" = "1" ]; then
+    ANSWER="$_default"
+    return 0
+  fi
   if [ -n "$TTY" ]; then
     printf '%s%s%s' "$C_CYAN" "$_prompt" "$C_RESET" >"$TTY"
     if command -v stty >/dev/null 2>&1; then
@@ -272,14 +310,22 @@ ask_secret() {
 }
 
 confirm() {
-  if [ "${2:-n}" = "y" ]; then
-    ask "$1 [Y/n]: " "y"
+  _prompt=$1
+  _default=${2:-n}
+  if [ "$NONINTERACTIVE" = "1" ]; then
+    case "$_default" in
+      y|Y|yes|YES|Yes|да|Да|д|Д) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  if [ "$_default" = "y" ]; then
+    ask "$_prompt [Y/n]: " "y"
     case "$ANSWER" in
       n|N|no|NO|No|нет|Нет|н|Н) return 1 ;;
       *) return 0 ;;
     esac
   fi
-  ask "$1 [y/N]: " "n"
+  ask "$_prompt [y/N]: " "n"
   case "$ANSWER" in
     y|Y|yes|YES|Yes|да|Да|д|Д) return 0 ;;
     *) return 1 ;;
@@ -418,6 +464,139 @@ file_hash() {
   fi
 }
 
+verify_sha256() {
+  _file=$1
+  _expected=$2
+  _label=$3
+  [ -n "$_expected" ] || return 0
+  if ! command -v sha256sum >/dev/null 2>&1; then
+    die2 "sha256sum не найден: невозможно проверить $_label" "sha256sum is missing: cannot verify $_label"
+  fi
+  _actual=$(sha256sum "$_file" 2>/dev/null | awk '{print $1}')
+  if [ "$_actual" != "$_expected" ]; then
+    die2 "Контрольная сумма $_label не совпадает" "Checksum mismatch for $_label"
+  fi
+  ok_line "$_label: SHA-256 OK" "$_label: SHA-256 OK"
+}
+
+check_platform() {
+  case "$(uname -s 2>/dev/null || printf unknown)" in
+    Linux) ;;
+    *) die2 "Поддерживается только Linux" "Only Linux is supported" ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64) TS_ARCH="amd64" ;;
+    aarch64|arm64) TS_ARCH="arm64" ;;
+    armv7l|armv7) TS_ARCH="arm7" ;;
+    i386|i686) TS_ARCH="386" ;;
+    *) die2 "Неизвестная архитектура: $(uname -m)" "Unknown architecture: $(uname -m)" ;;
+  esac
+}
+
+check_python_version() {
+  _pyver=$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null || true)
+  if [ -z "$_pyver" ] || ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
+    die2 "Нужен Python 3.8+ (найден ${_pyver:-нет})" "Python 3.8+ is required (found ${_pyver:-none})"
+  fi
+}
+
+check_root_path() {
+  case "$ROOT" in
+    /|/bin|/boot|/dev|/etc|/lib|/lib64|/proc|/run|/sbin|/sys|/usr|/var|/opt)
+      die2 "Нельзя устанавливать прямо в $ROOT" "Refusing to install directly into $ROOT" ;;
+  esac
+  if [ -f "$ROOT" ]; then
+    die2 "$ROOT — это файл, нужен каталог" "$ROOT is a file, a directory is required"
+  fi
+}
+
+check_disk_space() {
+  _mode=${1:-warn}
+  _probe=$ROOT
+  while [ ! -d "$_probe" ] && [ "$_probe" != "/" ]; do
+    _next=$(dirname "$_probe")
+    [ "$_next" = "$_probe" ] && break
+    _probe=$_next
+  done
+  _free=$(df -Pk "$_probe" 2>/dev/null | awk 'NR==2 {print $4}')
+  case "$_free" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  _mb=$((_free / 1024))
+  if [ "$_mode" = "strict" ] && [ "$_mb" -lt 2048 ]; then
+    die2 "Мало места в $_probe: ${_mb} МБ (нужно минимум 2048 МБ)" "Not enough space in $_probe: ${_mb} MB (need at least 2048 MB)"
+  fi
+  if [ "$_mb" -lt 10240 ]; then
+    warn2 "Мало места в $_probe: ${_mb} МБ. Медиатеке нужно значительно больше." "Low space in $_probe: ${_mb} MB. A media library needs much more."
+  fi
+}
+
+check_ports_unique() {
+  _seen=""
+  _ports="$LAMPA_PORT $MEDIA_API_PORT $TORRSERVER_PORT $JACKETT_PORT $QBITTORRENT_PORT $FLARESOLVERR_PORT"
+  [ "$INSTALL_JELLYFIN" = "1" ] && _ports="$_ports $JELLYFIN_PORT"
+  for _p in $_ports; do
+    [ -n "$_p" ] || continue
+    case " $_seen " in
+      *" $_p "*) die2 "Порт $_p назначен нескольким сервисам" "Port $_p is assigned to more than one service" ;;
+    esac
+    _seen="$_seen $_p"
+  done
+  case " $_seen " in
+    *" 6881 "*) die2 "Порт 6881 занят торрент-клиентом; выберите другой порт сервиса" "Port 6881 belongs to the torrent client; choose another service port" ;;
+  esac
+}
+
+port_in_use_tcp() {
+  _p=$1
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltn 2>/dev/null | awk -v p=":$_p" 'NR > 1 && substr($4, length($4) - length(p) + 1) == p { found = 1 } END { exit found ? 0 : 1 }'
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$_p" -sTCP:LISTEN >/dev/null 2>&1
+  elif command -v netstat >/dev/null 2>&1; then
+    netstat -ltn 2>/dev/null | awk -v p=":$_p" 'NR > 2 && substr($4, length($4) - length(p) + 1) == p { found = 1 } END { exit found ? 0 : 1 }'
+  else
+    return 1
+  fi
+}
+
+port_in_use_udp() {
+  _p=$1
+  if command -v ss >/dev/null 2>&1; then
+    ss -lun 2>/dev/null | awk -v p=":$_p" 'NR > 1 && substr($4, length($4) - length(p) + 1) == p { found = 1 } END { exit found ? 0 : 1 }'
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iUDP:"$_p" >/dev/null 2>&1
+  elif command -v netstat >/dev/null 2>&1; then
+    netstat -lun 2>/dev/null | awk -v p=":$_p" 'NR > 2 && substr($4, length($4) - length(p) + 1) == p { found = 1 } END { exit found ? 0 : 1 }'
+  else
+    return 1
+  fi
+}
+
+check_ports_free() {
+  [ "${LAMPA_SKIP_PORT_CHECK:-0}" = "1" ] && return 0
+  _busy=""
+  _ports="$LAMPA_PORT $MEDIA_API_PORT $TORRSERVER_PORT $JACKETT_PORT $QBITTORRENT_PORT $FLARESOLVERR_PORT"
+  [ "$INSTALL_JELLYFIN" = "1" ] && _ports="$_ports $JELLYFIN_PORT"
+  for _p in $_ports; do
+    port_in_use_tcp "$_p" && _busy="$_busy $_p/tcp"
+  done
+  port_in_use_tcp 6881 && _busy="$_busy 6881/tcp"
+  port_in_use_udp 6881 && _busy="$_busy 6881/udp"
+  if [ -n "$_busy" ]; then
+    die2 "Порты уже заняты:$_busy. Остановите старый стек или выберите другие порты. Пропустить проверку: LAMPA_SKIP_PORT_CHECK=1" \
+      "Ports already in use:$_busy. Stop the old stack or choose other ports. Skip the check: LAMPA_SKIP_PORT_CHECK=1"
+  fi
+}
+
+check_preflight() {
+  _mode=${1:-warn}
+  check_root_path
+  check_ports_unique
+  [ "$_mode" = "fresh" ] && check_ports_free
+  check_disk_space "$([ "$_mode" = "fresh" ] && printf strict || printf warn)"
+}
+
 # --------------------------------------------------------------------------
 # Prerequisites
 # --------------------------------------------------------------------------
@@ -446,13 +625,15 @@ install_pkgs() {
 }
 
 check_prerequisites() {
+  check_platform
+
   _missing=""
   for _cmd in curl tar python3 ffmpeg ffprobe; do
     command -v "$_cmd" >/dev/null 2>&1 || _missing="$_missing $_cmd"
   done
   if [ -n "$_missing" ]; then
     log2 "Не найдены:$_missing" "Missing:$_missing"
-    if confirm2 "Установить недостающие пакеты (python3, ffmpeg, curl, tar)?" "Install the missing packages (python3, ffmpeg, curl, tar)?"; then
+    if [ "$ASSUME_YES" = "1" ] || confirm2 "Установить недостающие пакеты (python3, ffmpeg, curl, tar)?" "Install the missing packages (python3, ffmpeg, curl, tar)?"; then
       install_pkgs python3 ffmpeg curl tar || die2 "Не удалось установить пакеты:$_missing" "Could not install packages:$_missing"
     else
       die2 "Установите вручную:$_missing" "Install them manually:$_missing"
@@ -460,13 +641,15 @@ check_prerequisites() {
   fi
 
   if ! command -v docker >/dev/null 2>&1; then
-    if confirm2 "Docker не найден. Установить Docker?" "Docker was not found. Install Docker?"; then
+    if [ "$ASSUME_YES" = "1" ] || confirm2 "Docker не найден. Установить Docker?" "Docker was not found. Install Docker?"; then
       curl -fsSL https://get.docker.com | sh || die2 "Не удалось установить Docker" "Could not install Docker"
       systemctl enable --now docker >/dev/null 2>&1 || true
     else
       die2 "Docker обязателен" "Docker is required"
     fi
   fi
+
+  check_python_version
 
   if docker compose version >/dev/null 2>&1; then
     COMPOSE="docker compose"
@@ -501,6 +684,7 @@ prepare_source() {
   for _url in "$REPO_ARCHIVE" "${REPO_URL%.git}/archive/refs/heads/main.tar.gz"; do
     if spin "$(pick 'Скачиваю архив проекта...' 'Downloading the project archive...')" \
          curl -fsSL "$_url" -o "$WORKDIR/repo.tar.gz"; then
+      verify_sha256 "$WORKDIR/repo.tar.gz" "$REPO_ARCHIVE_SHA256" "$(pick 'архив проекта' 'project archive')"
       mkdir -p "$WORKDIR/repo"
       tar -xzf "$WORKDIR/repo.tar.gz" -C "$WORKDIR/repo" --strip-components=1 2>/dev/null || continue
       SRC="$WORKDIR/repo"
@@ -525,9 +709,48 @@ install_lampa_files() {
        curl -fsSL "$LAMPA_URL" -o "$_tmp/lampa.tar.gz"; then
     die2 "Не удалось скачать Lampa" "Could not download Lampa"
   fi
+  verify_sha256 "$_tmp/lampa.tar.gz" "$LAMPA_SHA256" "Lampa"
   tar -xzf "$_tmp/lampa.tar.gz" -C "$_tmp" --strip-components=1 || die2 "Не удалось распаковать Lampa" "Could not unpack Lampa"
   cp -a "$_tmp/." "$_html/"
   ok_line "Lampa: файлы установлены" "Lampa: files installed"
+}
+
+install_lampa_nginx() {
+  mkdir -p "$ROOT/lampa"
+  if [ -f "$SRC/lampa/nginx.conf" ]; then
+    cp "$SRC/lampa/nginx.conf" "$ROOT/lampa/nginx.conf"
+    return 0
+  fi
+  cat >"$ROOT/lampa/nginx.conf" <<'EOF'
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    charset utf-8;
+    charset_types text/css application/javascript application/json image/svg+xml;
+
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+    location = /setup.js {
+        add_header Cache-Control "no-store, no-cache, must-revalidate";
+        try_files $uri =404;
+    }
+
+    location ~* \.js$ {
+        try_files $uri =404;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+EOF
 }
 
 install_legal_docs() {
@@ -544,17 +767,12 @@ install_legal_docs() {
 }
 
 install_torrserver_binary() {
-  case "$(uname -m)" in
-    x86_64|amd64) TS_ARCH="amd64" ;;
-    aarch64|arm64) TS_ARCH="arm64" ;;
-    armv7l|armv7) TS_ARCH="arm7" ;;
-    i386|i686) TS_ARCH="386" ;;
-    *) die2 "Неизвестная архитектура: $(uname -m)" "Unknown architecture: $(uname -m)" ;;
-  esac
+  [ -n "$TS_ARCH" ] || check_platform
   TORRSERVER_BINARY="TorrServer-gst-linux-$TS_ARCH"
   _bin="$ROOT/torrserver-gst/$TORRSERVER_BINARY"
   mkdir -p "$ROOT/torrserver-gst"
   if [ -x "$_bin" ]; then
+    verify_sha256 "$_bin" "$TORRSERVER_SHA256" "TorrServer"
     ok_line "TorrServer: бинарник уже на месте" "TorrServer: binary already present"
     return 0
   fi
@@ -562,6 +780,7 @@ install_torrserver_binary() {
        curl -fL "$TORRSERVER_RELEASE/$TORRSERVER_BINARY" -o "$_bin"; then
     die2 "Не удалось скачать TorrServer" "Could not download TorrServer"
   fi
+  verify_sha256 "$_bin" "$TORRSERVER_SHA256" "TorrServer"
   chmod +x "$_bin"
 }
 
@@ -610,13 +829,18 @@ write_qbt_config() {
   _conf="$ROOT/qbittorrent/config/qBittorrent/qBittorrent.conf"
   mkdir -p "$(dirname "$_conf")"
   backup_file "$_conf"
-  python3 - "$_conf" "$QBT_USER" "$QBT_PASS" <<'PY'
+  _domains=${QBT_SERVER_DOMAINS:-localhost,127.0.0.1,$LAN_IP}
+  python3 - "$_conf" "$QBT_USER" "$QBT_PASS" "$_domains" "$QBT_CSRF" "$QBT_HOST_HEADER_VALIDATION" <<'PY'
 import base64
 import hashlib
 import os
 import sys
 
-path, user, password = sys.argv[1:4]
+path, user, password, domains, csrf, host_header = sys.argv[1:7]
+
+
+def flag(value):
+    return "true" if str(value).strip().lower() in ("1", "true", "yes", "on") else "false"
 salt = os.urandom(16)
 key = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, 100000)
 value = "@ByteArray(%s:%s)" % (
@@ -662,10 +886,10 @@ out.extend([
     "Username=%s" % user,
     'Password_PBKDF2="%s"' % value,
     "LocalHostAuth=false",
-    "HostHeaderValidation=false",
-    "CSRFProtection=false",
+    "HostHeaderValidation=%s" % flag(host_header),
+    "CSRFProtection=%s" % flag(csrf),
     "Address=*",
-    "ServerDomains=*",
+    "ServerDomains=%s" % domains,
 ])
 
 text = "\n".join(out) + "\n"
@@ -1951,6 +2175,7 @@ settings_questionnaire() {
 
 fresh_install() {
   fresh_questionnaire
+  check_preflight fresh
   check_prerequisites
   prepare_source
 
@@ -1976,6 +2201,7 @@ fresh_install() {
   install_legal_docs
 
   install_lampa_files
+  install_lampa_nginx
   cp "$SRC/modification.js" "$ROOT/lampa/html/plugins/modification.js"
   cp "$SRC/docker-compose.example.yml" "$ROOT/docker-compose.yml"
   cp "$SRC/torrserver-gst/Dockerfile" "$ROOT/torrserver-gst/Dockerfile"
@@ -2031,6 +2257,7 @@ fresh_install() {
 
 existing_install() {
   existing_questionnaire
+  check_preflight existing
   check_prerequisites
   prepare_source
 
@@ -2054,6 +2281,7 @@ existing_install() {
   chmod +x "$ROOT/scripts/prepare-lampa.py" "$ROOT/scripts/health.sh" "$ROOT/scripts/warm_indexer.py"
 
   install_legal_docs
+  install_lampa_nginx
 
   # Keep the compose file and TorrServer build in sync with the current
   # templates, but never overwrite the user's media paths or secrets.
@@ -2123,6 +2351,7 @@ existing_install() {
 
 settings_install() {
   settings_questionnaire
+  check_preflight settings
   check_prerequisites
   prepare_source
 
@@ -2133,6 +2362,7 @@ settings_install() {
   chmod +x "$ROOT/scripts/health.sh" "$ROOT/scripts/prepare-lampa.py" \
     "$ROOT/scripts/warm_indexer.py" 2>/dev/null || true
   install_legal_docs
+  install_lampa_nginx
   if [ ! -f "$ROOT/docker-compose.yml" ]; then
     cp "$SRC/docker-compose.example.yml" "$ROOT/docker-compose.yml"
   fi
@@ -2294,6 +2524,8 @@ print_summary() {
 }
 
 select_language() {
+  [ -n "$LAMPA_LANG" ] && return 0
+  [ "$NONINTERACTIVE" = "1" ] && return 0
   printf '\n  %sLanguage / Язык%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
   printf '  %s1)%s Русский\n' "$C_BOLD$C_CYAN" "$C_RESET"
   printf '  %s2)%s English\n\n' "$C_BOLD$C_CYAN" "$C_RESET"
@@ -2304,27 +2536,107 @@ select_language() {
   esac
 }
 
+usage() {
+  cat <<'EOF'
+Lampa Media Stack installer
+
+Usage:
+  sh install.sh [options]
+
+Options:
+  -y, --yes                 Unattended mode; use defaults and install missing packages/Docker
+      --non-interactive     Use defaults, but do not install missing dependencies automatically
+      --lang ru|en          Interface language
+      --mode fresh|existing|settings
+                            Skip the menu and run the selected mode
+  -h, --help                Show this help
+
+Useful environment variables:
+  LAMPA_INDEXERS / LAMPA_INDEXERS_FILE / LAMPA_INDEXERS_URL
+  LAMPA_SKIP_PORT_CHECK=1   Skip the preflight port check
+  LAMPA_SHA256, TORRSERVER_SHA256, REPO_ARCHIVE_SHA256
+                            Verify downloaded files when set
+  TORRSERVER_VERSION        TorrServer release tag (default: latest)
+  LAMPA_URL, TORRSERVER_RELEASE, REPO_URL, REPO_ARCHIVE
+                            Override download locations
+EOF
+}
+
 main() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -y|--yes)
+        ASSUME_YES=1
+        NONINTERACTIVE=1
+        ;;
+      --non-interactive|--unattended)
+        NONINTERACTIVE=1
+        ;;
+      --lang|--language)
+        shift
+        [ "$#" -gt 0 ] || die "--lang requires ru or en"
+        case "$1" in
+          ru|en) LAMPA_LANG="$1"; UI_LANG="$1" ;;
+          *) die "Unsupported language: $1" ;;
+        esac
+        ;;
+      --lang=*|--language=*)
+        _value=${1#*=}
+        case "$_value" in
+          ru|en) LAMPA_LANG="$_value"; UI_LANG="$_value" ;;
+          *) die "Unsupported language: $_value" ;;
+        esac
+        ;;
+      --mode)
+        shift
+        [ "$#" -gt 0 ] || die "--mode requires fresh, existing or settings"
+        LAMPA_MODE="$1"
+        ;;
+      --mode=*)
+        LAMPA_MODE=${1#*=}
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "Unknown option: $1 (use --help)"
+        ;;
+    esac
+    shift
+  done
+
+  case "$LAMPA_MODE" in
+    ''|fresh|existing|settings) ;;
+    *) die "Unknown mode: $LAMPA_MODE" ;;
+  esac
+
   banner prelang
   select_language
   need_root
   WORKDIR=$(mktemp -d)
   trap 'rm -rf "$WORKDIR"' EXIT INT TERM
 
-  banner
-  menu_opt 1 "Установить с нуля" "Fresh install"
-  menu_opt 2 "Настроить уже установленный экземпляр (полная / advanced)" "Configure an existing instance (full / advanced)"
-  menu_opt 3 "Изменить только настройки (PIN, пути, порты, gateway, индексы)" "Change settings only (PIN, paths, ports, gateway, indexers)"
-  menu_opt 4 "Выход" "Exit"
-  printf '\n'
-  ask2 "Выберите пункт [1]: " "Choose an option [1]: " "1"
-  case "$ANSWER" in
-    1) MODE="fresh" ;;
-    2) MODE="existing" ;;
-    3) MODE="settings" ;;
-    4|q|Q) exit 0 ;;
-    *) die2 "Неизвестный пункт: $ANSWER" "Unknown option: $ANSWER" ;;
-  esac
+  if [ -n "$LAMPA_MODE" ]; then
+    MODE="$LAMPA_MODE"
+  elif [ "$NONINTERACTIVE" = "1" ]; then
+    MODE="fresh"
+  else
+    banner
+    menu_opt 1 "Установить с нуля" "Fresh install"
+    menu_opt 2 "Настроить уже установленный экземпляр (полная / advanced)" "Configure an existing instance (full / advanced)"
+    menu_opt 3 "Изменить только настройки (PIN, пути, порты, gateway, индексы)" "Change settings only (PIN, paths, ports, gateway, indexers)"
+    menu_opt 4 "Выход" "Exit"
+    printf '\n'
+    ask2 "Выберите пункт [1]: " "Choose an option [1]: " "1"
+    case "$ANSWER" in
+      1) MODE="fresh" ;;
+      2) MODE="existing" ;;
+      3) MODE="settings" ;;
+      4|q|Q) exit 0 ;;
+      *) die2 "Неизвестный пункт: $ANSWER" "Unknown option: $ANSWER" ;;
+    esac
+  fi
 
   case "$MODE" in
     fresh) fresh_install ;;

@@ -4,6 +4,18 @@ A self-hosted “search → download → library → playback” stack for
 [Lampa](https://github.com/yumata/lampa), built around qBittorrent, Jackett,
 FlareSolverr, TorrServer and an optional Jellyfin.
 
+**What you get:** one server and one web UI. Search the indexers you already
+use, start watching a torrent immediately, and keep the same card, resume
+point and library entry when the download finishes. Local files use Lampa's
+native player, so there is no second interface to learn. Everything runs on
+your own hardware; the stack does not require an account or a cloud service.
+
+**One-command install:**
+
+```bash
+curl -fsSL https://git.entitybtw.ru/entitybtw/lampa-media-stack/raw/main/install.sh | sudo sh
+```
+
 The stack is deliberately small:
 
 * **TorrServer** streams torrents and can transcode AC3/DTS audio with
@@ -26,9 +38,16 @@ The stack is deliberately small:
 
 ## Screenshots
 
+**Library.** Posters, disk usage and folder actions in one screen.
+
 ![Library with posters, disk usage and folder actions](docs/screenshots/library.jpg)
 
+**Movie card.** Torrents, trailers and the downloaded local copy in the same
+source list; the local file opens in Lampa's own player.
+
 ![Movie card with torrent, trailer and local sources](docs/screenshots/movie-card.jpg)
+
+**Downloads.** Live progress, pause/resume and the exact download scope.
 
 ![Downloads with progress and status](docs/screenshots/downloads.jpg)
 
@@ -265,6 +284,8 @@ to their respective rights holders and are shown for illustration only.*
 ├── health.sh                     # end-to-end health check
 ├── docker-compose.example.yml    # Docker stack example
 ├── compose.env.example           # variables for docker compose
+├── lampa/
+│   └── nginx.conf                # static nginx config for the Lampa container
 ├── torrserver-gst/
 │   ├── Dockerfile                # Debian + GStreamer + TorrServer
 │   └── docker-entrypoint.sh
@@ -349,6 +370,25 @@ qBittorrent, Jellyfin).  Everything it writes stays on the server: `.env`,
 `secrets/secrets.json`, `/etc/default/media-api` and the generated `setup.js`.
 None of those files belong in the repository.
 
+For automation, skip the questionnaire:
+
+```bash
+# Use defaults, install missing packages and Docker, start a fresh install.
+curl -fsSL https://git.entitybtw.ru/entitybtw/lampa-media-stack/raw/main/install.sh \
+  | sudo sh -s -- -y --lang en --mode fresh
+```
+
+`--non-interactive` uses the same defaults but never installs packages or
+Docker; `LAMPA_YES=1` is the environment equivalent of `-y`.  `--lang`,
+`--mode`, `--yes` and all environment variables are listed by
+`sh install.sh --help`.
+
+Downloads can be pinned and verified: set `TORRSERVER_VERSION` to a release
+tag and provide `LAMPA_SHA256`, `TORRSERVER_SHA256` and
+`REPO_ARCHIVE_SHA256`.  The installer refuses a file whose checksum does not
+match.  For a fully reproducible install, keep those values next to your
+deployment configuration.
+
 ### Manual installation
 
 The examples below use `/opt/media` as the installation root and
@@ -371,6 +411,7 @@ sudo cp media_api.py player.html /opt/media/api/
 sudo cp warm_indexer.py health.sh prepare-lampa.py /opt/media/scripts/
 sudo cp modification.js /opt/media/lampa/html/plugins/
 sudo cp setup.js /opt/media/lampa/html/
+sudo cp lampa/nginx.conf /opt/media/lampa/nginx.conf
 sudo cp media-api.service media-indexer-warm.service media-indexer-warm.timer /etc/systemd/system/
 ```
 
@@ -575,6 +616,11 @@ cd /opt/media/lampa/html
 # Download the latest release from https://github.com/yumata/lampa
 # and extract it here, preserving setup.js and plugins/modification.js.
 ```
+
+The example compose file mounts `lampa/nginx.conf` into the Lampa container.
+It serves `setup.js` without caching and returns a real 404 for a missing
+plugin instead of `index.html` (which the browser would try to parse as
+JavaScript).
 
 Make sure `index.html` loads `setup.js` before the app:
 
@@ -1069,6 +1115,32 @@ of TorrServer and works without it.
 * AC3/DTS is not supported by the client and GStreamer transcoding is off.
 * Enable `torrserver_gts` in Lampa and `TranscodeAVI` in TorrServer.
 * Check the client’s audio track and volume.
+
+### Local playback fails with `manifestLoadError`
+
+The player shows this when `/hls/index.m3u8` loads but points at a source
+that ffmpeg cannot read. On an older installation the usual cause is a
+relative media path in `/etc/default/media-api`:
+
+```sh
+MOVIES_DIR=./content/movies
+SERIES_DIR=./content/series
+```
+
+The API starts in the install root, so reading the library works, but ffmpeg
+runs inside its own cache directory. A relative source path points at
+nothing, the playlist stays empty and hls.js reports `manifestLoadError`.
+Current `media_api.py` resolves every media path to an absolute path at
+startup. Update it and restart:
+
+```bash
+sudo systemctl restart media-api
+journalctl -u media-api -n 50 --no-pager
+```
+
+If the error appears only for torrents, it is TorrServer's manifest, not the
+local HLS path: check `docker logs torrserver` and whether the torrent is
+streamable.
 
 ### Local playback does not start
 

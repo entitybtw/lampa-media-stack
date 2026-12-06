@@ -5,6 +5,18 @@
 вокруг qBittorrent, Jackett, FlareSolverr, TorrServer и (опционально)
 Jellyfin.
 
+**Что вы получаете:** один сервер и один веб-интерфейс. Ищите по своим
+индексам, запускайте торрент сразу и продолжайте с того же места, с той же
+карточкой и записью в медиатеке после скачивания. Локальные файлы играет
+нативный плеер Lampa — второй интерфейс учить не нужно. Всё работает на
+вашем железе, без аккаунта и облака.
+
+**Установка одной командой:**
+
+```bash
+curl -fsSL https://git.entitybtw.ru/entitybtw/lampa-media-stack/raw/main/install.sh | sudo sh
+```
+
 Стек намеренно небольшой:
 
 * **TorrServer** раздаёт торренты и умеет транскодировать AC3/DTS через
@@ -29,9 +41,16 @@ Jellyfin.
 
 ## Скриншоты
 
+**Медиатека.** Постеры, занятое место и действия с папками на одном экране.
+
 ![Медиатека с постерами, занятым местом и действиями с папками](docs/screenshots/library.jpg)
 
+**Карточка фильма.** Торренты, трейлеры и скачанная локальная копия в одном
+списке источников; локальный файл открывается в родном плеере Lampa.
+
 ![Карточка фильма с торрентами, трейлерами и локальными источниками](docs/screenshots/movie-card.jpg)
+
+**Скачивания.** Прогресс, пауза/продолжение и точный объём загрузки.
 
 ![Скачивания с прогрессом и статусом](docs/screenshots/downloads.jpg)
 
@@ -273,6 +292,8 @@ Jellyfin.
 ├── health.sh                     # полная проверка стека
 ├── docker-compose.example.yml    # пример Docker-стека
 ├── compose.env.example           # переменные для docker compose
+├── lampa/
+│   └── nginx.conf                # статический nginx-конфиг контейнера Lampa
 ├── torrserver-gst/
 │   ├── Dockerfile                # Debian + GStreamer + TorrServer
 │   └── docker-entrypoint.sh
@@ -360,6 +381,24 @@ Jellyfin).  Всё, что он записывает, остаётся на се
 `secrets/secrets.json`, `/etc/default/media-api` и сгенерированный
 `setup.js`. Эти файлы не должны попадать в репозиторий.
 
+Для автоматизации без вопросов:
+
+```bash
+# Значения по умолчанию, установка пакетов/Docker, новая установка.
+curl -fsSL https://git.entitybtw.ru/entitybtw/lampa-media-stack/raw/main/install.sh \
+  | sudo sh -s -- -y --lang ru --mode fresh
+```
+
+`--non-interactive` берёт те же значения по умолчанию, но не устанавливает
+пакеты и Docker; `LAMPA_YES=1` — то же самое, что `-y`.  `--lang`, `--mode`,
+`--yes` и все переменные окружения перечислены в `sh install.sh --help`.
+
+Загрузки можно закрепить и проверить: укажите `TORRSERVER_VERSION` с тегом
+релиза и задайте `LAMPA_SHA256`, `TORRSERVER_SHA256` и
+`REPO_ARCHIVE_SHA256`.  Установщик откажется использовать файл с неверной
+контрольной суммой.  Для полностью воспроизводимой установки храните эти
+значения рядом с конфигурацией развёртывания.
+
 ### Ручная установка
 
 Примеры используют `/opt/media` как корень установки и `YOUR_LAN_IP` как
@@ -382,6 +421,7 @@ sudo cp media_api.py player.html /opt/media/api/
 sudo cp warm_indexer.py health.sh prepare-lampa.py /opt/media/scripts/
 sudo cp modification.js /opt/media/lampa/html/plugins/
 sudo cp setup.js /opt/media/lampa/html/
+sudo cp lampa/nginx.conf /opt/media/lampa/nginx.conf
 sudo cp media-api.service media-indexer-warm.service media-indexer-warm.timer /etc/systemd/system/
 ```
 
@@ -567,6 +607,11 @@ cd /opt/media/lampa/html
 # Скачайте последний релиз с https://github.com/yumata/lampa
 # и распакуйте здесь, сохранив setup.js и plugins/modification.js.
 ```
+
+Пример compose подключает `lampa/nginx.conf` внутрь контейнера Lampa.
+Конфиг отдаёт `setup.js` без кэширования и возвращает настоящий 404 для
+отсутствующего плагина вместо `index.html` (браузер попытался бы разобрать
+его как JavaScript).
 
 Убедитесь, что `index.html` подключает `setup.js` до приложения:
 
@@ -1087,6 +1132,32 @@ GStreamer. Локальный HLS-транскодер в `media-api` не за�
 * Клиент не поддерживает AC3/DTS, а GStreamer-транскодирование выключено.
 * Включите `torrserver_gts` в Lampa и `TranscodeAVI` в TorrServer.
 * Проверьте аудиодорожку и громкость клиента.
+
+### Локальное воспроизведение падает с `manifestLoadError`
+
+Плеер показывает эту ошибку, когда `/hls/index.m3u8` загружается, но
+указывает на источник, который ffmpeg не может прочитать. В старой
+установке обычная причина — относительный путь в `/etc/default/media-api`:
+
+```sh
+MOVIES_DIR=./content/movies
+SERIES_DIR=./content/series
+```
+
+API стартует из корня установки, поэтому чтение медиатеки работает, но
+ffmpeg запускается в своём каталоге кэша. Относительный путь указывает в
+пустоту, плейлист остаётся пустым, а hls.js сообщает `manifestLoadError`.
+Текущий `media_api.py` приводит все медиа-пути к абсолютным при старте.
+Обновите его и перезапустите сервис:
+
+```bash
+sudo systemctl restart media-api
+journalctl -u media-api -n 50 --no-pager
+```
+
+Если ошибка только на торрентах, это манифест TorrServer, а не локальный
+HLS: проверьте `docker logs torrserver` и доступен ли торрент для
+стриминга.
 
 ### Локальное воспроизведение не запускается
 
