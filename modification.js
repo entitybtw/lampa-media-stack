@@ -2329,6 +2329,12 @@
         }
         if (!desktop && platform.macOS) desktop = platform.macOS();
         if (!desktop && platform.screen) desktop = platform.screen('mobile');
+        // A Linux/Chrome desktop is not always reported as "browser" by
+        // Lampa, so use a fine pointer as a final hint (TV remotes are not
+        // fine pointers).
+        if (!desktop && platform.tv && !platform.tv() && window.matchMedia) {
+          try { desktop = window.matchMedia('(pointer: fine)').matches; } catch (e) {}
+        }
         if (desktop) mode = 'integrate';
       }
     } catch (e) {}
