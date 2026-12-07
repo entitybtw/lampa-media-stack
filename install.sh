@@ -1647,6 +1647,28 @@ jackett_ensure_running() {
   return 1
 }
 
+# Jackett is restarted after an indexer config change.  Wait for its port to
+# come back before the health check, otherwise a normal restart is reported as
+# a broken service.  If it stays down, fall back to the full diagnostics.
+ensure_jackett_ready() {
+  _ejr_port=${JACKETT_PORT:-9117}
+  if jackett_responds "$_ejr_port"; then
+    return 0
+  fi
+  lprintf '  Жду Jackett после перезапуска...\n' '  Waiting for Jackett after the restart...\n'
+  _ejr_i=0
+  while [ "$_ejr_i" -lt 60 ]; do
+    if jackett_responds "$_ejr_port"; then
+      ok_line "Jackett снова отвечает" "Jackett is responding again"
+      return 0
+    fi
+    _ejr_i=$((_ejr_i + 1))
+    sleep 1
+  done
+  jackett_ensure_running "${ROOT:-$DEFAULT_ROOT}" || true
+  return 0
+}
+
 # --------------------------------------------------------------------------
 # Indexers
 # --------------------------------------------------------------------------
@@ -3203,6 +3225,7 @@ fresh_install() {
 
   start_media_api || true
 
+  ensure_jackett_ready
   log2 "Проверяю стек..." "Checking the stack..."
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
     LAMPA_PORT="$LAMPA_PORT" JACKETT_PORT="$JACKETT_PORT" TORRSERVER_PORT="$TORRSERVER_PORT" \
@@ -3299,6 +3322,7 @@ existing_install() {
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
+  ensure_jackett_ready
   log2 "Проверяю стек..." "Checking the stack..."
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
     LAMPA_PORT="$LAMPA_PORT" JACKETT_PORT="$JACKETT_PORT" TORRSERVER_PORT="$TORRSERVER_PORT" \
@@ -3372,6 +3396,7 @@ settings_install() {
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
+  ensure_jackett_ready
   log2 "Проверяю стек..." "Checking the stack..."
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
     LAMPA_PORT="$LAMPA_PORT" JACKETT_PORT="$JACKETT_PORT" TORRSERVER_PORT="$TORRSERVER_PORT" \
@@ -3480,6 +3505,7 @@ update_install() {
     ok_line "Плагин Lampa обновлён" "Lampa plugin updated"
   fi
 
+  ensure_jackett_ready
   log2 "Проверяю стек..." "Checking the stack..."
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
     LAMPA_PORT="$LAMPA_PORT" JACKETT_PORT="$JACKETT_PORT" TORRSERVER_PORT="$TORRSERVER_PORT" \

@@ -31,6 +31,24 @@ check() {
   echo "ok    $name"
 }
 
+# Jackett is restarted by an update and can take a few seconds to open its
+# port again.  Wait for the web UI before testing the API, otherwise a normal
+# restart looks like a broken stack.
+jackett_wait() {
+  local i=0 max=45 code
+  [ "$QUICK" = "1" ] && max=20
+  while [ "$i" -lt "$max" ]; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+      "http://127.0.0.1:$JACKETT_PORT/UI/Login" 2>/dev/null || true)
+    case "$code" in
+      200|204|301|302|401|403) return 0 ;;
+    esac
+    i=$((i + 1))
+    sleep 1
+  done
+  return 1
+}
+
 if [ "$JELLYFIN_ENABLED" = "1" ]; then
   check "Jellyfin" "http://127.0.0.1:$JELLYFIN_PORT/health"
 fi
@@ -61,11 +79,14 @@ else
 fi
 
 jackett_key=$(python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "jackett/config/Jackett/ServerConfig.json")))["APIKey"])' 2>/dev/null || true)
-if [ -n "$jackett_key" ]; then
-  check "Jackett" "http://127.0.0.1:$JACKETT_PORT/api/v2.0/indexers/all/results/torznab/api?apikey=${jackett_key}&t=caps" "<caps>"
-else
+if [ -z "$jackett_key" ]; then
   echo "FAIL  Jackett (no API key)"
   fail=1
+elif ! jackett_wait; then
+  echo "FAIL  Jackett (not responding on 127.0.0.1:$JACKETT_PORT)"
+  fail=1
+else
+  check "Jackett" "http://127.0.0.1:$JACKETT_PORT/api/v2.0/indexers/all/results/torznab/api?apikey=${jackett_key}&t=caps" "<caps>"
 fi
 
 # The aggregate feed should answer with at least one release.  A cold indexer
