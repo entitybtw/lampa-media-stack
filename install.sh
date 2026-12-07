@@ -626,6 +626,54 @@ install_pkgs() {
   fi
 }
 
+# Install the Compose plugin when Docker itself is already present but the
+# plugin is missing (common with distro-packaged Docker).  Try the distro
+# packages first and fall back to Docker's official CLI plugin binary.
+ensure_compose() {
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE="docker compose"
+    return 0
+  fi
+  if command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE="docker-compose"
+    return 0
+  fi
+
+  for _pkg in docker-compose-plugin docker-compose-v2 docker-compose; do
+    install_pkgs "$_pkg" >/dev/null 2>&1 || true
+    if docker compose version >/dev/null 2>&1; then
+      COMPOSE="docker compose"
+      return 0
+    fi
+    if command -v docker-compose >/dev/null 2>&1; then
+      COMPOSE="docker-compose"
+      return 0
+    fi
+  done
+
+  _arch=$(uname -m 2>/dev/null || echo x86_64)
+  case "$_arch" in
+    x86_64|amd64) _arch=x86_64 ;;
+    aarch64|arm64) _arch=aarch64 ;;
+    armv7l|armv7) _arch=armv7 ;;
+    *) return 1 ;;
+  esac
+  _dir="/usr/local/lib/docker/cli-plugins"
+  mkdir -p "$_dir" || return 1
+  _tmp="$_dir/docker-compose.tmp.$$"
+  if curl -fsSL --max-time 180 \
+      "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$_arch" \
+      -o "$_tmp" 2>/dev/null; then
+    chmod +x "$_tmp" && mv "$_tmp" "$_dir/docker-compose"
+    if docker compose version >/dev/null 2>&1; then
+      COMPOSE="docker compose"
+      return 0
+    fi
+  fi
+  rm -f "$_tmp" 2>/dev/null || true
+  return 1
+}
+
 check_prerequisites() {
   check_platform
 
@@ -658,7 +706,11 @@ check_prerequisites() {
   elif command -v docker-compose >/dev/null 2>&1; then
     COMPOSE="docker-compose"
   else
-    die2 "Нужен Docker Compose v2 (docker compose) или docker-compose" "Docker Compose v2 (docker compose) or docker-compose is required"
+    if [ "$ASSUME_YES" = "1" ] || confirm2 "Docker Compose не найден. Установить Docker Compose?" "Docker Compose was not found. Install Docker Compose?"; then
+      ensure_compose || die2 "Не удалось установить Docker Compose. Установите пакет docker-compose-plugin (или docker-compose) и повторите." "Could not install Docker Compose. Install the docker-compose-plugin (or docker-compose) package and try again."
+    else
+      die2 "Docker Compose обязателен: установите docker-compose-plugin или docker-compose" "Docker Compose is required: install docker-compose-plugin or docker-compose"
+    fi
   fi
 
   if ! command -v systemctl >/dev/null 2>&1; then
@@ -1288,6 +1340,15 @@ EOF
   printf '\n'
 }
 
+# Open Jackett's live catalogue from the installer.  The tool prints the
+# tracker list with numbers and explanations, asks for logins/passkeys only
+# where they are needed, and writes nothing to this repository.
+browse_indexers_now() {
+  _tool="$ROOT/scripts/indexer_tool.py"
+  [ -f "$_tool" ] || return 1
+  python3 "$_tool" --url "http://127.0.0.1:$JACKETT_PORT" --media-root "$ROOT" browse
+}
+
 select_indexers() {
   _current=${1-}
 
@@ -1299,20 +1360,30 @@ select_indexers() {
   fi
 
   _list=$(list_indexers)
+  _browsed=0
   if [ -z "$_list" ]; then
     lprintf '\n  В Jackett пока нет добавленных индексов.\n' '\n  No indexers have been added to Jackett yet.\n'
-    lprintf '  Откройте http://%s:%s/ , добавьте нужные индексы и вернитесь сюда.\n' '  Open http://%s:%s/ , add the indexers you need and come back here.\n' "$LAN_IP" "$JACKETT_PORT"
-    lprintf '  Или добавьте индекс из каталога Jackett: пункт 4 главного меню.\n' '  Or add an indexer from the Jackett catalogue: menu option 4.\n'
-    ask2 "  Нажмите Enter, чтобы проверить снова, или введите ID через запятую: " "  Press Enter to check again, or enter comma-separated IDs: " ""
-    _manual=$ANSWER
-    if [ -n "$_manual" ]; then
-      INDEXER_ALLOWLIST=$(printf '%s' "$_manual" | tr -d ' ' | tr ',' '\n' | sed '/^$/d' | paste -sd, -)
-      INDEXER_PRIORITY="$INDEXER_ALLOWLIST"
+    lprintf '  Индекс — это трекер, через который ищутся раздачи.\n' '  An indexer is a tracker that provides search results.\n'
+    lprintf '  Jackett уже содержит каталог: выберите нужные индексы из списка,\n' '  Jackett already ships a catalogue: pick the indexers you need from the list,\n'
+    lprintf '  затем введите логин, пароль или ключ, если он требуется.\n' '  then enter a login, password or key only if it is required.\n'
+    if [ "$NONINTERACTIVE" != "1" ]; then
+      if confirm2 "  Показать каталог Jackett и добавить индексы?" "  Show the Jackett catalogue and add indexers?" "y"; then
+        browse_indexers_now || warn2 "Не удалось открыть каталог Jackett. Его можно открыть позже: пункт 4 главного меню." "Could not open the Jackett catalogue. You can do it later with menu option 4."
+        _browsed=1
+        sleep 1
+        _list=$(list_indexers)
+      fi
+    fi
+    if [ -z "$_list" ]; then
+      lprintf '  Индексы можно добавить позже: пункт 4 главного меню.\n' '  You can add indexers later: menu option 4.\n'
+      INDEXER_ALLOWLIST=""
+      INDEXER_PRIORITY=""
       return 0
     fi
-    _list=$(list_indexers)
-    if [ -z "$_list" ]; then
-      warn2 "Индексы не найдены. Их можно добавить позже и перезапустить установщик." "No indexers found. You can add them later and re-run the installer."
+    if [ "$_browsed" = "1" ]; then
+      # The catalogue picker already showed the names and asked for
+      # credentials.  Use every indexer just added; an empty allowlist means
+      # "all configured indexers".
       INDEXER_ALLOWLIST=""
       INDEXER_PRIORITY=""
       return 0
@@ -1971,6 +2042,8 @@ fresh_questionnaire() {
     log2 "Сгенерирован пароль qBittorrent: $QBT_PASS" "Generated qBittorrent password: $QBT_PASS"
   fi
 
+  lprintf '\n  PIN — это код для подтверждения скачивания и удаления файлов в Lampa.\n' '\n  The PIN confirms downloads and file deletion in Lampa.\n'
+  lprintf '  Он должен состоять из 4-12 цифр; храните его отдельно от медиатеки.\n' '  It must contain 4-12 digits; keep it separate from the media library.\n\n'
   _pin=$(rand_pin)
   while :; do
     ask2 "PIN для скачивания, только цифры [$_pin]: " "Download PIN, digits only [$_pin]: " ""
@@ -1988,23 +2061,9 @@ fresh_questionnaire() {
   ask_pin_policy
   ask_pin_session
 
-  ask2 "URL публичного мета-поиска (необязательно, можно оставить пустым): " "Public meta-search URL (optional, leave empty to disable): " "$META_SEARCH_BASE"
-  META_SEARCH_BASE=$ANSWER
-  if [ -n "$META_SEARCH_BASE" ]; then
-    ask2 "Название мета-поиска в интерфейсе [$META_SEARCH_NAME]: " "Meta-search display name [$META_SEARCH_NAME]: " "$META_SEARCH_NAME"
-    META_SEARCH_NAME=$ANSWER
-  fi
-
-  if [ -z "$INDEXERS_INLINE" ] && [ -z "$INDEXERS_FILE" ] && [ -z "$INDEXERS_URL" ]; then
-    ask2 "URL или путь к списку индексов (необязательно): " "URL or path to an indexer list (optional): " ""
-    case "$ANSWER" in
-      "") ;;
-      http://*|https://*|ftp://*) INDEXERS_URL=$ANSWER ;;
-      *) INDEXERS_FILE=$ANSWER ;;
-    esac
-  fi
-
-  ask_gateway
+  # Indexers are chosen after Jackett starts, from its live catalogue: the
+  # installer prints the list and asks for numbers.  Meta-search and gateway
+  # stay in "Change settings only" so a fresh install has no extra URLs.
 }
 
 load_existing_settings() {

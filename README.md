@@ -248,7 +248,9 @@ to their respective rights holders and are shown for illustration only.*
 
 * Linux host (a Proxmox LXC or a normal server is fine).
 * Docker + Docker Compose v2 for qBittorrent, Jackett, FlareSolverr,
-  TorrServer and optional Jellyfin.
+  TorrServer and optional Jellyfin.  If Docker is already installed but the
+  Compose plugin is missing, the installer installs the distro package or the
+  official Compose plugin binary automatically.
 * Python **3.8+** for media-api and the helper scripts. No third-party Python
   packages are required.
 * A static LAN address or DNS name for the host. Lampa, TorrServer and
@@ -341,7 +343,8 @@ The installer offers four modes:
 1. **Fresh install** — creates the directory tree, downloads Lampa and a
    GStreamer-enabled TorrServer build, writes `.env`, the qBittorrent
    configuration and the media-api environment, starts the Docker stack,
-   detects the Jackett indexers, and runs the health check.
+   waits for Jackett and then shows its live catalogue so you can pick
+   indexers from a numbered list, and runs the health check.
 2. **Configure an existing instance** — reads the current ports, media
    directories, credentials and gateway settings, then offers full
    configuration, an **Advanced** step menu (ports, directories, qBittorrent,
@@ -368,12 +371,11 @@ The questionnaire asks for:
 * a qBittorrent username/password (a password is generated when left empty);
 * a numeric download PIN, its protection policy (attempt limit and lockout
   duration) and the PIN session lifetime (seconds, minutes, hours or days);
-* an optional public meta-search URL (leave empty to disable it);
-* an optional per-indexer gateway/proxy (HTTP, SOCKS4 or SOCKS5) for Jackett:
-  pick a local interface address + proxy/VPN port, or enter a remote
-  `host:port`, then choose all indexers or only some of them; optional routing
-  for TorrServer tracker traffic and media-api requests is asked separately;
-* which of the Jackett indexers this installation should use.
+* which indexers from Jackett's catalogue to add and use.  The list is shown
+  after Jackett starts; enter numbers, then the login, password or key only
+  for the indexers that need one.  Meta-search and gateway/proxy settings are
+  not part of a fresh install; configure them later in **Change settings
+  only** if you need them.
 
 At the end the installer prints a summary with the ready-to-open Lampa URL
 and the status of every service (Lampa, media-api, Jackett, TorrServer,
@@ -759,8 +761,9 @@ Lines starting with `#` are ignored. The installer shows which ids are already
 present in Jackett and which are missing, then asks whether to use the list as
 `INDEXER_ALLOWLIST`. Ids that are not configured in Jackett are skipped.
 
-The fresh-install questionnaire also accepts a URL or a local path, so you can
-paste your list without exporting anything.
+The fresh-install questionnaire does not ask for a URL: it shows Jackett's
+live catalogue instead.  For automation, pass one of the variables above (or
+place the file at the default path) before running the installer.
 
 Use only indexers you are allowed to use. The project provides the plumbing,
 not a catalogue, and is not responsible for third-party services.
