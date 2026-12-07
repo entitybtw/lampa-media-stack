@@ -1346,7 +1346,13 @@ EOF
 browse_indexers_now() {
   _tool="$ROOT/scripts/indexer_tool.py"
   [ -f "$_tool" ] || return 1
-  python3 "$_tool" --url "http://127.0.0.1:$JACKETT_PORT" --media-root "$ROOT" browse
+  if [ -n "$TTY" ]; then
+    # The installer may itself run from a pipe (curl | sh); the picker needs
+    # a real terminal for its numbered prompt.
+    python3 "$_tool" --url "http://127.0.0.1:$JACKETT_PORT" --media-root "$ROOT" browse <"$TTY" >"$TTY" 2>&1
+  else
+    python3 "$_tool" --url "http://127.0.0.1:$JACKETT_PORT" --media-root "$ROOT" browse
+  fi
 }
 
 select_indexers() {
@@ -1530,8 +1536,13 @@ indexer_add_menu() {
     "$(pick 'Выберите индекс из каталога Jackett: номер, поиск или q.' 'Pick an indexer from the Jackett catalogue: number, search or q.')" "$C_RESET"
   _result="${WORKDIR:-${TMPDIR:-/tmp}}/indexer-result.json"
   rm -f "$_result"
-  MEDIA_ROOT="$_root" python3 "$_tool" --url "http://127.0.0.1:$_port" \
-    --media-root "$_root" --result "$_result" add || true
+  if [ -n "$TTY" ]; then
+    MEDIA_ROOT="$_root" python3 "$_tool" --url "http://127.0.0.1:$_port" \
+      --media-root "$_root" --result "$_result" add <"$TTY" >"$TTY" 2>&1 || true
+  else
+    MEDIA_ROOT="$_root" python3 "$_tool" --url "http://127.0.0.1:$_port" \
+      --media-root "$_root" --result "$_result" add || true
+  fi
   _newid=""
   if [ -f "$_result" ]; then
     _newid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$_result" 2>/dev/null || true)
