@@ -3304,8 +3304,14 @@ def _last_video_end(path, hint):
         hint = 0.0
     if hint <= 0:
         return 0.0
-    for span in (30.0, 300.0):
-        start = max(0.0, hint - span)
+    spans = [30.0, 300.0]
+    if hint > 300.0:
+        # A container can carry a very long audio tail.  As a last resort scan
+        # from the start of the file; this only runs when no per-stream
+        # duration exists, and reading packets does not decode video.
+        spans.append(None)
+    for span in spans:
+        start = 0.0 if span is None else max(0.0, hint - span)
         end = hint + 1.0
         try:
             proc = subprocess.run(
