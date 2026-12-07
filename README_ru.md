@@ -241,7 +241,7 @@ curl -fsSL https://git.entitybtw.ru/entitybtw/lampa-media-stack/raw/main/install
 ```
 
 * В TorrServer прописан **один** Torznab-адрес:
-  `http://YOUR_LAN_IP:8099/torznab/api`. Установщик записывает его при
+  `http://YOUR_SERVER_IP:8099/torznab/api`. Установщик записывает его при
   установке и обновлении, поэтому поиск в самом TorrServer использует те же
   индексы, что и Lampa.
 * media-api параллельно опрашивает все включённые индексы Jackett и (опционально) публичный мета-поиск,
@@ -264,8 +264,12 @@ curl -fsSL https://git.entitybtw.ru/entitybtw/lampa-media-stack/raw/main/install
   официальный бинарник плагина Compose автоматически.
 * Python **3.8+** для media-api и вспомогательных скриптов. Сторонние
   Python-пакеты не нужны.
-* Статический LAN-адрес или DNS-имя хоста. Lampa, TorrServer и Jellyfin
-  должны быть доступны с телевизора/телефона/браузера.
+* Стабильный IP-адрес или DNS-имя хоста. Подойдёт адрес в локальной сети
+  (192.168.x.x), в VPN (10.x.x.x, 100.64.x.x) или публичный IP/DNS-имя.
+  Lampa, TorrServer и Jellyfin должны быть доступны с телевизора/телефона/
+  браузера; установщик также использует этот адрес в ссылках на постеры и
+  потоки, QR-кодах, разрешённых доменах qBittorrent и адресе Torznab для
+  TorrServer.
 
 ### Сервисы
 
@@ -372,16 +376,17 @@ sudo sh install.sh
    проверяется именно `/health`.
 2. **Настройка уже установленного экземпляра** — читает текущие порты,
    папки медиатеки, учётные данные и настройки gateway, затем предлагает
-   полную настройку, режим **Advanced** (меню шагов: порты, папки,
-   qBittorrent, PIN, защита PIN, срок сессии, метапоиск, gateway, индексы)
+   полную настройку, режим **Advanced** (меню шагов: IP-адрес сервера, порты,
+   папки, qBittorrent, PIN, защита PIN, срок сессии, метапоиск, gateway,
+   индексы)
    или «применить без изменений».  Перезапускаются только сервисы, чьи
    настройки изменились; образ TorrServer пересобирается только при
    изменении Dockerfile, entrypoint или бинарника, поэтому смена PIN или
    пути занимает секунды.
 3. **Изменить только настройки** — открывает то же меню шагов Advanced и
    применяет изменения без переустановки файлов и пересборки образов.
-   Используйте его, чтобы сменить PIN, политику или срок сессии PIN, пути к
-   медиатеке, порты, gateway или список индексов.
+   Используйте его, чтобы сменить IP-адрес сервера, PIN, политику или срок
+   сессии PIN, пути к медиатеке, порты, gateway или список индексов.
 4. **Добавить индекс из каталога Jackett** — открывает живой каталог
    Jackett списком с навигацией стрелками и поиском: перемещайтесь стрелками,
    нажмите `/` и введите часть названия для фильтра, затем Enter.  Введите
@@ -391,10 +396,10 @@ sudo sh install.sh
    можно ввести с телефона или из браузера.  Если Jackett вообще не отдаёт
    картинку капчи, инструмент печатает ссылку на веб-интерфейс Jackett и
    ждёт, пока вы добавите индекс там, вместо слепого вопроса про код.  Это
-   же действие есть в меню Advanced (пункт 10); после добавления выберите
+   же действие есть в меню Advanced (пункт 11); после добавления выберите
    индекс в списке (пункт 3).
 5. **Настроить индексы в веб-интерфейсе Jackett** — тот же сценарий, что и
-   при установке с нуля: печатает `http://<LAN>:9117/UI/Dashboard` и
+   при установке с нуля: печатает `http://<server-ip>:9117/UI/Dashboard` и
    сгенерированный пароль администратора Jackett, объясняет шаги, ждёт, пока
    вы добавите индекс в браузере, и затем дописывает новые индексы в
    allowlist media-api.  Это рекомендуемый путь для капчи и приватных
@@ -422,7 +427,11 @@ sudo sh install.sh
 
 Опросник спрашивает:
 
-* корень установки и LAN-адрес хоста;
+* корень установки и IP-адрес сервера — адрес, по которому другие
+  устройства обращаются к серверу. Автоопределённый адрес предлагается по
+  умолчанию: нажмите Enter, чтобы оставить его. Подойдёт адрес в локальной
+  сети, в VPN или публичный IP/DNS-имя; шаг можно изменить позже без
+  переустановки;
 * свои порты для Lampa, media-api, TorrServer, Jackett, qBittorrent,
   FlareSolverr и (опционально) Jellyfin;
 * папки медиатеки;
@@ -472,7 +481,7 @@ curl -fsSL https://git.entitybtw.ru/entitybtw/lampa-media-stack/raw/main/install
 
 ### Ручная установка
 
-Примеры используют `/opt/media` как корень установки и `YOUR_LAN_IP` как
+Примеры используют `/opt/media` как корень установки и `YOUR_SERVER_IP` как
 адрес хоста. Замените оба значения на свои.
 
 ### 1. Дерево каталогов
@@ -613,8 +622,8 @@ GATEWAY_UPSTREAM=socks5://user:password@192.0.2.10:1080
 
 * `GATEWAY_MODE=selected` — через upstream идут только `GATEWAY_HOSTS`.
 * `GATEWAY_MODE=all` — через upstream идут все запросы Jackett.
-* Loopback-адрес upstream заменяется на LAN-адрес хоста: контейнер не видит
-  `127.0.0.1` хоста.
+* Loopback-адрес upstream заменяется на настроенный IP-адрес сервера:
+  контейнер не видит `127.0.0.1` хоста.
 
 ### 5. Окружение media-api
 
@@ -630,14 +639,14 @@ MEDIA_ROOT=/opt/media
 MEDIA_API_PORT=8099
 QBT_BASE=http://127.0.0.1:8080
 JACKETT_BASE=http://127.0.0.1:9117
-JACKETT_PUBLIC=http://YOUR_LAN_IP:9117
+JACKETT_PUBLIC=http://YOUR_SERVER_IP:9117
 TORRSERVER_BASE=http://127.0.0.1:8090
 ```
 
 `JACKETT_PUBLIC` должен быть доступен из контейнера TorrServer. **Не**
 указывайте там `127.0.0.1`. Если переменная не задана (или всё ещё содержит
-`YOUR_LAN_IP`), сервис сам определяет LAN-адрес хоста и использует
-`http://<lan-ip>:9117`. При неверном адресе TorrServer не может скачать
+`YOUR_SERVER_IP`), сервис сам определяет IP-адрес сервера и использует
+`http://<server-ip>:9117`. При неверном адресе TorrServer не может скачать
 `.torrent`, и Lampa показывает «Не удалось получить HASH, попробуйте
 перезагрузить TorrServer»; фактическое значение видно в `/health` в поле
 `jackett_public`.
@@ -657,7 +666,7 @@ curl -s http://127.0.0.1:8099/health | python3 -m json.tool
 
 ### 6. Jackett
 
-1. Откройте `http://YOUR_LAN_IP:9117/`.
+1. Откройте `http://YOUR_SERVER_IP:9117/`.
 2. Добавьте нужные индексы. Проще всего из каталога самого Jackett — в
    репозитории нет списка трекеров:
 
@@ -680,14 +689,14 @@ curl -s http://127.0.0.1:8099/health | python3 -m json.tool
    Пароль администратора Jackett, если он задан, спрашивается один раз; для
    автоматизации его можно передать через `JACKETT_ADMIN_PASSWORD`. Для
    индексов с капчей инструмент поднимает временную локальную страницу с
-   картинкой и полем для кода, печатает её LAN-адрес и продолжает сразу
+   картинкой и полем для кода, печатает адрес этой страницы и продолжает сразу
    после отправки кода (ввод в терминале тоже работает). Некоторые трекеры
    (например, RuTracker) вообще не отдают картинку капчи через API — для них
    инструмент не спрашивает код, а печатает
-   `http://YOUR_LAN_IP:9117/UI/Dashboard` и ждёт, пока вы добавите индекс в
+   `http://YOUR_SERVER_IP:9117/UI/Dashboard` и ждёт, пока вы добавите индекс в
    браузере. Пункт 5 главного меню делает то же самое напрямую. Пароли и
    ключи никуда не записываются этим скриптом — только в конфигурацию Jackett.
-3. Укажите URL FlareSolverr: `http://YOUR_LAN_IP:8191` (или
+3. Укажите URL FlareSolverr: `http://YOUR_SERVER_IP:8191` (или
    `http://flaresolverr:8191` внутри Docker-сети).
 4. Для индексов, которые требуют Cloudflare:
    * поднимите **FlareSolverr Max Timeout** до `120000` мс (холодный старт
@@ -719,25 +728,25 @@ cd /opt/media/lampa/html
 <script src="setup.js"></script>
 ```
 
-Сгенерируйте `setup.js` с вашим LAN-адресом и ключом Jackett:
+Сгенерируйте `setup.js` с вашим IP-адресом сервера и ключом Jackett:
 
 ```bash
-MEDIA_ROOT=/opt/media MEDIA_LAN_IP=YOUR_LAN_IP \
+MEDIA_ROOT=/opt/media MEDIA_LAN_IP=YOUR_SERVER_IP \
   python3 /opt/media/scripts/prepare-lampa.py
 ```
 
 Или отредактируйте `setup.js` вручную:
 
 ```js
-"jackett_url": "YOUR_LAN_IP:9117",
+"jackett_url": "YOUR_SERVER_IP:9117",
 "jackett_key": "YOUR_JACKETT_API_KEY",
-"torrserver_url": "YOUR_LAN_IP:8090",
+"torrserver_url": "YOUR_SERVER_IP:8090",
 ```
 
 Плагин использует `location.hostname`, поэтому `modification.js` не требует
 IP-адреса.
 
-Перезагрузите Lampa и откройте `http://YOUR_LAN_IP/`.
+Перезагрузите Lampa и откройте `http://YOUR_SERVER_IP/`.
 
 ### 8. Таймер прогрева индексера (рекомендуется)
 
@@ -754,7 +763,7 @@ cat /opt/media/api/indexer-warm.json
 
 ### 9. Jellyfin (опционально)
 
-1. Откройте `http://YOUR_LAN_IP:8096/`.
+1. Откройте `http://YOUR_SERVER_IP:8096/`.
 2. Добавьте библиотеки:
    * Movies → `/data/movies`;
    * Shows → `/data/series`;
@@ -787,7 +796,7 @@ cat /opt/media/api/indexer-warm.json
 | `MEDIA_API_PORT` | `8099` | Порт прослушивания |
 | `QBT_BASE` | `http://127.0.0.1:8080` | qBittorrent WebUI |
 | `JACKETT_BASE` | `http://127.0.0.1:9117` | Jackett API (со стороны сервера) |
-| `JACKETT_PUBLIC` | авто: `http://<lan-ip>:9117` | Адрес для TorrServer/Lampa |
+| `JACKETT_PUBLIC` | авто: `http://<server-ip>:9117` | Адрес для TorrServer/Lampa |
 | `TORRSERVER_BASE` | `http://127.0.0.1:8090` | TorrServer API |
 | `TORZNAB_TIMEOUT` | `9` | Таймаут одного индекса, секунды |
 | `TORZNAB_WORKERS` | `6` | Параллельные воркеры |
@@ -865,14 +874,14 @@ cat /opt/media/api/indexer-warm.json
   "parser_use": "true",
   "parser_torrent_type": "torrserver",
   "parser_use_link": "one",
-  "jackett_url": "YOUR_LAN_IP:9117",
+  "jackett_url": "YOUR_SERVER_IP:9117",
   "jackett_key": "YOUR_JACKETT_API_KEY",
-  "torrserver_url": "YOUR_LAN_IP:8090",
+  "torrserver_url": "YOUR_SERVER_IP:8090",
   "torrserver_use_link": "one",
   "torrserver_search_type": "both",
   "torrserver_auth": "false",
   "torrserver_gts": "true",
-  "media_api_host": "YOUR_LAN_IP",
+  "media_api_host": "YOUR_SERVER_IP",
   "media_api_port": "8099"
 }
 ```
@@ -881,7 +890,7 @@ cat /opt/media/api/indexer-warm.json
 связи ключей (`parser_use`, `parser_torrent_type`, `jackett_url`,
 `jackett_key`, `torrserver_url`, `media_api_host`, `media_api_port` и
 связанных с ними). Когда установщик перегенерирует `setup.js` после смены
-LAN-адреса, порта или ключа Jackett, эти ключи заново применяются при
+IP-адреса сервера, порта или ключа Jackett, эти ключи заново применяются при
 следующей загрузке страницы и заменяют устаревшие значения в `localStorage`.
 Это исправляет «Сервер скачивания недоступен», пропавшую вкладку
 **«Торренты»** и отсутствие локального воспроизведения после обновления.
@@ -892,7 +901,7 @@ LAN-адреса, порта или ключа Jackett, эти ключи зан
 
 ### Поиск и воспроизведение
 
-1. Откройте `http://YOUR_LAN_IP/`.
+1. Откройте `http://YOUR_SERVER_IP/`.
 2. Найдите фильм или сериал.
 3. Нажмите **«Смотреть»**. Плагин выберет лучшую раздачу и запустит
    воспроизведение.
@@ -1348,7 +1357,7 @@ ffprobe -v error -show_entries format=duration \
 
 ### Плагин не загружается
 
-* Убедитесь, что `http://YOUR_LAN_IP/plugins/modification.js` отдаёт
+* Убедитесь, что `http://YOUR_SERVER_IP/plugins/modification.js` отдаёт
   JavaScript.
 * Проверьте в консоли браузера `media: helper loaded`.
 * Не удаляйте файл при обновлении Lampa.
@@ -1397,7 +1406,7 @@ docker compose up -d
 ### Обновление Lampa
 
 Скачайте новый релиз Lampa и распакуйте в `/opt/media/lampa/html`,
-**сохранив** `setup.js` и `plugins/modification.js`. Если LAN-адрес или
+**сохранив** `setup.js` и `plugins/modification.js`. Если IP-адрес сервера или
 ключ Jackett изменились, заново запустите `prepare-lampa.py`.
 
 ### Обновление этого репозитория

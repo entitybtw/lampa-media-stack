@@ -231,7 +231,7 @@ to their respective rights holders and are shown for illustration only.*
 ```
 
 * TorrServer is configured with **one** Torznab URL:
-  `http://YOUR_LAN_IP:8099/torznab/api`. The installer writes it on install
+  `http://YOUR_SERVER_IP:8099/torznab/api`. The installer writes it on install
   and on update, so TorrServer's own search uses the same indexers as Lampa.
 * media-api fans the query out to the selected Jackett indexers in parallel
   and, when configured, to an optional public meta-search, then merges the
@@ -254,8 +254,12 @@ to their respective rights holders and are shown for illustration only.*
   official Compose plugin binary automatically.
 * Python **3.8+** for media-api and the helper scripts. No third-party Python
   packages are required.
-* A static LAN address or DNS name for the host. Lampa, TorrServer and
-  Jellyfin must be reachable from your TV/phone/browser.
+* A stable IP address or DNS name for the host. It can be a LAN address
+  (192.168.x.x), a VPN address (10.x.x.x, 100.64.x.x) or a public
+  address/DNS name. Lampa, TorrServer and Jellyfin must be reachable from
+  your TV/phone/browser; the installer also uses this address in poster and
+  stream links, QR codes, qBittorrent allowed domains and the TorrServer
+  Torznab URL.
 
 ### Services
 
@@ -361,15 +365,16 @@ The installer offers eight modes:
    started even with zero indexers and its `/health` endpoint is checked.
 2. **Configure an existing instance** — reads the current ports, media
    directories, credentials and gateway settings, then offers full
-   configuration, an **Advanced** step menu (ports, directories, qBittorrent,
-   PIN, PIN protection, PIN session, meta-search, gateway, indexers) or
+   configuration, an **Advanced** step menu (server IP, ports, directories,
+   qBittorrent, PIN, PIN protection, PIN session, meta-search, gateway,
+   indexers) or
    "apply without changes".  Only the services whose settings changed are
    restarted; the TorrServer image is rebuilt only when its Dockerfile, entry
    script or binary changes, so changing a PIN or a path takes seconds.
 3. **Change settings only** — opens the same Advanced step menu and applies
    the changes without reinstalling files or rebuilding images.  Use it to
-   change the PIN, PIN policy or session lifetime, media paths, ports, the
-   gateway or the indexer list.
+   change the server IP address, the PIN, PIN policy or session lifetime,
+   media paths, ports, the gateway or the indexer list.
 4. **Add an indexer from the Jackett catalogue** — opens the live catalogue
    in a searchable arrow-key list: move with the arrow keys, press `/` and
    type part of a name to filter, then press Enter.  Enter the
@@ -379,9 +384,9 @@ The installer offers eight modes:
    Jackett does not expose the captcha image at all, the tool prints the
    Jackett web UI URL and waits for you to add the indexer there instead of
    asking for a code blindly.  The same action is in the Advanced menu
-   (step 10); select the new indexer afterwards (menu option 3).
+   (step 11); select the new indexer afterwards (menu option 3).
 5. **Configure indexers in the Jackett web UI** — opens the same flow as the
-   fresh install: prints `http://<LAN>:9117/UI/Dashboard`, the generated
+   fresh install: prints `http://<server-ip>:9117/UI/Dashboard`, the generated
    Jackett admin password, explains the exact steps, waits for you to add the
    indexer in the browser and then appends the new indexers to media-api's
    allowlist.  This is the recommended path for captcha and private trackers.
@@ -409,7 +414,10 @@ The installer offers eight modes:
 
 The questionnaire asks for:
 
-* the installation root and the host LAN address;
+* the installation root and the server IP address — the address other
+  devices use to reach this server. The detected address is offered by
+  default: press Enter to keep it. A LAN, VPN or public address/DNS name
+  works, and the step can be changed later without reinstalling;
 * custom ports for Lampa, media-api, TorrServer, Jackett, qBittorrent,
   FlareSolverr and (optionally) Jellyfin;
 * the media directories;
@@ -460,7 +468,7 @@ deployment configuration.
 ### Manual installation
 
 The examples below use `/opt/media` as the installation root and
-`YOUR_LAN_IP` as the host address. Replace both with your values.
+`YOUR_SERVER_IP` as the host address. Replace both with your values.
 
 ### 1. Create the directory tree
 
@@ -602,8 +610,8 @@ GATEWAY_UPSTREAM=socks5://user:password@192.0.2.10:1080
 
 * `GATEWAY_MODE=selected` — only `GATEWAY_HOSTS` use the upstream.
 * `GATEWAY_MODE=all` — every Jackett request uses the upstream.
-* A loopback upstream address is rewritten to the host LAN address, because a
-  container cannot reach the host's `127.0.0.1`.
+* A loopback upstream address is rewritten to the configured server IP
+  address, because a container cannot reach the host's `127.0.0.1`.
 
 ### 5. media-api environment
 
@@ -619,14 +627,14 @@ MEDIA_ROOT=/opt/media
 MEDIA_API_PORT=8099
 QBT_BASE=http://127.0.0.1:8080
 JACKETT_BASE=http://127.0.0.1:9117
-JACKETT_PUBLIC=http://YOUR_LAN_IP:9117
+JACKETT_PUBLIC=http://YOUR_SERVER_IP:9117
 TORRSERVER_BASE=http://127.0.0.1:8090
 ```
 
 `JACKETT_PUBLIC` must be reachable from the TorrServer container. Do **not**
-use `127.0.0.1` there. If it is unset (or still contains `YOUR_LAN_IP`), the
-service auto-detects the host's LAN address and uses
-`http://<lan-ip>:9117`. If the link is wrong, TorrServer cannot fetch the
+use `127.0.0.1` there. If it is unset (or still contains `YOUR_SERVER_IP`), the
+service auto-detects the host's server IP address and uses
+`http://<server-ip>:9117`. If the link is wrong, TorrServer cannot fetch the
 `.torrent` and Lampa shows “Не удалось получить HASH, попробуйте перезагрузить
 TorrServer”; `/health` reports the value actually in use as `jackett_public`.
 
@@ -666,7 +674,7 @@ install and does not mean media-api is broken.
 
 ### 6. Jackett
 
-1. Open `http://YOUR_LAN_IP:9117/`.
+1. Open `http://YOUR_SERVER_IP:9117/`.
 2. Add the indexers you need. The easiest way is from Jackett's own catalogue,
    so this repository stores no tracker list.
 
@@ -691,9 +699,9 @@ install and does not mean media-api is broken.
    `secrets/credentials.txt`.  Manual runs can pass it through
    `JACKETT_ADMIN_PASSWORD`.  Private indexers are never asked for their
    account password in the terminal: the tool prints
-   `http://YOUR_LAN_IP:9117/UI/Dashboard` and the admin password, and you add
+   `http://YOUR_SERVER_IP:9117/UI/Dashboard` and the admin password, and you add
    the indexer in the browser.  For indexers with a captcha the tool starts a
-   temporary local page with the image and a code box, prints its LAN URL, and
+   temporary local page with the image and a code box, prints its local URL, and
    continues as soon as you submit the code (the terminal prompt still works
    too).  Some trackers (RuTracker, for example) do not expose the captcha
    image through the API at all; for those the tool does not ask for a code,
@@ -701,7 +709,7 @@ install and does not mean media-api is broken.
    browser.  Menu option 5 does the same directly.
    The script never writes indexer passwords or keys anywhere; they go only
    into Jackett's own configuration.
-3. Set the FlareSolverr URL to `http://YOUR_LAN_IP:8191` (or
+3. Set the FlareSolverr URL to `http://YOUR_SERVER_IP:8191` (or
    `http://flaresolverr:8191` from inside the Docker network).
 4. For indexers behind Cloudflare:
    * raise **FlareSolverr Max Timeout** to `120000` ms (Cloudflare can take
@@ -733,25 +741,25 @@ Make sure `index.html` loads `setup.js` before the app:
 <script src="setup.js"></script>
 ```
 
-Then generate `setup.js` with your LAN address and Jackett key:
+Then generate `setup.js` with your server IP address and Jackett key:
 
 ```bash
-MEDIA_ROOT=/opt/media MEDIA_LAN_IP=YOUR_LAN_IP \
+MEDIA_ROOT=/opt/media MEDIA_LAN_IP=YOUR_SERVER_IP \
   python3 /opt/media/scripts/prepare-lampa.py
 ```
 
 Or edit `setup.js` manually:
 
 ```js
-"jackett_url": "YOUR_LAN_IP:9117",
+"jackett_url": "YOUR_SERVER_IP:9117",
 "jackett_key": "YOUR_JACKETT_API_KEY",
-"torrserver_url": "YOUR_LAN_IP:8090",
+"torrserver_url": "YOUR_SERVER_IP:8090",
 ```
 
 The plugin uses `location.hostname`, so `modification.js` does not need an
 IP address.
 
-Restart/reload Lampa and open `http://YOUR_LAN_IP/`.
+Restart/reload Lampa and open `http://YOUR_SERVER_IP/`.
 
 ### 8. Indexer warm timer (optional but recommended)
 
@@ -767,7 +775,7 @@ cat /opt/media/api/indexer-warm.json
 
 ### 9. Jellyfin (optional)
 
-1. Open `http://YOUR_LAN_IP:8096/`.
+1. Open `http://YOUR_SERVER_IP:8096/`.
 2. Add libraries:
    * Movies → `/data/movies`;
    * Shows → `/data/series`;
@@ -800,7 +808,7 @@ file. The plugin’s Library screen and direct playback do not depend on it.
 | `MEDIA_API_PORT` | `8099` | Listen port |
 | `QBT_BASE` | `http://127.0.0.1:8080` | qBittorrent WebUI |
 | `JACKETT_BASE` | `http://127.0.0.1:9117` | Jackett API (server-side) |
-| `JACKETT_PUBLIC` | auto: `http://<lan-ip>:9117` | Address returned to TorrServer/Lampa |
+| `JACKETT_PUBLIC` | auto: `http://<server-ip>:9117` | Address returned to TorrServer/Lampa |
 | `TORRSERVER_BASE` | `http://127.0.0.1:8090` | TorrServer API |
 | `TORZNAB_TIMEOUT` | `9` | Per-indexer timeout, seconds |
 | `TORZNAB_WORKERS` | `6` | Parallel indexer workers |
@@ -862,14 +870,14 @@ Keep it `chmod 600`. Never commit it.
   "parser_use": "true",
   "parser_torrent_type": "torrserver",
   "parser_use_link": "one",
-  "jackett_url": "YOUR_LAN_IP:9117",
+  "jackett_url": "YOUR_SERVER_IP:9117",
   "jackett_key": "YOUR_JACKETT_API_KEY",
-  "torrserver_url": "YOUR_LAN_IP:8090",
+  "torrserver_url": "YOUR_SERVER_IP:8090",
   "torrserver_use_link": "one",
   "torrserver_search_type": "both",
   "torrserver_auth": "false",
   "torrserver_gts": "true",
-  "media_api_host": "YOUR_LAN_IP",
+  "media_api_host": "YOUR_SERVER_IP",
   "media_api_port": "8099"
 }
 ```
@@ -877,7 +885,7 @@ Keep it `chmod 600`. Never commit it.
 `setup.js` writes missing keys. It also stores a version hash of the
 connection-critical keys (`parser_use`, `parser_torrent_type`, `jackett_url`,
 `jackett_key`, `torrserver_url`, `media_api_host`, `media_api_port` and related
-options): when the installer regenerates `setup.js` after a LAN address, port
+options): when the installer regenerates `setup.js` after the server IP address, port
 or Jackett key change, those keys are re-applied on the next page load and
 replace stale values in `localStorage`. This is what fixes "download server
 unavailable", a missing **Torrents** tab or local playback after an update.
@@ -888,7 +896,7 @@ unavailable", a missing **Torrents** tab or local playback after an update.
 
 ### Search and playback
 
-1. Open `http://YOUR_LAN_IP/`.
+1. Open `http://YOUR_SERVER_IP/`.
 2. Find a movie or series.
 3. Press **Watch**. The plugin picks the best release and starts playback.
 4. For a series it picks the right episode file and resumes from history.
@@ -1334,7 +1342,7 @@ which fragment the server could not produce.
 
 ### Plugin is not loaded
 
-* Confirm `http://YOUR_LAN_IP/plugins/modification.js` returns JavaScript.
+* Confirm `http://YOUR_SERVER_IP/plugins/modification.js` returns JavaScript.
 * Check the browser console for `media: helper loaded`.
 * Do not delete the file when updating Lampa.
 
@@ -1388,7 +1396,7 @@ docker compose up -d
 
 Download the new Lampa release and unpack it into
 `/opt/media/lampa/html`, **preserving** `setup.js` and
-`plugins/modification.js`. Re-run `prepare-lampa.py` if the LAN address or
+`plugins/modification.js`. Re-run `prepare-lampa.py` if the server IP address or
 Jackett key changed.
 
 ### Updating this repository

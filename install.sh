@@ -3303,12 +3303,172 @@ indexer_web_menu() {
 # --------------------------------------------------------------------------
 
 list_local_addresses() {
+  # Prefer addresses a TV/phone can actually reach.  Container and VM bridge
+  # interfaces are skipped because they only exist inside this host; VPN
+  # interfaces (tun/tap/wg/tailscale) are kept on purpose.
+  _lla=""
   if command -v ip >/dev/null 2>&1; then
-    ip -o -4 addr show scope global 2>/dev/null | awk '{split($4, a, "/"); if (a[1] != "") print a[1]}'
+    _lla=$(ip -o -4 addr show scope global 2>/dev/null | awk '
+      $2 ~ /^(docker|br-|veth|virbr|lxcbr|lxdbr|cni|flannel|kube)/ { next }
+      { split($4, a, "/"); if (a[1] != "") print a[1] }
+    ')
   fi
-  if command -v hostname >/dev/null 2>&1; then
-    hostname -I 2>/dev/null | tr ' ' '\n'
+  if [ -z "$_lla" ] && command -v hostname >/dev/null 2>&1; then
+    _lla=$(hostname -I 2>/dev/null | tr ' ' '\n')
   fi
+  printf '%s\n' "$_lla" | sed '/^[[:space:]]*$/d'
+}
+
+# Accept a full URL, host:port or bare host and return just the host part.
+# A bare IPv6 address keeps its colons; a numeric suffix after the last colon
+# is treated as a port and dropped.
+normalize_server_ip() {
+  _nsi=$(printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  _nsi=$(printf '%s' "$_nsi" | sed 's#^[A-Za-z][A-Za-z0-9.+-]*://##')
+  _nsi=${_nsi##*@}
+  _nsi=${_nsi%%/*}
+  _nsi=${_nsi%%\?*}
+  _nsi=${_nsi%%#*}
+  case "$_nsi" in
+    \[*\])
+      _nsi=${_nsi#[}
+      _nsi=${_nsi%%]*}
+      ;;
+    \[*\]*)
+      _nsi=${_nsi#[}
+      _nsi=${_nsi%%]*}
+      ;;
+    *:*:*)
+      # Bare IPv6 address: leave the colons alone.
+      ;;
+    *:*)
+      _nsi_host=${_nsi%:*}
+      _nsi_port=${_nsi##*:}
+      case "$_nsi_port" in
+        ''|*[!0-9]*) ;;
+        *) _nsi=$_nsi_host ;;
+      esac
+      ;;
+  esac
+  printf '%s\n' "$_nsi"
+}
+
+is_loopback_ip() {
+  case "$1" in
+    ''|localhost|localhost.*|127.*|0.0.0.0|::|::1|0:0:0:0:0:0:0:1) return 0 ;;
+  esac
+  return 1
+}
+
+valid_server_ip() {
+  case "$1" in
+    ''|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# Ask for the address other devices use to reach this server.  The value ends
+# up in poster/stream links, QR codes, qBittorrent allowed domains and the
+# TorrServer Torznab URL, so it must not be loopback unless there is no other
+# address at all.  Empty input and "auto" keep the detected address.
+ask_server_ip() {
+  _asi_default=$(normalize_server_ip "${1:-}")
+  _asi_detected=$(list_local_addresses 2>/dev/null | sed '/^[[:space:]]*$/d' | awk '!seen[$0]++')
+
+  if [ -z "$_asi_default" ] || is_loopback_ip "$_asi_default"; then
+    _asi_default=$(detect_ip)
+  fi
+  if [ -z "$_asi_default" ] || is_loopback_ip "$_asi_default"; then
+    _asi_first=$(printf '%s\n' "$_asi_detected" | sed -n '1p')
+    [ -n "$_asi_first" ] && _asi_default=$_asi_first
+  fi
+
+  if [ -n "$_asi_default" ] && ! is_loopback_ip "$_asi_default"; then
+    _asi_list=$(printf '%s\n%s\n' "$_asi_default" "$_asi_detected" | sed '/^[[:space:]]*$/d' | awk '!seen[$0]++')
+  else
+    _asi_list=$_asi_detected
+  fi
+  [ -n "$_asi_list" ] || _asi_list=$_asi_default
+
+  section "IP-адрес сервера" "Server IP address"
+  lprintf '  Адрес, по которому Lampa, плеер и TorrServer обращаются к серверу.\n' \
+    '  The address Lampa, the player and TorrServer use to reach this server.\n'
+  lprintf '  Он попадает в ссылки на постеры и потоки, в QR-коды, в разрешённые домены\n' \
+    '  It appears in poster and stream links, QR codes, allowed qBittorrent domains\n'
+  lprintf '  qBittorrent и в адрес Torznab для TorrServer. Подойдёт адрес в локальной\n' \
+    '  and the Torznab URL for TorrServer. A LAN address works, and so does a VPN\n'
+  lprintf '  сети (192.168.x.x), в VPN (10.x.x.x, 100.64.x.x) или публичный IP/DNS-имя.\n' \
+    '  address (10.x.x.x, 100.64.x.x) or a public IP/DNS name.\n'
+  lprintf '  Не уверены? Нажмите Enter — останется автоопределённый адрес. Изменить\n' \
+    '  Not sure? Press Enter to keep the auto-detected address. You can change it\n'
+  lprintf '  его можно позже в настройках.\n' \
+    '  later in the settings.\n'
+
+  if [ -n "$_asi_list" ]; then
+    log2 "  Обнаруженные адреса:" "  Detected addresses:"
+    _asi_n=1
+    for _asi_addr in $_asi_list; do
+      if [ "$_asi_addr" = "$_asi_default" ]; then
+        printf '    %s) %s (%s)\n' "$_asi_n" "$_asi_addr" "$(pick 'основной' 'primary')"
+      else
+        printf '    %s) %s\n' "$_asi_n" "$_asi_addr"
+      fi
+      _asi_n=$((_asi_n + 1))
+    done
+  fi
+
+  while :; do
+    ask2 "IP-адрес сервера (номер, адрес, auto) [$_asi_default]: " \
+      "Server IP address (number, address, auto) [$_asi_default]: " "$_asi_default"
+    _asi_raw=$ANSWER
+    case "$_asi_raw" in
+      auto|AUTO|Auto|авто|Авто|АВТО)
+        _asi_ip=$_asi_default
+        ;;
+      '')
+        _asi_ip=$_asi_default
+        ;;
+      *[!0-9]*)
+        _asi_ip=$(normalize_server_ip "$_asi_raw")
+        ;;
+      *)
+        _asi_ip=$(printf '%s\n' "$_asi_list" | sed -n "${_asi_raw}p")
+        if [ -z "$_asi_ip" ]; then
+          warn2 "Нет адреса с номером $_asi_raw. Введите номер из списка, адрес или auto." \
+            "There is no address number $_asi_raw. Enter a listed number, an address or auto."
+          continue
+        fi
+        ;;
+    esac
+
+    if [ -z "$_asi_ip" ]; then
+      warn2 "Адрес не может быть пустым." "The address cannot be empty."
+      continue
+    fi
+    case "$_asi_ip" in
+      *:*)
+        warn2 "IPv6-адреса пока не поддерживаются. Укажите IPv4 или DNS-имя." \
+          "IPv6 addresses are not supported yet. Use an IPv4 address or a DNS name."
+        continue
+        ;;
+    esac
+    if ! valid_server_ip "$_asi_ip"; then
+      warn2 "Недопустимый адрес: $_asi_ip" "Invalid address: $_asi_ip"
+      continue
+    fi
+    if is_loopback_ip "$_asi_ip"; then
+      if [ -n "$_asi_list" ] && ! printf '%s\n' "$_asi_list" | grep -qxF "$_asi_ip"; then
+        warn2 "127.0.0.1/localhost указывает на сам сервер и не подойдёт другим устройствам. Укажите адрес в сети или auto." \
+          "127.0.0.1/localhost points at the server itself and will not work from other devices. Use a network address or auto."
+        continue
+      fi
+      warn2 "Внимание: выбран loopback-адрес, другие устройства не смогут подключиться." \
+        "Warning: a loopback address is selected; other devices will not be able to connect."
+    fi
+    LAN_IP=$_asi_ip
+    break
+  done
+  log2 "IP-адрес сервера: $LAN_IP" "Server IP address: $LAN_IP"
 }
 
 build_upstream_url() {
@@ -3740,9 +3900,7 @@ fresh_questionnaire() {
     *) die2 "Нужен абсолютный путь" "An absolute path is required" ;;
   esac
 
-  _ip=$(detect_ip)
-  ask2 "LAN-адрес сервера [$_ip]: " "Server LAN address [$_ip]: " "$_ip"
-  LAN_IP=$ANSWER
+  ask_server_ip
 
   ask2 "Часовой пояс [$TZ_DEFAULT]: " "Time zone [$TZ_DEFAULT]: " "$TZ_DEFAULT"
   TZ_DEFAULT=$ANSWER
@@ -3945,6 +4103,15 @@ load_existing_settings() {
   fi
 }
 
+step_server_ip() {
+  _ssi_default=$LAN_IP
+  if [ -z "$_ssi_default" ]; then
+    _ssi_default=$(normalize_server_ip "$(env_get "/etc/default/media-api" JACKETT_PUBLIC)")
+  fi
+  [ -n "$_ssi_default" ] || _ssi_default=$(detect_ip)
+  ask_server_ip "$_ssi_default"
+}
+
 step_ports() {
   log2 "Порты: Lampa=$LAMPA_PORT media-api=$MEDIA_API_PORT TorrServer=$TORRSERVER_PORT Jackett=$JACKETT_PORT qBittorrent=$QBITTORRENT_PORT" "Ports: Lampa=$LAMPA_PORT media-api=$MEDIA_API_PORT TorrServer=$TORRSERVER_PORT Jackett=$JACKETT_PORT qBittorrent=$QBITTORRENT_PORT"
   ask_ports
@@ -4039,29 +4206,31 @@ existing_advanced_menu() {
     section "Шаги настройки" "Configuration steps"
     tui_select "$(pick 'Шаги настройки' 'Configuration steps')" \
       "$(pick 'Выберите шаг и нажмите Enter. «Готово» применяет изменения.' 'Pick a step and press Enter. Done applies the changes.')" "0" <<EOF || true
-1|$(pick 'Порты' 'Ports')|$(pick 'Порты Lampa, media-api, TorrServer, Jackett, qBittorrent' 'Ports for Lampa, media-api, TorrServer, Jackett, qBittorrent')|0
-2|$(pick 'Папки медиатеки' 'Media directories')|$(pick 'Фильмы, сериалы, музыка, входящие' 'Movies, series, music, incoming')|0
-3|$(pick 'Логин/пароль qBittorrent' 'qBittorrent username/password')|$(pick 'Учётная запись веб-интерфейса' 'Web UI account')|0
-4|$(pick 'PIN для скачивания' 'Download PIN')|$(pick 'Код подтверждения скачивания и удаления' 'Confirmation code for downloads and deletion')|0
-5|$(pick 'Защита PIN' 'PIN protection')|$(pick 'Лимит попыток и блокировка' 'Attempt limit and lockout')|0
-6|$(pick 'Срок сессии PIN' 'PIN session lifetime')|$(pick 'Сколько действует вход по PIN' 'How long a PIN login lasts')|0
-7|$(pick 'Мета-поиск' 'Meta-search')|$(pick 'Дополнительный источник результатов' 'An extra results source')|0
-8|$(pick 'Gateway/прокси' 'Gateway/proxy')|$(pick 'Маршрутизация индексов и TorrServer' 'Routing for indexers and TorrServer')|0
-9|$(pick 'Индексы Jackett' 'Jackett indexers')|$(pick 'Выбрать активные индексы галочками' 'Tick the active indexers')|0
-10|$(pick 'Добавить индекс из каталога Jackett' 'Add an indexer from the Jackett catalogue')|$(pick 'Каталог с поиском' 'Searchable catalogue')|0
+1|$(pick 'IP-адрес сервера' 'Server IP address')|$(pick 'Адрес для ссылок Lampa, TorrServer и разрешённых доменов' 'Address for Lampa, TorrServer and allowed-domain links')|0
+2|$(pick 'Порты' 'Ports')|$(pick 'Порты Lampa, media-api, TorrServer, Jackett, qBittorrent' 'Ports for Lampa, media-api, TorrServer, Jackett, qBittorrent')|0
+3|$(pick 'Папки медиатеки' 'Media directories')|$(pick 'Фильмы, сериалы, музыка, входящие' 'Movies, series, music, incoming')|0
+4|$(pick 'Логин/пароль qBittorrent' 'qBittorrent username/password')|$(pick 'Учётная запись веб-интерфейса' 'Web UI account')|0
+5|$(pick 'PIN для скачивания' 'Download PIN')|$(pick 'Код подтверждения скачивания и удаления' 'Confirmation code for downloads and deletion')|0
+6|$(pick 'Защита PIN' 'PIN protection')|$(pick 'Лимит попыток и блокировка' 'Attempt limit and lockout')|0
+7|$(pick 'Срок сессии PIN' 'PIN session lifetime')|$(pick 'Сколько действует вход по PIN' 'How long a PIN login lasts')|0
+8|$(pick 'Мета-поиск' 'Meta-search')|$(pick 'Дополнительный источник результатов' 'An extra results source')|0
+9|$(pick 'Gateway/прокси' 'Gateway/proxy')|$(pick 'Маршрутизация индексов и TorrServer' 'Routing for indexers and TorrServer')|0
+10|$(pick 'Индексы Jackett' 'Jackett indexers')|$(pick 'Выбрать активные индексы галочками' 'Tick the active indexers')|0
+11|$(pick 'Добавить индекс из каталога Jackett' 'Add an indexer from the Jackett catalogue')|$(pick 'Каталог с поиском' 'Searchable catalogue')|0
 0|$(pick 'Готово, применить' 'Done, apply')||0
 EOF
     case "${TUI_RESULT:-0}" in
-      1) step_ports ;;
-      2) step_directories ;;
-      3) step_qbt ;;
-      4) step_pin ;;
-      5) step_pin_policy ;;
-      6) step_pin_session ;;
-      7) step_meta ;;
-      8) step_gateway ;;
-      9) step_indexers ;;
-      10) indexer_add_menu ;;
+      1) step_server_ip ;;
+      2) step_ports ;;
+      3) step_directories ;;
+      4) step_qbt ;;
+      5) step_pin ;;
+      6) step_pin_policy ;;
+      7) step_pin_session ;;
+      8) step_meta ;;
+      9) step_gateway ;;
+      10) step_indexers ;;
+      11) indexer_add_menu ;;
       0|q|Q) break ;;
       *) warn2 "Неизвестный шаг: $TUI_RESULT" "Unknown step: $TUI_RESULT" ;;
     esac
@@ -4077,9 +4246,9 @@ existing_questionnaire() {
 
   load_existing_settings
 
-  _ip=$(detect_ip)
-  ask2 "LAN-адрес сервера [$_ip]: " "Server LAN address [$_ip]: " "$_ip"
-  LAN_IP=$ANSWER
+  _ip=$(normalize_server_ip "$(env_get "/etc/default/media-api" JACKETT_PUBLIC)")
+  [ -n "$_ip" ] || _ip=$(detect_ip)
+  ask_server_ip "$_ip"
 
   section "Что сделать?" "What would you like to do?"
   tui_select "$(pick 'Что сделать?' 'What would you like to do?')" \
@@ -4121,10 +4290,9 @@ settings_questionnaire() {
 
   load_existing_settings
 
-  _ip=$(env_get "/etc/default/media-api" JACKETT_PUBLIC | sed 's|^[a-zA-Z]*://||; s|:.*||; s|/.*||')
+  _ip=$(normalize_server_ip "$(env_get "/etc/default/media-api" JACKETT_PUBLIC)")
   [ -n "$_ip" ] || _ip=$(detect_ip)
-  ask2 "LAN-адрес сервера [$_ip]: " "Server LAN address [$_ip]: " "$_ip"
-  LAN_IP=$ANSWER
+  ask_server_ip "$_ip"
 
   existing_advanced_menu
 
@@ -4425,10 +4593,9 @@ update_questionnaire() {
 
   load_existing_settings
 
-  _uq_ip=$(env_get "/etc/default/media-api" JACKETT_PUBLIC | sed 's|^[a-zA-Z]*://||; s|:.*||; s|/.*||')
+  _uq_ip=$(normalize_server_ip "$(env_get "/etc/default/media-api" JACKETT_PUBLIC)")
   [ -n "$_uq_ip" ] || _uq_ip=$(detect_ip)
-  ask2 "LAN-адрес сервера [$_uq_ip]: " "Server LAN address [$_uq_ip]: " "$_uq_ip"
-  LAN_IP=$ANSWER
+  ask_server_ip "$_uq_ip"
 
   lprintf '\n  Обновятся media-api, плеер, плагин Lampa, setup.js, скрипты и systemd-службы.\n' \
     '\n  media-api, the player, the Lampa plugin, setup.js, the scripts and the systemd units will be updated.\n'
