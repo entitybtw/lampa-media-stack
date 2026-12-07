@@ -29,7 +29,16 @@
       return '8099';
     }
   })();
-  var API_BASE = (location.protocol === 'https:' ? 'https:' : 'http:') + '//' + (location.hostname || 'localhost') + ':' + API_PORT;
+  // setup.js writes the LAN address here.  Falling back to location.hostname
+  // keeps installations that were configured before this key existed working.
+  var API_HOST = (function () {
+    try {
+      return window.localStorage.getItem('media_api_host') || location.hostname || 'localhost';
+    } catch (e) {
+      return location.hostname || 'localhost';
+    }
+  })();
+  var API_BASE = (location.protocol === 'https:' ? 'https:' : 'http:') + '//' + API_HOST + ':' + API_PORT;
   var TOKEN_KEY = 'media_dl_token';
   var TOKEN_EXP_KEY = 'media_dl_token_exp';
   var VIDEO_RE = /\.(mkv|mp4|avi|m4v|mov|ts|m2ts|wmv|webm|mpg|mpeg|flv)$/i;

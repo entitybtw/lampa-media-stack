@@ -1668,6 +1668,86 @@ list_indexers() {
   done | sort
 }
 
+# Jackett's Cardigann defaults transliterate Cyrillic titles unless an indexer
+# explicitly disables "Strip Russian Letters".  Rewrite the option in every
+# configured indexer so search results stay readable.  Returns the number of
+# changed files in INDEXER_CONFIGS_CHANGED; the caller restarts Jackett.
+INDEXER_CONFIGS_CHANGED=0
+normalize_indexer_configs() {
+  INDEXER_CONFIGS_CHANGED=0
+  _nic_dir=$(indexer_dir "${1:-$ROOT}")
+  [ -d "$_nic_dir" ] || return 0
+
+  _nic_count=$(python3 - "$_nic_dir" <<'PY' 2>/dev/null || printf '0'
+import json
+import os
+import sys
+
+directory = sys.argv[1]
+changed = 0
+for name in sorted(os.listdir(directory)):
+    if not name.endswith(".json"):
+        continue
+    if name.endswith(".bak") or name.endswith(".disabled"):
+        continue
+    path = os.path.join(directory, name)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception:
+        continue
+    if not isinstance(data, list):
+        continue
+
+    touched = False
+    for item in data:
+        if not isinstance(item, dict) or item.get("id") != "striprussianletters":
+            continue
+        value = item.get("value")
+        if value is False or str(value).strip().lower() in ("false", "0", "no", "off"):
+            continue
+        item["value"] = False
+        touched = True
+
+    if not touched:
+        continue
+
+    stat = os.stat(path)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    try:
+        os.chown(tmp, stat.st_uid, stat.st_gid)
+    except OSError:
+        pass
+    os.chmod(tmp, stat.st_mode & 0o777)
+    os.replace(tmp, path)
+    changed += 1
+print(changed)
+PY
+)
+  case "$_nic_count" in
+    ''|*[!0-9]*) _nic_count=0 ;;
+  esac
+  INDEXER_CONFIGS_CHANGED=$_nic_count
+  if [ "$_nic_count" -gt 0 ]; then
+    ok_line "Кириллица включена в $_nic_count индексах" \
+      "Cyrillic titles enabled in $_nic_count indexer(s)"
+  fi
+  return 0
+}
+
+# Restart Jackett only when normalize_indexer_configs rewrote something.  The
+# menu shortcuts do not always run check_prerequisites, so make sure Compose is
+# available first.
+restart_jackett_after_normalize() {
+  [ "$INDEXER_CONFIGS_CHANGED" = "0" ] && return 0
+  [ -f "${ROOT:-$DEFAULT_ROOT}/docker-compose.yml" ] || return 0
+  [ -n "$COMPOSE" ] || compose_set || return 0
+  compose_restart jackett
+}
+
 # Normalise a user-supplied list: one ID per line or comma-separated, with
 # optional # comments.  Unknown characters are dropped so a malformed line
 # cannot inject shell syntax into the installer.
@@ -2119,6 +2199,8 @@ indexer_add_menu() {
             '  No new indexers appeared. Existing ones stay enabled.\n'
         fi
       fi
+      normalize_indexer_configs
+      restart_jackett_after_normalize
       printf '\n'
       return 0
       ;;
@@ -2161,6 +2243,8 @@ indexer_add_menu() {
   if [ -n "$_newid" ]; then
     indexer_allowlist_add "$_newid"
   fi
+  normalize_indexer_configs
+  restart_jackett_after_normalize
   printf '\n  %s%s%s\n' "$C_DIM" \
     "$(pick 'Если индекс не появился в поиске, выберите его в настройках (пункт 3 меню).' 'If the indexer is missing from search, select it in settings (menu option 3).')" "$C_RESET"
   printf '\n'
@@ -2192,6 +2276,8 @@ indexer_web_menu() {
       indexer_allowlist_add "$_id"
     done
   fi
+  normalize_indexer_configs
+  restart_jackett_after_normalize
   printf '\n'
 }
 
@@ -3094,6 +3180,9 @@ fresh_install() {
     INDEXER_PRIORITY=""
   fi
 
+  normalize_indexer_configs
+  restart_jackett_after_normalize
+
   if [ "$GATEWAY_ENABLED" = "1" ] && [ "$GATEWAY_MODE" = "selected" ] && [ -z "$GATEWAY_INDEXERS" ]; then
     if confirm2 "Выбрать, какие из индексов идут через gateway?" "Choose which of the indexers use the gateway?"; then
       select_gateway_indexers
@@ -3172,9 +3261,12 @@ existing_install() {
   write_jackett_config || warn2 "Не удалось записать конфигурацию Jackett" "Could not write the Jackett configuration"
   write_gateway_env
 
+  normalize_indexer_configs
+
   _restart=""
   [ "$_h_qbt" != "$(file_hash "$ROOT/qbittorrent/config/qBittorrent/qBittorrent.conf")" ] && _restart="$_restart qbittorrent"
   [ "$_h_jack" != "$(file_hash "$ROOT/jackett/config/Jackett/ServerConfig.json")" ] && _restart="$_restart jackett"
+  [ "$INDEXER_CONFIGS_CHANGED" = "0" ] || _restart="$_restart jackett"
 
   _media_restart="0"
   [ "$_h_media" != "$(file_hash "$ROOT/api/media_api.py")" ] && _media_restart="1"
@@ -3258,9 +3350,12 @@ settings_install() {
   write_jackett_config || warn2 "Не удалось записать конфигурацию Jackett" "Could not write the Jackett configuration"
   write_gateway_env
 
+  normalize_indexer_configs
+
   _restart=""
   [ "$_h_qbt" != "$(file_hash "$ROOT/qbittorrent/config/qBittorrent/qBittorrent.conf")" ] && _restart="$_restart qbittorrent"
   [ "$_h_jack" != "$(file_hash "$ROOT/jackett/config/Jackett/ServerConfig.json")" ] && _restart="$_restart jackett"
+  [ "$INDEXER_CONFIGS_CHANGED" = "0" ] || _restart="$_restart jackett"
   if [ "$_h_compose" != "$(file_hash "$ROOT/.env")" ]; then
     _restart="$_restart torrserver"
   fi
@@ -3276,6 +3371,114 @@ settings_install() {
   MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
+
+  log2 "Проверяю стек..." "Checking the stack..."
+  MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
+    LAMPA_PORT="$LAMPA_PORT" JACKETT_PORT="$JACKETT_PORT" TORRSERVER_PORT="$TORRSERVER_PORT" \
+    JELLYFIN_PORT="$JELLYFIN_PORT" JELLYFIN_ENABLED="$INSTALL_JELLYFIN" \
+    HEALTH_QUICK=1 bash "$ROOT/scripts/health.sh" || true
+
+  print_summary
+}
+
+# --------------------------------------------------------------------------
+# Update software and plugin only
+# --------------------------------------------------------------------------
+
+update_questionnaire() {
+  section "Обновление софта и плагина" "Update software and plugin"
+  _uq_root=$(env_get "/etc/default/media-api" MEDIA_ROOT 2>/dev/null || true)
+  [ -n "$_uq_root" ] || _uq_root="$DEFAULT_ROOT"
+  ask2 "Корень установки [$_uq_root]: " "Install root [$_uq_root]: " "$_uq_root"
+  ROOT=$ANSWER
+  [ -d "$ROOT" ] || die2 "Каталог не найден: $ROOT" "Directory not found: $ROOT"
+
+  load_existing_settings
+
+  _uq_ip=$(env_get "/etc/default/media-api" JACKETT_PUBLIC | sed 's|^[a-zA-Z]*://||; s|:.*||; s|/.*||')
+  [ -n "$_uq_ip" ] || _uq_ip=$(detect_ip)
+  ask2 "LAN-адрес сервера [$_uq_ip]: " "Server LAN address [$_uq_ip]: " "$_uq_ip"
+  LAN_IP=$ANSWER
+
+  lprintf '\n  Обновятся media-api, плеер, плагин Lampa, setup.js, скрипты и systemd-службы.\n' \
+    '\n  media-api, the player, the Lampa plugin, setup.js, the scripts and the systemd units will be updated.\n'
+  lprintf '  Настройки, секреты, индексы и медиатека останутся без изменений.\n' \
+    '  Settings, secrets, indexers and the media library will be left unchanged.\n'
+}
+
+update_install() {
+  update_questionnaire
+  check_prerequisites
+  prepare_source
+
+  mkdir -p "$ROOT/api" "$ROOT/scripts" "$ROOT/lampa/html/plugins" "$ROOT/torrserver-gst"
+
+  # Snapshot what changes so only the services that need it are restarted.
+  _h_media=$(file_hash "$ROOT/api/media_api.py")
+  _h_plugin=$(file_hash "$ROOT/lampa/html/plugins/modification.js")
+  _h_dockerfile=$(file_hash "$ROOT/torrserver-gst/Dockerfile")
+  _h_entrypoint=$(file_hash "$ROOT/torrserver-gst/docker-entrypoint.sh")
+
+  log2 "Обновляю файлы проекта..." "Updating project files..."
+  cp "$SRC/media_api.py" "$ROOT/api/media_api.py"
+  cp "$SRC/player.html" "$ROOT/api/player.html"
+  cp "$SRC/prepare-lampa.py" "$ROOT/scripts/prepare-lampa.py"
+  cp "$SRC/health.sh" "$ROOT/scripts/health.sh"
+  cp "$SRC/warm_indexer.py" "$ROOT/scripts/warm_indexer.py"
+  cp "$SRC/indexer_tool.py" "$ROOT/scripts/indexer_tool.py"
+  cp "$SRC/gateway_proxy.py" "$ROOT/scripts/gateway_proxy.py"
+  cp "$SRC/modification.js" "$ROOT/lampa/html/plugins/modification.js"
+  chmod +x "$ROOT/scripts/prepare-lampa.py" "$ROOT/scripts/health.sh" \
+    "$ROOT/scripts/warm_indexer.py" "$ROOT/scripts/indexer_tool.py"
+
+  install_legal_docs
+  install_lampa_nginx
+
+  # Keep the Compose template and the TorrServer build current.  The existing
+  # .env, secrets and qBittorrent configuration are deliberately not rewritten.
+  backup_file "$ROOT/docker-compose.yml"
+  cp "$SRC/docker-compose.example.yml" "$ROOT/docker-compose.yml"
+  cp "$SRC/torrserver-gst/Dockerfile" "$ROOT/torrserver-gst/Dockerfile"
+  cp "$SRC/torrserver-gst/docker-entrypoint.sh" "$ROOT/torrserver-gst/docker-entrypoint.sh"
+  install_torrserver_binary
+
+  write_systemd_units
+  normalize_indexer_configs
+
+  _update_rebuild="0"
+  [ "$_h_dockerfile" != "$(file_hash "$ROOT/torrserver-gst/Dockerfile")" ] && _update_rebuild="1"
+  [ "$_h_entrypoint" != "$(file_hash "$ROOT/torrserver-gst/docker-entrypoint.sh")" ] && _update_rebuild="1"
+  if command -v docker >/dev/null 2>&1 && \
+     ! docker image inspect local/torrserver-gst:latest >/dev/null 2>&1; then
+    _update_rebuild="1"
+  fi
+
+  compose_apply || warn2 "docker compose завершился с ошибкой" "docker compose failed"
+  if [ "$_update_rebuild" = "1" ]; then
+    spin "$(pick 'Пересобираю TorrServer (это может занять несколько минут)...' 'Rebuilding TorrServer (this can take a few minutes)...')" \
+      rebuild_torrserver || warn2 "Не удалось пересобрать TorrServer" "Could not rebuild TorrServer"
+  fi
+  restart_jackett_after_normalize
+
+  if [ "$_h_media" != "$(file_hash "$ROOT/api/media_api.py")" ] && \
+     command -v systemctl >/dev/null 2>&1; then
+    systemctl restart media-api.service >/dev/null 2>&1 || true
+  fi
+  start_media_api || true
+
+  log2 "Генерирую setup.js..." "Generating setup.js..."
+  if MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
+     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
+     python3 "$ROOT/scripts/prepare-lampa.py"; then
+    ok_line "setup.js обновлён: перезагрузите Lampa (Ctrl+F5)" \
+      "setup.js updated: reload Lampa (Ctrl+F5)"
+  else
+    warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
+  fi
+
+  if [ "$_h_plugin" != "$(file_hash "$ROOT/lampa/html/plugins/modification.js")" ]; then
+    ok_line "Плагин Lampa обновлён" "Lampa plugin updated"
+  fi
 
   log2 "Проверяю стек..." "Checking the stack..."
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
@@ -3427,7 +3630,7 @@ Options:
   -y, --yes                 Unattended mode; use defaults and install missing packages/Docker
       --non-interactive     Use defaults, but do not install missing dependencies automatically
       --lang ru|en          Interface language
-      --mode fresh|existing|settings
+      --mode fresh|existing|settings|update
                             Skip the menu and run the selected mode
   -h, --help                Show this help
 
@@ -3469,7 +3672,7 @@ main() {
         ;;
       --mode)
         shift
-        [ "$#" -gt 0 ] || die "--mode requires fresh, existing or settings"
+        [ "$#" -gt 0 ] || die "--mode requires fresh, existing, settings or update"
         LAMPA_MODE="$1"
         ;;
       --mode=*)
@@ -3487,7 +3690,7 @@ main() {
   done
 
   case "$LAMPA_MODE" in
-    ''|fresh|existing|settings) ;;
+    ''|fresh|existing|settings|update) ;;
     *) die "Unknown mode: $LAMPA_MODE" ;;
   esac
 
@@ -3508,9 +3711,10 @@ main() {
     menu_opt 3 "Изменить только настройки (PIN, пути, порты, gateway, индексы)" "Change settings only (PIN, paths, ports, gateway, indexers)"
     menu_opt 4 "Добавить индекс из каталога Jackett" "Add an indexer from the Jackett catalogue"
     menu_opt 5 "Настроить индексы в веб-интерфейсе Jackett" "Configure indexers in the Jackett web UI"
-    menu_opt 6 "Удалить Lampa (веб-интерфейс)" "Remove Lampa (web UI)"
-    menu_opt 7 "Удалить стек (выбрать папки и данные)" "Remove the stack (choose folders and data)"
-    menu_opt 8 "Выход" "Exit"
+    menu_opt 6 "Обновить софт и плагин (без перенастройки)" "Update software and plugin (without reconfiguring)"
+    menu_opt 7 "Удалить Lampa (веб-интерфейс)" "Remove Lampa (web UI)"
+    menu_opt 8 "Удалить стек (выбрать папки и данные)" "Remove the stack (choose folders and data)"
+    menu_opt 9 "Выход" "Exit"
     printf '\n'
     ask2 "Выберите пункт [1]: " "Choose an option [1]: " "1"
     case "$ANSWER" in
@@ -3519,9 +3723,10 @@ main() {
       3) MODE="settings" ;;
       4) indexer_add_menu; exit 0 ;;
       5) indexer_web_menu; exit 0 ;;
-      6) uninstall_lampa; exit 0 ;;
-      7) uninstall_stack; exit 0 ;;
-      8|q|Q) exit 0 ;;
+      6) update_install; exit 0 ;;
+      7) uninstall_lampa; exit 0 ;;
+      8) uninstall_stack; exit 0 ;;
+      9|q|Q) exit 0 ;;
       *) die2 "Неизвестный пункт: $ANSWER" "Unknown option: $ANSWER" ;;
     esac
   fi
@@ -3529,6 +3734,7 @@ main() {
   case "$MODE" in
     fresh) fresh_install ;;
     settings) settings_install ;;
+    update) update_install ;;
     *) existing_install ;;
   esac
 }

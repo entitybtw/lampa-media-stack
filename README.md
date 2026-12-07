@@ -338,7 +338,7 @@ cd lampa-media-stack
 sudo sh install.sh
 ```
 
-The installer offers seven modes:
+The installer offers eight modes:
 
 1. **Fresh install** — creates the directory tree, downloads Lampa and a
    GStreamer-enabled TorrServer build, writes `.env`, the qBittorrent
@@ -372,12 +372,18 @@ The installer offers seven modes:
    steps, waits for you to add the indexer in the browser and then appends the
    new indexers to media-api's allowlist.  This is the recommended path for
    captcha and private trackers.
-6. **Remove Lampa** — stops and removes the Lampa container without touching
+6. **Update software and plugin** — replaces `media_api.py`, the player,
+   `modification.js`, `setup.js`, the scripts and the systemd units with the
+   current versions, restarts only what changed and runs the health check.
+   It keeps `.env`, secrets, qBittorrent, Jackett indexers and the media
+   library untouched, so it is the quick way to pick up a plugin or player
+   fix without reconfiguring the stack.
+7. **Remove Lampa** — stops and removes the Lampa container without touching
    movies, series, music or downloads.  It also writes a Compose override so a
    later `docker compose up -d` does not recreate Lampa.  The Lampa files are
    kept unless you confirm their deletion; a fresh install into the same root
    brings Lampa back.
-7. **Remove the stack** — shows a checklist and deletes only what you tick:
+8. **Remove the stack** — shows a checklist and deletes only what you tick:
    this stack's containers and Docker network (other containers on the server
    are not touched), application files, Lampa, secrets and `.env`, the
    media-api systemd units, Jackett/qBittorrent/Jellyfin settings, the media
@@ -829,12 +835,19 @@ Keep it `chmod 600`. Never commit it.
   "torrserver_use_link": "one",
   "torrserver_search_type": "both",
   "torrserver_auth": "false",
-  "torrserver_gts": "true"
+  "torrserver_gts": "true",
+  "media_api_host": "YOUR_LAN_IP",
+  "media_api_port": "8099"
 }
 ```
 
-`setup.js` only writes keys that are not already in `localStorage`. If the
-browser has old values, clear site data or change them in Lampa settings.
+`setup.js` writes missing keys. It also stores a version hash of the
+connection-critical keys (`parser_use`, `parser_torrent_type`, `jackett_url`,
+`jackett_key`, `torrserver_url`, `media_api_host`, `media_api_port` and related
+options): when the installer regenerates `setup.js` after a LAN address, port
+or Jackett key change, those keys are re-applied on the next page load and
+replace stale values in `localStorage`. This is what fixes "download server
+unavailable", a missing **Torrents** tab or local playback after an update.
 
 ---
 
@@ -1281,8 +1294,10 @@ which fragment the server could not produce.
 
 ### Lampa shows old settings
 
-* `setup.js` only fills missing keys. Clear site data or edit the values in
-  Lampa settings.
+* Run **Update software and plugin** (menu option 6) and reload the page. The
+  regenerated `setup.js` re-applies the connection-critical keys when its
+  version hash changes. If a key was edited manually afterwards, clear the
+  site data or change it in Lampa settings.
 
 ### Plugin is not loaded
 
@@ -1341,8 +1356,11 @@ Jackett key changed.
 
 ### Updating this repository
 
-Replace `media_api.py`, `player.html`, `modification.js`, `setup.js`, `health.sh` and the
-systemd units, then restart `media-api` and reload Lampa.
+Run the installer and choose **Update software and plugin** (menu option 6).
+It replaces `media_api.py`, `player.html`, `modification.js`, `health.sh`, the
+other scripts and the systemd units, regenerates `setup.js` and restarts only
+what changed. If you prefer to do it by hand, replace those files, run
+`prepare-lampa.py` again, restart `media-api` and reload Lampa.
 
 ### Backups
 

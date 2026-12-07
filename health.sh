@@ -160,9 +160,13 @@ if [ "$warm_status" = "ok" ] && [ "$warm_age" -le 1800 ]; then
   echo "ok    Indexer warm (${warm_age}s ago, ${warm_elapsed}s, ${warm_query})"
 elif [ "$warm_status" = "no-indexer" ]; then
   echo "skip  Indexer warm (no configured indexer)"
+elif [ "$warm_status" = "missing" ] || [ "$warm_status" = "unknown" ]; then
+  # The timer starts two minutes after boot and then runs every ten minutes.
+  # A fresh install legitimately has no status file yet.
+  echo "skip  Indexer warm (not run yet; the timer will warm it)"
 else
-  echo "FAIL  Indexer warm (status=$warm_status, age=${warm_age}s)"
-  fail=1
+  # A failed warm only costs a slower first search; the timer retries it.
+  echo "warn  Indexer warm (status=$warm_status, age=${warm_age}s)"
 fi
 if systemctl is-enabled --quiet media-indexer-warm.timer && systemctl is-active --quiet media-indexer-warm.timer; then
   echo "ok    Indexer warm timer"
@@ -202,8 +206,9 @@ if [ -z "$strip" ]; then
 elif [ "$strip" = "False" ]; then
   echo "ok    Cyrillic titles (striprussianletters=false)"
 else
-  echo "FAIL  Cyrillic titles (striprussianletters=$strip, want False)"
-  fail=1
+  # The installer rewrites this option, but an indexer added in Jackett's web
+  # UI can keep the default.  Warn instead of failing the whole stack.
+  echo "warn  Cyrillic titles (striprussianletters=$strip, want False)"
 fi
 
 cyrillic=""
