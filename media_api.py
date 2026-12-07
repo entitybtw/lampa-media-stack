@@ -5434,6 +5434,11 @@ class Handler(BaseHTTPRequestHandler):
                 "indexer_failures": {name: count for name, (_, count) in _indexer_failures.items()},
             })
             return
+        if path in ("/healthz", "/ping"):
+            # Fast liveness check: do not touch qBittorrent or Jackett, so a
+            # slow or stopped client cannot make media-api look down.
+            self.send_json(200, {"ok": True})
+            return
         if path == "/probe":
             if not self.require_auth():
                 return

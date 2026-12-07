@@ -1062,6 +1062,7 @@ Authorization: Bearer <token>
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health` | Service status, qBittorrent reachability, free space, indexer count |
+| `GET` | `/healthz` | Fast liveness check that does not call qBittorrent |
 | `POST` | `/auth` | `{"pin":"1234"}` → `{"ok":true,"token":"…","expires":…}` |
 | `GET` | `/torznab/api?q=…` | Aggregated Torznab XML (also `/torznab`, `/api`) |
 | `GET`/`HEAD` | `/stream?type=&name=&token=` | Range-capable file stream |

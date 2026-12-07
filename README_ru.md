@@ -1078,6 +1078,7 @@ Authorization: Bearer <token>
 | Метод | Путь | Описание |
 |---|---|---|
 | `GET` | `/health` | Статус, доступность qBittorrent, свободное место, число индексов |
+| `GET` | `/healthz` | Быстрая проверка живости без запроса к qBittorrent |
 | `POST` | `/auth` | `{"pin":"1234"}` → `{"ok":true,"token":"…","expires":…}` |
 | `GET` | `/torznab/api?q=…` | Объединённый Torznab XML (также `/torznab`, `/api`) |
 | `GET`/`HEAD` | `/stream?type=&name=&token=` | Поток с поддержкой Range |

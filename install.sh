@@ -1404,7 +1404,8 @@ start_media_api() {
 
   _sa_try=0
   while [ "$_sa_try" -lt 20 ]; do
-    if curl -fsS --max-time 2 "http://127.0.0.1:$_sa_port/health" >/dev/null 2>&1; then
+    if curl -fsS --max-time 2 "http://127.0.0.1:$_sa_port/healthz" >/dev/null 2>&1 || \
+       curl -fsS --max-time 2 "http://127.0.0.1:$_sa_port/player" >/dev/null 2>&1; then
       systemctl enable --now media-indexer-warm.timer >/dev/null 2>&1 || true
       return 0
     fi
@@ -3315,6 +3316,14 @@ state_color() {
   esac
 }
 
+# media-api's /healthz is a fast liveness check.  Older builds only have
+# /player, so fall back to it instead of showing a false "down".
+media_api_state() {
+  _mas=$(service_state "$MEDIA_API_PORT" "/healthz")
+  [ "$_mas" = "OK" ] || _mas=$(service_state "$MEDIA_API_PORT" "/player")
+  printf '%s' "$_mas"
+}
+
 print_summary() {
   _lampa_url=$(host_url "$LAMPA_PORT")
   _api_url=$(host_url "$MEDIA_API_PORT")
@@ -3322,7 +3331,7 @@ print_summary() {
   _ts_url=$(host_url "$TORRSERVER_PORT")
   _qbt_url=$(host_url "$QBITTORRENT_PORT")
   _lampa_state=$(service_state "$LAMPA_PORT")
-  _api_state=$(service_state "$MEDIA_API_PORT" "/health")
+  _api_state=$(media_api_state)
   _jackett_state=$(service_state "$JACKETT_PORT")
   _ts_state=$(service_state "$TORRSERVER_PORT")
   _qbt_state=$(service_state "$QBITTORRENT_PORT")
