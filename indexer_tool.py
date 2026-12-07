@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+"""Configure Jackett indexers by name from its live Cardigann catalogue.
+
+Jackett already ships a large catalogue of indexer definitions and exposes it
+at ``/api/v2.0/indexers``.  This tool reads that list at runtime, so the
+repository never stores tracker names, domains or credentials.  Adding an
+indexer is then just a name: the tool fetches its configuration form, asks
+only for the fields that actually need a value (usually a login or a passkey)
+and lets Jackett test the result.
+
+Typical use::
+
+    indexer_tool.py list --search <part of a name>
+    indexer_tool.py add <part of a name>
+    indexer_tool.py test <part of a name>
+
+Credentials go straight from the prompt to Jackett.  They are never printed
+and never written to a file by this tool.
+"""
+
+import argparse
+import base64
+import difflib
+import getpass
+import http.cookiejar
+import json
+import os
+import re
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DEFAULT_ROOT = Path(os.environ.get("MEDIA_ROOT", "/opt/media"))
+DEFAULT_URL = os.environ.get("JACKETT_BASE", "http://127.0.0.1:9117")
+TIMEOUT = float(os.environ.get("INDEXER_TOOL_TIMEOUT", "150"))
+USER_AGENT = "lampa-media-stack-indexer-tool/1.0"
+
+PASSWORD_PLACEHOLDER = "|||%%PREVJACKPASSWD%%|||"
+SECRET_ID_RE = re.compile(
+    r"(pass(word|wd|phrase)?|"
+    r"api[_-]?key|apikey|rss[_-]?key|passkey|token|secret|cookie|"
+    r"uid|pid|auth)",
+    re.I,
+)
+LOGIN_ID_RE = re.compile(r"(username|user|login|e-?mail|account)", re.I)
+EDITABLE_TYPES = {
+    "inputstring",
+    "password",
+    "inputselect",
+    "inputbool",
+    "inputcheckbox",
+    "inputtags",
+    "hiddendata",
+}
+
+
+class ToolError(RuntimeError):
+    pass
+
+
+class AuthRequired(ToolError):
+    pass
+
+
+def _field(item, *names):
+    """Read a field from a Jackett DTO regardless of its casing."""
+    if not isinstance(item, dict):
+        return None
+    lowered = {str(key).lower(): value for key, value in item.items()}
+    for name in names:
+        value = lowered.get(name.lower())
+        if value is not None:
+            return value
+    return None
+
+
+def _short(text, limit=160):
+    value = re.sub(r"\s+", " ", str(text or "")).strip()
+    return value[:limit]
+
+
+def _normalize(text):
+    return re.sub(r"[^0-9a-zа-яё]+", " ", str(text or "").lower().replace("ё", "е")).strip()
+
+
+class Jackett:
+    def __init__(self, base, media_root, password=None):
+        self.base = (base or DEFAULT_URL).rstrip("/")
+        self.media_root = Path(media_root or DEFAULT_ROOT)
+        self.password = password
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.jar),
+            urllib.request.HTTPRedirectHandler(),
+        )
+        self.opener.addheaders = [
+            ("User-Agent", USER_AGENT),
+            ("Accept", "application/json, text/plain, */*"),
+        ]
+        self.logged_in = False
+
+    # -- HTTP ---------------------------------------------------------
+    def request(self, method, path, data=None, form=False, allow_json=True):
+        url = self.base + path
+        body = None
+        headers = {}
+        if data is not None:
+            if form:
+                body = urllib.parse.urlencode(data).encode("utf-8")
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            else:
+                body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with self.opener.open(request, timeout=TIMEOUT) as response:
+                raw = response.read()
+                status = response.status
+                content_type = response.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as exc:
+            raw = exc.read() if hasattr(exc, "read") else b""
+            status = exc.code
+            content_type = exc.headers.get("Content-Type", "") if exc.headers else ""
+            if status in (401, 403):
+                raise AuthRequired("Jackett требует авторизацию") from exc
+            if status >= 400:
+                raise ToolError(self._error_text(raw, status)) from exc
+            raise
+        except urllib.error.URLError as exc:
+            raise ToolError(
+                "Jackett недоступен по %s (%s). Запустите стек и попробуйте снова."
+                % (self.base, exc.reason)
+            ) from exc
+
+        text = raw.decode("utf-8", "replace")
+        if allow_json and text.strip() and "json" not in content_type.lower() \
+                and text.lstrip()[:1] == "<":
+            # An unauthenticated API call is redirected to the HTML login
+            # page, which returns 200.  Treat non-JSON as "log in first".
+            if "/UI/" in path:
+                return status, text
+            raise AuthRequired("Jackett требует авторизацию")
+        return status, text
+
+    def _error_text(self, raw, status):
+        text = raw.decode("utf-8", "replace") if raw else ""
+        try:
+            data = json.loads(text)
+            for key in ("message", "detail", "title", "error"):
+                value = _field(data, key)
+                if value:
+                    return _short(value, 300)
+        except (ValueError, TypeError):
+            pass
+        return _short(text, 300) or ("HTTP %s" % status)
+
+    def get_json(self, path):
+        _status, text = self.request("GET", path)
+        try:
+            return json.loads(text or "null")
+        except ValueError as exc:
+            raise AuthRequired("Jackett требует авторизацию") from exc
+
+    # -- login --------------------------------------------------------
+    def _server_password_set(self):
+        config = self.media_root / "jackett" / "config" / "Jackett" / "ServerConfig.json"
+        try:
+            data = json.loads(config.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return bool(_field(data, "AdminPassword"))
+
+    def login(self):
+        if self.logged_in:
+            return
+        # The UI sets a test cookie and then an auth cookie.  Following the
+        # redirects is enough when no admin password is configured.
+        self.request("GET", "/UI/Login", allow_json=False)
+        if self._can_list():
+            self.logged_in = True
+            return
+
+        password = self.password
+        if password is None:
+            if not sys.stdin.isatty():
+                password = os.environ.get("JACKETT_ADMIN_PASSWORD", "")
+            elif self._server_password_set():
+                password = getpass.getpass("Пароль администратора Jackett: ")
+            else:
+                password = ""
+        if not password:
+            raise ToolError(
+                "Jackett не пустил без пароля. Задайте JACKETT_ADMIN_PASSWORD "
+                "или введите пароль администратора Jackett."
+            )
+        self.request("POST", "/UI/Dashboard", {"password": password}, form=True, allow_json=False)
+        if not self._can_list():
+            raise ToolError("Неверный пароль администратора Jackett")
+        self.password = None
+        self.logged_in = True
+
+    def _can_list(self):
+        try:
+            data = self.get_json("/api/v2.0/indexers")
+        except AuthRequired:
+            return False
+        return isinstance(data, list)
+
+    # -- catalogue ----------------------------------------------------
+    def catalogue(self):
+        data = self.get_json("/api/v2.0/indexers")
+        if not isinstance(data, list):
+            raise ToolError("Jackett вернул неожидаемый список индексов")
+        items = []
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            indexer_id = str(_field(entry, "id") or "").strip()
+            if not indexer_id:
+                continue
+            items.append(entry)
+        return items
+
+    def find(self, needle, configured_only=False):
+        needle = str(needle or "").strip()
+        wanted = _normalize(needle)
+        matches = []
+        for entry in self.catalogue():
+            if configured_only and not _field(entry, "configured"):
+                continue
+            indexer_id = str(_field(entry, "id") or "")
+            name = str(_field(entry, "name") or indexer_id)
+            description = str(_field(entry, "description") or "")
+            score = 0
+            if needle:
+                for value in (indexer_id, name):
+                    text = _normalize(value)
+                    if not text:
+                        continue
+                    if text == wanted:
+                        score = max(score, 100)
+                    elif text.startswith(wanted):
+                        score = max(score, 80)
+                    elif wanted in text:
+                        score = max(score, 60)
+                    else:
+                        ratio = difflib.SequenceMatcher(None, wanted, text).ratio()
+                        if ratio >= 0.62:
+                            score = max(score, int(ratio * 50))
+                if score and wanted in _normalize(description):
+                    score += 2
+            else:
+                score = 1
+            if score:
+                matches.append((score, indexer_id, entry))
+        matches.sort(key=lambda row: (-row[0], row[1].lower()))
+        return [row[2] for row in matches]
+
+    def config(self, indexer_id):
+        return self.get_json(
+            "/api/v2.0/indexers/%s/Config" % urllib.parse.quote(indexer_id)
+        )
+
+    def save_config(self, indexer_id, items):
+        payload = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = _field(item, "id")
+            if not item_id:
+                continue
+            if _item_type(item) in ("displayinfo", "displayimage"):
+                continue
+            entry = {"id": item_id}
+            values = _field(item, "values")
+            if values is not None:
+                entry["values"] = values
+            cookie = _field(item, "cookie")
+            if cookie:
+                entry["cookie"] = cookie
+            if "value" in item:
+                entry["value"] = item.get("value")
+            payload.append(entry)
+        self.request(
+            "POST",
+            "/api/v2.0/indexers/%s/Config" % urllib.parse.quote(indexer_id),
+            payload,
+        )
+        return payload
+
+    def test(self, indexer_id):
+        try:
+            status, text = self.request(
+                "POST",
+                "/api/v2.0/indexers/%s/test" % urllib.parse.quote(indexer_id),
+            )
+        except ToolError as exc:
+            return False, str(exc)
+        if status in (200, 204):
+            return True, ""
+        return False, _short(text, 400) or ("HTTP %s" % status)
+
+
+def _print_catalogue(entries, title):
+    print(title)
+    if not entries:
+        print("  ничего не найдено")
+        return
+    for entry in entries:
+        indexer_id = str(_field(entry, "id") or "")
+        name = str(_field(entry, "name") or indexer_id)
+        kind = str(_field(entry, "type") or "")
+        mark = "настроен" if _field(entry, "configured") else "не настроен"
+        print("  %-28s %-45s %-14s %s" % (indexer_id[:28], name[:45], kind[:14], mark))
+
+
+def _choose(entries, auto):
+    if not entries:
+        raise ToolError("В каталоге Jackett нет такого индекса. Обновите Jackett и повторите.")
+    if len(entries) == 1 or auto:
+        return entries[0]
+    shown = entries[:20]
+    print("Найдено несколько вариантов:")
+    for number, entry in enumerate(shown, 1):
+        indexer_id = str(_field(entry, "id") or "")
+        name = str(_field(entry, "name") or indexer_id)
+        kind = str(_field(entry, "type") or "")
+        mark = "настроен" if _field(entry, "configured") else ""
+        print("  %2d) %-28s %-45s %-12s %s" % (number, indexer_id, name[:45], kind, mark))
+    if not sys.stdin.isatty():
+        raise ToolError(
+            "Подходящих индексов несколько. Укажите точнее или добавьте --yes "
+            "для выбора первого."
+        )
+    answer = input("Номер (Enter = 1, q = отмена): ").strip()
+    if answer.lower() in ("q", "quit", "exit"):
+        raise KeyboardInterrupt
+    try:
+        number = int(answer or "1")
+    except ValueError:
+        number = 1
+    if number < 1 or number > len(shown):
+        raise ToolError("Нет такого номера")
+    return shown[number - 1]
+
+
+def _item_id(item):
+    return str(_field(item, "id") or "")
+
+
+def _item_type(item):
+    return str(_field(item, "type") or "").lower()
+
+
+def _item_name(item):
+    return str(_field(item, "name") or _item_id(item))
+
+
+def _is_secret(item):
+    return _item_type(item) == "password" or bool(SECRET_ID_RE.search(_item_id(item)))
+
+
+def _is_editable(item):
+    return _item_type(item) in EDITABLE_TYPES and bool(_item_id(item))
+
+
+def _find_item(items, item_id):
+    wanted = str(item_id or "").lower()
+    for item in items:
+        if _item_id(item).lower() == wanted:
+            return item
+    return None
+
+
+def _set_value(item, value, raw_values=None):
+    item_type = _item_type(item)
+    if item_type == "inputcheckbox":
+        if raw_values is not None:
+            item["values"] = list(raw_values)
+        elif value:
+            item["values"] = [part.strip() for part in value.split(",") if part.strip()]
+        else:
+            item["values"] = []
+        return
+    if item_type == "inputtags":
+        item["value"] = str(value or "")
+        return
+    item["value"] = value
+
+
+def _option_text(item):
+    options = _field(item, "options")
+    if isinstance(options, list):
+        pairs = []
+        for option in options:
+            if isinstance(option, dict):
+                key = _field(option, "value", "id", "key")
+                label = _field(option, "name", "label", "title") or key
+                pairs.append("%s=%s" % (key, label))
+        return ", ".join(str(pair) for pair in pairs)
+    if isinstance(options, dict):
+        return ", ".join("%s=%s" % (key, value) for key, value in options.items())
+    return ""
+
+
+def _prompt_value(item, secret):
+    name = _item_name(item)
+    if secret:
+        return getpass.getpass("  %s: " % name)
+    return input("  %s: " % name).strip()
+
+
+def _apply_overrides(items, overrides):
+    for pair in overrides:
+        if "=" not in pair:
+            raise ToolError("--set ждёт id=value, получено: %s" % pair)
+        key, value = pair.split("=", 1)
+        item = _find_item(items, key)
+        if not item:
+            raise ToolError("У индекса нет поля %s" % key)
+        _set_value(item, value)
+
+
+def _captcha_prompt(items):
+    """Return a captcha field to fill, or None.
+
+    Captcha images are generated by the tracker during the config request.
+    Save the image from the response so the operator can read it, then send
+    the typed code back with the hidden cookie that came in the same answer.
+    """
+    image = None
+    field = None
+    for item in items:
+        if _item_type(item) == "displayimage" and _field(item, "value"):
+            image = str(_field(item, "value"))
+        if _item_type(item) == "inputstring" and "captcha" in _item_id(item).lower():
+            field = item
+    if not image or not field:
+        return None
+    match = re.match(r"data:image/([A-Za-z0-9.+-]+);base64,(.*)", image, re.S)
+    if not match:
+        return field
+    suffix = {"jpeg": "jpg", "svg+xml": "svg"}.get(match.group(1).lower(), match.group(1).lower())
+    path = Path(tempfile.gettempdir()) / ("jackett-captcha.%s" % suffix)
+    try:
+        path.write_bytes(base64.b64decode(match.group(2)))
+        os.chmod(path, 0o644)
+    except (OSError, ValueError):
+        return field
+    print("  Капча сохранена в %s" % path)
+    try:
+        code = input("  Код с картинки (Enter = открыть Jackett в браузере): ").strip()
+    except EOFError:
+        code = ""
+    if not code:
+        raise ToolError(
+            "Индекс с капчей нужно добавить через веб-интерфейс Jackett: %s/UI/Dashboard"
+            % DEFAULT_URL.rstrip("/")
+        )
+    _set_value(field, code)
+    return field
+
+
+def configure(client, entry, force=False, overrides=None, auto=False):
+    indexer_id = str(_field(entry, "id") or "")
+    name = str(_field(entry, "name") or indexer_id)
+    configured = bool(_field(entry, "configured"))
+    if configured and not force:
+        ok, error = client.test(indexer_id)
+        if ok:
+            print("Индекс %s уже настроен и проходит проверку." % indexer_id)
+        else:
+            print("Индекс %s уже настроен, но проверка не прошла: %s" % (indexer_id, error))
+        print("Чтобы изменить его данные, повторите с --force.")
+        return 0
+
+    print("Читаю форму настроек %s (%s)…" % (name, indexer_id))
+    items = client.config(indexer_id)
+    if not isinstance(items, list):
+        raise ToolError("Jackett вернул неожидаемую форму настроек")
+    _apply_overrides(items, overrides or [])
+
+    captcha = _captcha_prompt(items)
+    if captcha is not None:
+        print("Капча отправлена, сохраняю настройки…")
+
+    prompted = 0
+    secret_items = []
+    private = str(_field(entry, "type") or "").lower() == "private"
+    for item in items:
+        if not _is_editable(item):
+            continue
+        item_id = _item_id(item).lower()
+        item_type = _item_type(item)
+        value = _field(item, "value")
+        if item is captcha:
+            continue
+        if item_type in ("displayinfo", "displayimage", "hiddendata"):
+            continue
+        secret = _is_secret(item)
+        if secret:
+            secret_items.append(item)
+        # A private tracker usually needs a visible username as well as a
+        # hidden password/key.  Public indexers may list an optional username,
+        # so only ask when the indexer is actually private.
+        login = bool(
+            LOGIN_ID_RE.search(item_id) or LOGIN_ID_RE.search(_item_name(item))
+        )
+        placeholder = str(value or "") == PASSWORD_PLACEHOLDER
+        empty = value in (None, "")
+        if secret or (private and login and item_type == "inputstring"):
+            if placeholder:
+                continue
+            if not empty:
+                continue
+            if not sys.stdin.isatty():
+                if any(pair.lower().startswith(item_id + "=") for pair in (overrides or [])):
+                    continue
+                raise ToolError(
+                    "Для %s нужно поле %s; передайте --set %s=..."
+                    % (indexer_id, _item_name(item), _item_id(item))
+                )
+            print("%s: нужен %s" % (indexer_id, _item_name(item)))
+            answer = _prompt_value(item, secret)
+            if not answer:
+                # Leave it empty; Jackett's test will say whether it was
+                # really required, and the operator can retry with --force.
+                continue
+            _set_value(item, answer)
+            prompted += 1
+            continue
+        if item_type == "inputselect" and empty:
+            options = _option_text(item)
+            if options:
+                if not sys.stdin.isatty():
+                    # A select with no value is often optional and Jackett
+                    # fills in a default.  Leave it alone; the test below will
+                    # report a real problem with a clear message.
+                    continue
+                print("  %s (%s)" % (_item_name(item), options))
+                answer = input("  Значение (Enter = первое): ").strip()
+                if answer:
+                    _set_value(item, answer)
+                    prompted += 1
+
+    if not secret_items and not overrides and not prompted:
+        print("Логин и ключи не требуются — отправляю настройки по умолчанию.")
+
+    ok, error = _save_and_test(client, indexer_id, items)
+    if not ok and sys.stdin.isatty():
+        ok, error = _advanced_retry(client, indexer_id, items, error)
+    if ok:
+        print("Индекс %s настроен и отвечает." % indexer_id)
+        return 0
+    print("Индекс %s сохранён, но проверка не прошла: %s" % (indexer_id, error))
+    print(
+        "Проверьте данные или откройте форму в браузере: %s/UI/Dashboard"
+        % client.base
+    )
+    return 2
+
+
+def _save_and_test(client, indexer_id, items):
+    try:
+        client.save_config(indexer_id, items)
+    except ToolError as exc:
+        return False, str(exc)
+    print("Проверяю индекс…")
+    return client.test(indexer_id)
+
+
+def _advanced_retry(client, indexer_id, items, previous_error):
+    print("Проверка не прошла: %s" % previous_error)
+    editable = [item for item in items if _is_editable(item) and _item_type(item) not in (
+        "displayinfo", "displayimage", "hiddendata",
+    )]
+    if not editable:
+        return False, previous_error
+    print("Можно исправить поля вручную. Доступные поля:")
+    for item in editable:
+        item_id = _item_id(item)
+        value = _field(item, "value")
+        if _is_secret(item):
+            shown = "(задано)" if value not in (None, "") and value != PASSWORD_PLACEHOLDER else "(пусто)"
+        else:
+            shown = value if value not in (None, "") else "(пусто)"
+        options = _option_text(item)
+        suffix = (" — " + options) if options else ""
+        print("  %-22s %-30s %s%s" % (item_id, _item_name(item), shown, suffix))
+    print("Введите id=value (Enter — закончить). Секретные значения не показываются.")
+    changed = False
+    while True:
+        try:
+            line = input("  id=value: ").strip()
+        except EOFError:
+            break
+        if not line:
+            break
+        if "=" not in line:
+            print("  нужен формат id=value")
+            continue
+        key, value = line.split("=", 1)
+        item = _find_item(items, key)
+        if not item:
+            print("  нет поля %s" % key)
+            continue
+        _set_value(item, value)
+        changed = True
+    if not changed:
+        return False, previous_error
+    return _save_and_test(client, indexer_id, items)
+
+
+def command_list(client, args):
+    entries = client.find(args.search or "", configured_only=args.configured)
+    title = "Каталог Jackett: %d индексов" % len(entries)
+    if args.search:
+        title = "Каталог Jackett по запросу «%s»: %d" % (args.search, len(entries))
+    if args.configured:
+        title += " (только настроенные)"
+    _print_catalogue(entries[: args.limit], title)
+    if len(entries) > args.limit:
+        print("  … показаны первые %d" % args.limit)
+
+
+def command_show(client, args, auto=False):
+    entry = _choose(client.find(args.name), auto)
+    indexer_id = str(_field(entry, "id") or "")
+    print("%s (%s)" % (str(_field(entry, "name") or indexer_id), indexer_id))
+    description = _short(_field(entry, "description"), 400)
+    if description:
+        print(description)
+    print("Тип: %s" % (_field(entry, "type") or "неизвестно"))
+    print("Настроен: %s" % ("да" if _field(entry, "configured") else "нет"))
+    try:
+        items = client.config(indexer_id)
+    except ToolError as exc:
+        print("Форма настроек недоступна: %s" % exc)
+        return 0
+    print("Поля:")
+    for item in items:
+        if not _is_editable(item):
+            continue
+        if _item_type(item) in ("displayinfo", "displayimage"):
+            continue
+        value = _field(item, "value")
+        if _is_secret(item):
+            shown = "(задано)" if value not in (None, "", PASSWORD_PLACEHOLDER) else "(пусто)"
+        else:
+            shown = value if value not in (None, "") else "(пусто)"
+        options = _option_text(item)
+        print("  %-22s %-30s %s%s" % (
+            _item_id(item), _item_name(item), shown,
+            (" — " + options) if options else "",
+        ))
+    return 0
+
+
+def _write_result(path, indexer_id, name, status):
+    """Record the indexer that was actually chosen.
+
+    The installer wraps this tool and needs the exact ID to append it to
+    media-api's allowlist.  Keeping the value in a file avoids mixing it with
+    the interactive prompt output on stdout.
+    """
+    if not path:
+        return
+    try:
+        Path(path).write_text(
+            json.dumps(
+                {"id": indexer_id, "name": name, "status": status},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def command_add(client, args, auto=False):
+    entries = client.find(args.name or "")
+    if not entries and args.name:
+        raise ToolError(
+            "«%s» не найден в каталоге Jackett. Проверьте название или обновите Jackett."
+            % args.name
+        )
+    entry = _choose(entries, auto)
+    indexer_id = str(_field(entry, "id") or "")
+    name = str(_field(entry, "name") or indexer_id)
+    code = configure(
+        client, entry,
+        force=args.force,
+        overrides=args.set or [],
+        auto=auto,
+    )
+    _write_result(args.result, indexer_id, name, code)
+    return code
+
+
+def command_test(client, args, auto=False):
+    entry = _choose(client.find(args.name or ""), auto)
+    indexer_id = str(_field(entry, "id") or "")
+    if not _field(entry, "configured"):
+        print("Индекс %s ещё не настроен." % indexer_id)
+        return 2
+    print("Проверяю %s…" % indexer_id)
+    ok, error = client.test(indexer_id)
+    if ok:
+        print("Индекс %s отвечает." % indexer_id)
+        return 0
+    print("Проверка не прошла: %s" % error)
+    return 2
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Добавление и проверка индексов Jackett по названию (живой каталог Cardigann)."
+    )
+    parser.add_argument("--url", default=DEFAULT_URL, help="адрес Jackett (по умолчанию %(default)s)")
+    parser.add_argument(
+        "--media-root", default=str(DEFAULT_ROOT),
+        help="корень установки media stack (для чтения ServerConfig.json)",
+    )
+    parser.add_argument("--yes", action="store_true", help="брать первый подходящий индекс без вопроса")
+    parser.add_argument(
+        "--result", default="",
+        help="записать id выбранного индекса в JSON-файл (для установщика)",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    listing = sub.add_parser("list", help="показать каталог Jackett")
+    listing.add_argument("search", nargs="?", default="", help="часть названия")
+    listing.add_argument("--configured", action="store_true", help="только настроенные")
+    listing.add_argument("--limit", type=int, default=60, help="сколько строк показать")
+
+    add = sub.add_parser("add", help="настроить индекс по названию")
+    add.add_argument("name", nargs="?", default="", help="часть названия; пусто = спросить")
+    add.add_argument("--force", action="store_true", help="перезаписать уже настроенный индекс")
+    add.add_argument(
+        "--set", action="append", default=[], metavar="ID=VALUE",
+        help="задать поле без вопроса (можно несколько раз)",
+    )
+
+    test = sub.add_parser("test", help="проверить настроенный индекс")
+    test.add_argument("name", nargs="?", default="", help="часть названия")
+
+    show = sub.add_parser("show", help="показать поля индекса")
+    show.add_argument("name", nargs="?", default="", help="часть названия")
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    client = Jackett(args.url, args.media_root)
+    try:
+        client.login()
+        if args.command == "list":
+            command_list(client, args)
+            return 0
+        if args.command == "add":
+            if args.name:
+                return command_add(client, args, args.yes)
+            name = input("Название индекса (часть названия): ").strip()
+            if not name:
+                print("Пустое название.")
+                return 2
+            args.name = name
+            return command_add(client, args, args.yes)
+        if args.command == "test":
+            if not args.name:
+                args.name = input("Название индекса (часть названия): ").strip()
+            return command_test(client, args, args.yes)
+        if args.command == "show":
+            if not args.name:
+                args.name = input("Название индекса (часть названия): ").strip()
+            return command_show(client, args, args.yes)
+    except KeyboardInterrupt:
+        print("\nОтменено.")
+        return 130
+    except EOFError:
+        print("Ошибка: нужен интерактивный ввод (или передайте --set id=value).")
+        return 2
+    except ToolError as exc:
+        print("Ошибка: %s" % exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

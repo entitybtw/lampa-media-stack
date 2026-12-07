@@ -4485,6 +4485,16 @@
   function playLocalCard(card, context) {
     var local = card && card._local;
     if (!local) return;
+    if (local.kind === 'series' && /^\d+$/.test(String(card.id || ''))) {
+      var resumePoint = localResumeLookup('series', card.id);
+      if (resumePoint) {
+        if (resumePoint.season) local.season = Number(resumePoint.season) || local.season;
+        if (resumePoint.episode) local.episode = Number(resumePoint.episode) || local.episode;
+        if (resumePoint.series_rel || resumePoint.rel) {
+          local.rel = resumePoint.series_rel || resumePoint.rel;
+        }
+      }
+    }
     var token = getToken();
     if (!token) {
       ensureAuth(function () { playLocalCard(card, context); });
@@ -4823,7 +4833,7 @@
           return;
         }
         if (choice.action === 'play') {
-          var playCard = libraryLocalCard(kind, item);
+          var playCard = libraryPlayCard(kind, item);
           if (item.kind === 'video' || item.play_rel) playLocalCard(playCard, {});
           else openLibraryFull(kind, item);
           return;
@@ -5412,6 +5422,78 @@
     return card;
   }
 
+  // Build the normal TMDB card for a library item.  Local files should never
+  // open a second, local-only page: when the item has a TMDB identity the
+  // canonical card is used and local playback becomes just one source button.
+  function libraryCanonicalCard(kind, item, local) {
+    item = item || {};
+    local = local || item._local || {};
+    var isSeries = kind === 'series';
+    var tmdbid = String(item.tmdbid || local.tmdbid || '')
+      .replace(/\D/g, '');
+    if (!tmdbid) return null;
+    var title = String(item.title || item.name || local.title || '').trim();
+    if (!title) title = 'Без названия';
+    var year = String(item.year || local.year || '').trim();
+    var card = {
+      id: tmdbid,
+      source: 'tmdb',
+      media_type: isSeries ? 'tv' : 'movie',
+      title: title,
+      original_title: item.original_title || local.original_title || title,
+      tagline: '',
+      overview: item.overview || local.overview || '',
+      genres: [],
+      production_companies: [],
+      production_countries: [],
+      keywords: { results: [] },
+      runtime: 0,
+      vote_average: 0,
+      number_of_seasons: 0,
+      number_of_episodes: 0,
+      seasons: []
+    };
+    if (isSeries) {
+      card.name = title;
+      card.original_name = item.original_name || card.original_title;
+      card.number_of_seasons = Number(local.number_of_seasons) || 1;
+      card.number_of_episodes = Number(local.number_of_episodes) ||
+        Number(local.videos) || 0;
+      if (year) card.first_air_date = year + '-01-01';
+    } else if (year) {
+      card.release_date = year + '-01-01';
+    }
+    try {
+      libraryPosterStoreLoad();
+      var cached = libraryPosterCache[
+        libraryPosterKey(kind, { tmdbid: tmdbid, title: title, year: year })
+      ];
+      if (cached) {
+        if (cached.poster) {
+          card.poster = cached.poster;
+          card.img = cached.poster;
+        }
+        if (!card.overview && cached.overview) card.overview = cached.overview;
+        if (!card.original_title && cached.original_title) {
+          card.original_title = cached.original_title;
+          if (isSeries) card.original_name = cached.original_title;
+        }
+      }
+    } catch (e) {}
+    return card;
+  }
+
+  // Card used when the user starts local playback directly from the library
+  // list.  Passing the canonical card to Lampa's player keeps a single history
+  // entry instead of adding a parallel "local-" one.
+  function libraryPlayCard(kind, item) {
+    var localCard = libraryLocalCard(kind, item);
+    var canonical = libraryCanonicalCard(kind, item, localCard._local);
+    if (!canonical) return localCard;
+    canonical._local = localCard._local;
+    return canonical;
+  }
+
   // ------------------------------------------------------------------
   // local watch history
   //
@@ -5424,6 +5506,74 @@
   var localHistoryCards = {};
   var localHistoryLoaded = false;
 
+  // Last episode played from the canonical card.  It keeps "continue" working
+  // without adding a second, local-only item to Lampa's history row.
+  var LOCAL_RESUME_KEY = 'media_dl_local_resume_v1';
+  var localResumeCards = {};
+  var localResumeLoaded = false;
+
+  function localResumeStoreLoad() {
+    if (localResumeLoaded) return;
+    localResumeLoaded = true;
+    try {
+      var raw = localStorage.getItem(LOCAL_RESUME_KEY);
+      var parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === 'object') localResumeCards = parsed;
+    } catch (e) {}
+  }
+
+  function localResumeStoreSave() {
+    try {
+      localStorage.setItem(LOCAL_RESUME_KEY, JSON.stringify(localResumeCards));
+    } catch (e) {}
+  }
+
+  function localResumeKey(kind, id) {
+    return String(kind || 'movies') + ':' + String(id || '');
+  }
+
+  function localResumeRemember(kind, id, entry) {
+    id = String(id || '').replace(/\D/g, '');
+    if (!id) return;
+    localResumeStoreLoad();
+    var previous = localResumeCards[localResumeKey(kind, id)] || {};
+    var data = {
+      kind: kind,
+      season: Number(entry && entry.season) || previous.season || 0,
+      episode: Number(entry && entry.episode) || previous.episode || 0,
+      rel: (entry && entry.rel) || previous.rel || '',
+      play_rel: (entry && entry.play_rel) || previous.play_rel || '',
+      series_rel: (entry && (entry.series_rel || entry.rel)) || previous.series_rel || '',
+      title: (entry && entry.title) || previous.title || ''
+    };
+    localResumeCards[localResumeKey(kind, id)] = data;
+    localResumeStoreSave();
+  }
+
+  function localResumeLookup(kind, id) {
+    id = String(id || '').replace(/\D/g, '');
+    if (!id) return null;
+    localResumeStoreLoad();
+    return localResumeCards[localResumeKey(kind, id)] || null;
+  }
+
+  function localResumeForget(kind, rel) {
+    localResumeStoreLoad();
+    var changed = false;
+    Object.keys(localResumeCards).forEach(function (id) {
+      var item = localResumeCards[id];
+      if (!item) return;
+      if (kind && item.kind !== kind) return;
+      if (!localPathUnder(item.rel, rel) &&
+          !localPathUnder(item.play_rel, rel) &&
+          !localPathUnder(item.series_rel, rel)) return;
+      delete localResumeCards[id];
+      changed = true;
+    });
+    if (changed) localResumeStoreSave();
+  }
+
+
   function localHistoryStoreLoad() {
     if (localHistoryLoaded) return;
     localHistoryLoaded = true;
@@ -5432,6 +5582,31 @@
       var parsed = raw ? JSON.parse(raw) : null;
       if (parsed && typeof parsed === 'object') localHistoryCards = parsed;
     } catch (e) {}
+    localHistoryMigrate();
+  }
+
+  // Older builds stored a separate "local-" item even when the movie had a
+  // TMDB id.  Fold those into the canonical history entry once, so the
+  // "continue" row stops showing the same title twice.
+  function localHistoryMigrate() {
+    var changed = false;
+    Object.keys(localHistoryCards).forEach(function (id) {
+      if (id.indexOf('local-') !== 0) return;
+      var entry = localHistoryCards[id];
+      if (!entry) return;
+      var card = localHistoryCard(entry);
+      if (String(card.source || '') !== 'tmdb' || !/^\d+$/.test(String(card.id || ''))) return;
+      delete localHistoryCards[id];
+      localHistoryCards[String(card.id)] = entry;
+      changed = true;
+      if (window.Lampa && Lampa.Favorite && Lampa.Favorite.remove) {
+        try { Lampa.Favorite.remove('history', { id: id }); } catch (e) {}
+      }
+      if (window.Lampa && Lampa.Favorite && Lampa.Favorite.add) {
+        try { Lampa.Favorite.add('history', card, 100); } catch (e) {}
+      }
+    });
+    if (changed) localHistoryStoreSave();
   }
 
   function localHistoryStoreSave() {
@@ -5468,27 +5643,74 @@
 
   function localHistoryCard(entry) {
     entry = localHistoryCompact(entry);
-    var card = libraryLocalCard(entry.kind, entry);
+    var cached = null;
     try {
       libraryPosterStoreLoad();
-      var cached = libraryPosterCache[libraryPosterKey(entry.kind, entry)];
-      if (cached) {
-        if (cached.poster) {
-          card.poster = cached.poster;
-          card.img = cached.poster;
-        }
-        if (cached.title) {
-          card.title = cached.title;
-          if (card.media_type === 'tv') card.name = cached.title;
-        }
-        if (cached.original_title) {
-          card.original_title = cached.original_title;
-          if (card.media_type === 'tv') card.original_name = cached.original_title;
-        }
-        if (cached.overview) card.overview = cached.overview;
-        if (cached.year) entry.year = cached.year;
-      }
+      cached = libraryPosterCache[libraryPosterKey(entry.kind, entry)];
     } catch (e) {}
+    var tmdbid = String(entry.tmdbid || (cached && cached.id) || '')
+      .replace(/\D/g, '');
+    if (tmdbid) {
+      var canonical = libraryCanonicalCard(entry.kind, {
+        tmdbid: tmdbid,
+        title: entry.title || (cached && cached.title) || '',
+        original_title: entry.original_title || '',
+        year: entry.year || (cached && cached.year) || '',
+        overview: entry.overview || ''
+      }, {
+        tmdbid: tmdbid,
+        title: entry.title || '',
+        year: entry.year || '',
+        overview: entry.overview || '',
+        original_title: entry.original_title || ''
+      });
+      if (canonical) {
+        if (cached) {
+          if (cached.poster) {
+            canonical.poster = cached.poster;
+            canonical.img = cached.poster;
+          }
+          if (cached.title) {
+            canonical.title = cached.title;
+            if (canonical.media_type === 'tv') canonical.name = cached.title;
+          }
+          if (cached.original_title) {
+            canonical.original_title = cached.original_title;
+            if (canonical.media_type === 'tv') canonical.original_name = cached.original_title;
+          }
+          if (cached.overview) canonical.overview = cached.overview;
+          if (cached.year) {
+            entry.year = cached.year;
+            if (canonical.media_type === 'tv') {
+              canonical.first_air_date = cached.year + '-01-01';
+            } else {
+              canonical.release_date = cached.year + '-01-01';
+            }
+          }
+        }
+        if (entry.poster_path) canonical.poster_path = entry.poster_path;
+        if (entry.backdrop_path) canonical.backdrop_path = entry.backdrop_path;
+        if (entry.overview && !canonical.overview) canonical.overview = entry.overview;
+        return canonical;
+      }
+    }
+    var card = libraryLocalCard(entry.kind, entry);
+    if (cached) {
+      if (cached.poster) {
+        card.poster = cached.poster;
+        card.img = cached.poster;
+      }
+      if (cached.title) {
+        card.title = cached.title;
+        if (card.media_type === 'tv') card.name = cached.title;
+      }
+      if (cached.original_title) {
+        card.original_title = cached.original_title;
+        if (card.media_type === 'tv') card.original_name = cached.original_title;
+      }
+      if (cached.overview) card.overview = cached.overview;
+      if (cached.year) entry.year = cached.year;
+    }
     if (entry.poster_path) card.poster_path = entry.poster_path;
     if (entry.backdrop_path) card.backdrop_path = entry.backdrop_path;
     if (entry.overview) card.overview = entry.overview;
@@ -5510,11 +5732,36 @@
         entry.original_title = entry.original_title || cached.original_title || '';
         entry.title = entry.title || cached.title || '';
         entry.year = entry.year || cached.year || '';
+        if (!entry.tmdbid && cached.id) entry.tmdbid = String(cached.id);
       }
     } catch (e) {}
     var card = localHistoryCard(entry);
+    var canonical = String(card.source || '') === 'tmdb' &&
+      /^\d+$/.test(String(card.id || ''));
+    if (canonical) {
+      // A previous build may have stored the same file under a "local-" id.
+      // Drop that stale duplicate now that we know the canonical card.
+      Object.keys(localHistoryCards).forEach(function (id) {
+        if (id.indexOf('local-') !== 0) return;
+        var old = localHistoryCards[id];
+        if (!old) return;
+        if (!old.rel && !old.play_rel) return;
+        if (old.rel !== entry.rel && old.play_rel !== entry.play_rel &&
+            !localPathUnder(old.rel, entry.rel) &&
+            !localPathUnder(entry.rel, old.rel)) return;
+        delete localHistoryCards[id];
+        if (window.Lampa && Lampa.Favorite && Lampa.Favorite.remove) {
+          try { Lampa.Favorite.remove('history', { id: id }); } catch (e) {}
+        }
+      });
+    }
     localHistoryCards[card.id] = entry;
     localHistoryStoreSave();
+    if (canonical) {
+      // The canonical card keeps one history entry.  Only remember the
+      // episode so the local source resumes in the right place.
+      localResumeRemember(entry.kind, card.id, entry);
+    }
     if (window.Lampa && Lampa.Favorite && Lampa.Favorite.add) {
       try { Lampa.Favorite.add('history', card, 100); } catch (e) {}
     }
@@ -5540,6 +5787,7 @@
     });
     if (!removed.length) return;
     localHistoryStoreSave();
+    localResumeForget(kind, rel);
     if (window.Lampa && Lampa.Favorite && Lampa.Favorite.remove) {
       for (var i = 0; i < removed.length; i++) {
         try { Lampa.Favorite.remove('history', { id: removed[i] }); } catch (e) {}
@@ -5584,6 +5832,11 @@
     if (!local.poster_path && card) local.poster_path = card.poster_path || '';
     if (!local.backdrop_path && card) local.backdrop_path = card.backdrop_path || '';
     if (!local.overview && card) local.overview = card.overview || '';
+    if (card && /^\d+$/.test(String(card.id || ''))) {
+      // Local playback from a normal TMDB card: keep the canonical identity
+      // so history has one entry, not a parallel "local-" one.
+      local.tmdbid = local.tmdbid || String(card.id);
+    }
     localHistoryRemember(local);
   }
 
@@ -6176,6 +6429,16 @@
         parent: match.parent || '',
         subtitles: match.subtitles || []
       };
+      if (matchKind === 'series' && match.is_dir) {
+        var resume = localResumeLookup(matchKind, card.id);
+        if (resume) {
+          if (resume.season) local.season = Number(resume.season) || 0;
+          if (resume.episode) local.episode = Number(resume.episode) || 0;
+          if (resume.series_rel || resume.rel) {
+            local.rel = resume.series_rel || resume.rel;
+          }
+        }
+      }
       if (!card._local) card._local = local;
       // playLocalCard understands the captured episode, a single-file
       // series and the native season list, so the source button behaves the
@@ -6249,9 +6512,15 @@
         maybeAddLocalMatch(card, body);
         return;
       }
-      body.find('.button--local-play').remove();
+      // A genuinely local-only card (unidentified file) must have exactly one
+      // source.  A normal TMDB card that merely also exists on disk keeps its
+      // online sources; the local file is added as one more viewing option.
+      var localOnly = String(card.source || '') === LOCAL_FULL_SOURCE ||
+        String(card.id || '').indexOf('local-') === 0;
+      body.find('.button--local-play, .button--local-source').remove();
       var button = $(
-        '<div class="full-start__button selector button--local-play">' +
+        '<div class="full-start__button selector ' +
+          (localOnly ? 'button--local-play' : 'button--local-source') + '">' +
           '<svg><use xlink:href="#sprite-play"></use></svg>' +
           '<span>Локальный</span>' +
         '</div>'
@@ -6266,9 +6535,16 @@
         }
         playLocalCard(card, {});
       });
-      // A local card must have exactly one source.  Lampa's Watch handler
-      // triggers a single source directly, so the Watch button becomes the
-      // local player without a fragile click-handler override.
+      if (!localOnly) {
+        var list = body.find('.buttons--container');
+        if (list.length) list.append(button);
+        else body.find('.full-start-new__buttons').append(button);
+        body.find('.full-start-new__buttons .button--play').removeClass('hide');
+        return;
+      }
+      // Lampa's Watch handler triggers a single source directly, so the Watch
+      // button becomes the local player without a fragile click-handler
+      // override.
       body.find('.buttons--container > .full-start__button').not('.button--local-play').addClass('hide');
       body.find('.buttons--container').append(button);
       body.find('.full-start-new__buttons .button--play').removeClass('hide');
@@ -6285,7 +6561,20 @@
     });
   }
 
-  function openLibraryFull(kind, item) {
+  function openCanonicalFull(kind, tmdbid, title) {
+    if (!window.Lampa || !Lampa.Activity) return;
+    Lampa.Activity.push({
+      url: '',
+      title: title || '',
+      component: 'full',
+      method: kind === 'series' ? 'tv' : 'movie',
+      id: String(tmdbid),
+      source: 'tmdb',
+      page: 1
+    });
+  }
+
+  function openLocalFull(kind, item) {
     if (!window.Lampa || !Lampa.Activity) return;
     if (!registerLocalFullSource()) {
       if (item && item.is_dir) openLibraryBrowse(kind, item);
@@ -6303,6 +6592,34 @@
       card: card,
       source: LOCAL_FULL_SOURCE,
       page: 1
+    });
+  }
+
+  // A library item opens the same page as the online catalogue.  Only items
+  // that cannot be matched to TMDB fall back to the local-only card.
+  function openLibraryFull(kind, item) {
+    if (!window.Lampa || !Lampa.Activity || !item) return;
+    var card = libraryLocalCard(kind, item);
+    var local = card._local || {};
+    var tmdbid = String(local.tmdbid || '').replace(/\D/g, '');
+    if (tmdbid) {
+      openCanonicalFull(kind, tmdbid, card.title);
+      return;
+    }
+    showEntryStatus('Определяю фильм…');
+    libraryTmdbResolve({
+      kind: kind,
+      title: local.title || card.title || '',
+      year: local.year || '',
+      tmdbid: '',
+      imdbid: local.imdbid || ''
+    }, function (method, id) {
+      hideEntryStatus();
+      if (id) {
+        openCanonicalFull(kind, id, card.title);
+        return;
+      }
+      openLocalFull(kind, item);
     });
   }
 

@@ -281,6 +281,7 @@ to their respective rights holders and are shown for illustration only.*
 ├── setup.js                      # Lampa defaults (edit placeholders)
 ├── prepare-lampa.py              # generates setup.js from env/Jackett config
 ├── warm_indexer.py               # keeps a Jackett indexer's clearance warm
+├── indexer_tool.py               # adds indexers by name from Jackett's catalogue
 ├── health.sh                     # end-to-end health check
 ├── docker-compose.example.yml    # Docker stack example
 ├── compose.env.example           # variables for docker compose
@@ -330,7 +331,7 @@ cd lampa-media-stack
 sudo sh install.sh
 ```
 
-The installer offers three modes:
+The installer offers four modes:
 
 1. **Fresh install** — creates the directory tree, downloads Lampa and a
    GStreamer-enabled TorrServer build, writes `.env`, the qBittorrent
@@ -347,6 +348,9 @@ The installer offers three modes:
    the changes without reinstalling files or rebuilding images.  Use it to
    change the PIN, PIN policy or session lifetime, media paths, ports, the
    gateway or the indexer list.
+4. **Add an indexer by name** — asks for part of a name and configures it from
+   Jackett's live catalogue.  The same action is in the Advanced menu
+   (step 10); select the new indexer afterwards (menu option 3).
 
 The questionnaire asks for:
 
@@ -408,7 +412,7 @@ Copy the repository files into `/opt/media`:
 
 ```bash
 sudo cp media_api.py player.html /opt/media/api/
-sudo cp warm_indexer.py health.sh prepare-lampa.py /opt/media/scripts/
+sudo cp warm_indexer.py indexer_tool.py health.sh prepare-lampa.py /opt/media/scripts/
 sudo cp modification.js /opt/media/lampa/html/plugins/
 sudo cp setup.js /opt/media/lampa/html/
 sudo cp lampa/nginx.conf /opt/media/lampa/nginx.conf
@@ -595,7 +599,25 @@ Expected: `"ok": true`, `"qbt": true`, a non-zero `torznab_indexers` and your
 ### 6. Jackett
 
 1. Open `http://YOUR_LAN_IP:9117/`.
-2. Add the indexers you need.
+2. Add the indexers you need. The easiest way is by name: the catalogue is
+   read from Jackett itself, so this repository stores no tracker list.
+
+   ```bash
+   sudo python3 /opt/media/scripts/indexer_tool.py list --search PART_OF_NAME
+   sudo python3 /opt/media/scripts/indexer_tool.py add
+   sudo python3 /opt/media/scripts/indexer_tool.py test PART_OF_NAME
+   ```
+
+   `add` finds the indexer, shows its form and asks only for the login, password
+   or key that is actually required.  Public indexers need no answers at all.
+   The catalogue is Jackett's own set of Cardigann parser definitions (read
+   from `/api/v2.0/indexers`), so no tracker list is hardcoded here.  After a
+   successful add, the installer also appends the indexer to media-api's
+   allowlist and restarts media-api, so it appears in search immediately.
+   If Jackett has an admin password, it is asked once; automation can pass it
+   through `JACKETT_ADMIN_PASSWORD`.  Indexers with a captcha must be added in
+   Jackett's web UI.  The script never writes passwords or keys anywhere; they
+   go only into Jackett's own configuration.
 3. Set the FlareSolverr URL to `http://YOUR_LAN_IP:8191` (or
    `http://flaresolverr:8191` from inside the Docker network).
 4. For indexers behind Cloudflare:

@@ -289,6 +289,7 @@ curl -fsSL https://git.entitybtw.ru/entitybtw/lampa-media-stack/raw/main/install
 ├── setup.js                      # настройки Lampa (замените заглушки)
 ├── prepare-lampa.py              # генерирует setup.js из env/конфига Jackett
 ├── warm_indexer.py               # поддерживает Cloudflare-сессию индексера
+├── indexer_tool.py               # добавляет индексы по названию из каталога Jackett
 ├── health.sh                     # полная проверка стека
 ├── docker-compose.example.yml    # пример Docker-стека
 ├── compose.env.example           # переменные для docker compose
@@ -338,7 +339,7 @@ cd lampa-media-stack
 sudo sh install.sh
 ```
 
-Установщик предлагает три режима:
+Установщик предлагает четыре режима:
 
 1. **Установка с нуля** — создаёт дерево каталогов, скачивает Lampa и сборку
    TorrServer с GStreamer, записывает `.env`, конфигурацию qBittorrent и
@@ -356,6 +357,9 @@ sudo sh install.sh
    применяет изменения без переустановки файлов и пересборки образов.
    Используйте его, чтобы сменить PIN, политику или срок сессии PIN, пути к
    медиатеке, порты, gateway или список индексов.
+4. **Добавить индекс по названию** — спрашивает часть названия и настраивает
+   индекс из живого каталога Jackett. Это же действие есть в меню Advanced
+   (пункт 10); после добавления выберите индекс в списке (пункт 3).
 
 Опросник спрашивает:
 
@@ -418,7 +422,7 @@ sudo chown -R 1000:1000 /opt/media/content /opt/media/jackett /opt/media/qbittor
 
 ```bash
 sudo cp media_api.py player.html /opt/media/api/
-sudo cp warm_indexer.py health.sh prepare-lampa.py /opt/media/scripts/
+sudo cp warm_indexer.py indexer_tool.py health.sh prepare-lampa.py /opt/media/scripts/
 sudo cp modification.js /opt/media/lampa/html/plugins/
 sudo cp setup.js /opt/media/lampa/html/
 sudo cp lampa/nginx.conf /opt/media/lampa/nginx.conf
@@ -586,7 +590,26 @@ curl -s http://127.0.0.1:8099/health | python3 -m json.tool
 ### 6. Jackett
 
 1. Откройте `http://YOUR_LAN_IP:9117/`.
-2. Добавьте нужные индексы в Jackett.
+2. Добавьте нужные индексы. Проще всего по названию — каталог берётся у
+   самого Jackett, поэтому в репозитории нет списка трекеров:
+
+   ```bash
+   sudo python3 /opt/media/scripts/indexer_tool.py list --search ЧАСТЬ_НАЗВАНИЯ
+   sudo python3 /opt/media/scripts/indexer_tool.py add
+   sudo python3 /opt/media/scripts/indexer_tool.py test ЧАСТЬ_НАЗВАНИЯ
+   ```
+
+   `add` находит индекс в каталоге, показывает форму и спрашивает только
+   логин, пароль или ключ, если они действительно нужны. Публичные индексы
+   настраиваются без вопросов. Каталог — это собственный набор
+   Cardigann-парсеров Jackett (читается из `/api/v2.0/indexers`), поэтому
+   список трекеров нигде не зашит. После успешного добавления установщик
+   сам дописывает индекс в allowlist media-api и перезапускает её, так что
+   индекс сразу появляется в поиске. Пароль администратора Jackett, если он
+   задан, спрашивается один раз; для автоматизации его можно передать через
+   `JACKETT_ADMIN_PASSWORD`. Индексы с капчей нужно добавить через
+   веб-интерфейс Jackett. Пароли и ключи никуда не записываются этим
+   скриптом — только в конфигурацию Jackett.
 3. Укажите URL FlareSolverr: `http://YOUR_LAN_IP:8191` (или
    `http://flaresolverr:8191` внутри Docker-сети).
 4. Для индексов, которые требуют Cloudflare:

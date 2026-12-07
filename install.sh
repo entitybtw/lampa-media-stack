@@ -6,11 +6,11 @@
 #
 # The script contains no indexer names or tracker domains.  It discovers the
 # indexers that are already configured in Jackett and lets the user choose
-# which of them this installation should use.  Optionally the operator can
-# supply their own list through LAMPA_INDEXERS, LAMPA_INDEXERS_FILE or
-# LAMPA_INDEXERS_URL; that list stays outside this repository.  Secrets are
-# written only to the install root and /etc/default/media-api, never into this
-# repository.
+# them, or adds one by name through Jackett's live catalogue.  Optionally the
+# operator can supply their own list through LAMPA_INDEXERS,
+# LAMPA_INDEXERS_FILE or LAMPA_INDEXERS_URL; that list stays outside this
+# repository.  Secrets are written only to the install root and
+# /etc/default/media-api, never into this repository.
 
 set -eu
 
@@ -1260,6 +1260,7 @@ select_indexers() {
   if [ -z "$_list" ]; then
     lprintf '\n  В Jackett пока нет добавленных индексов.\n' '\n  No indexers have been added to Jackett yet.\n'
     lprintf '  Откройте http://%s:%s/ , добавьте нужные индексы и вернитесь сюда.\n' '  Open http://%s:%s/ , add the indexers you need and come back here.\n' "$LAN_IP" "$JACKETT_PORT"
+    lprintf '  Или добавьте индекс по названию: пункт 4 главного меню.\n' '  Or add an indexer by name: menu option 4.\n'
     ask2 "  Нажмите Enter, чтобы проверить снова, или введите ID через запятую: " "  Press Enter to check again, or enter comma-separated IDs: " ""
     _manual=$ANSWER
     if [ -n "$_manual" ]; then
@@ -1323,6 +1324,112 @@ EOF
   fi
   INDEXER_ALLOWLIST="$_selected"
   INDEXER_PRIORITY="$_selected"
+}
+
+# Add one indexer ID to media-api's allowlist.  An empty allowlist means "all
+# configured indexers", so nothing needs to change in that case.  The in-memory
+# variables are updated too, otherwise a later "apply" in the same installer
+# run would write the old list back.
+indexer_allowlist_add() {
+  _idx=$1
+  [ -n "$_idx" ] || return 0
+  _envfile="${MEDIA_API_ENV:-/etc/default/media-api}"
+  _cur=""
+  if [ -f "$_envfile" ]; then
+    _cur=$(env_get "$_envfile" INDEXER_ALLOWLIST)
+  fi
+
+  if [ -z "$_cur" ] && [ -z "${INDEXER_ALLOWLIST:-}" ]; then
+    return 0
+  fi
+
+  if [ -z "$_cur" ]; then
+    _old_list="$INDEXER_ALLOWLIST"
+    _old_prio="${INDEXER_PRIORITY:-$INDEXER_ALLOWLIST}"
+    case ",$_old_list," in
+      *",$_idx,"*) ;;
+      *) INDEXER_ALLOWLIST="$_old_list,$_idx" ;;
+    esac
+    case ",$_old_prio," in
+      *",$_idx,"*) ;;
+      *) INDEXER_PRIORITY="$_old_prio,$_idx" ;;
+    esac
+    return 0
+  fi
+
+  case ",$_cur," in
+    *",$_idx,"*) return 0 ;;
+  esac
+
+  _new="$_cur,$_idx"
+  _prio=$(env_get "$_envfile" INDEXER_PRIORITY)
+  [ -n "$_prio" ] || _prio="$_cur"
+  case ",$_prio," in
+    *",$_idx,"*) ;;
+    *) _prio="$_prio,$_idx" ;;
+  esac
+
+  backup_file "$_envfile"
+  sed -i "s|^INDEXER_ALLOWLIST=.*|INDEXER_ALLOWLIST=\"$_new\"|" "$_envfile"
+  sed -i "s|^INDEXER_PRIORITY=.*|INDEXER_PRIORITY=\"$_prio\"|" "$_envfile"
+  INDEXER_ALLOWLIST=$_new
+  INDEXER_PRIORITY=$_prio
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl restart media-api.service >/dev/null 2>&1 || true
+  fi
+  ok_line "Индекс $_idx добавлен в список media-api" "Indexer $_idx added to media-api's list"
+}
+
+# Add an indexer from Jackett's live Cardigann catalogue by a part of its
+# name.  The tool asks Jackett for the form; this repository keeps no tracker
+# names or domains.
+indexer_add_menu() {
+  _root="$ROOT"
+  [ -n "$_root" ] || _root="$DEFAULT_ROOT"
+  ask2 "Корень установки [$_root]: " "Install root [$_root]: " "$_root"
+  _root=$ANSWER
+  [ -d "$_root" ] || { warn2 "Каталог не найден: $_root" "Directory not found: $_root"; return 0; }
+  _tool="$_root/scripts/indexer_tool.py"
+  if [ ! -f "$_tool" ]; then
+    if [ -z "${SRC:-}" ]; then
+      prepare_source
+    fi
+    if [ -n "${SRC:-}" ] && [ -f "$SRC/indexer_tool.py" ]; then
+      mkdir -p "$_root/scripts"
+      cp "$SRC/indexer_tool.py" "$_tool"
+    fi
+  fi
+  if [ ! -f "$_tool" ]; then
+    warn2 "Скрипт indexer_tool.py не найден. Обновите стек (пункт 2 меню)." \
+      "indexer_tool.py was not found. Update the stack (menu option 2)."
+    return 0
+  fi
+  _port=$(env_get "$_root/.env" JACKETT_PORT 2>/dev/null || true)
+  [ -n "$_port" ] || _port="$JACKETT_PORT"
+  if command -v curl >/dev/null 2>&1; then
+    if ! curl -fsSL --max-time 8 "http://127.0.0.1:$_port/UI/Login" >/dev/null 2>&1; then
+      warn2 "Jackett не отвечает на 127.0.0.1:$_port. Запустите стек и повторите." \
+        "Jackett is not responding on 127.0.0.1:$_port. Start the stack and try again."
+      return 0
+    fi
+  fi
+  printf '\n  %s%s%s\n' "$C_DIM" \
+    "$(pick 'Введите часть названия индекса; каталог берётся у Jackett.' 'Type part of an indexer name; the catalogue comes from Jackett.')" "$C_RESET"
+  _result="${WORKDIR:-${TMPDIR:-/tmp}}/indexer-result.json"
+  rm -f "$_result"
+  MEDIA_ROOT="$_root" python3 "$_tool" --url "http://127.0.0.1:$_port" \
+    --media-root "$_root" --result "$_result" add || true
+  _newid=""
+  if [ -f "$_result" ]; then
+    _newid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$_result" 2>/dev/null || true)
+    rm -f "$_result"
+  fi
+  if [ -n "$_newid" ]; then
+    indexer_allowlist_add "$_newid"
+  fi
+  printf '\n  %s%s%s\n' "$C_DIM" \
+    "$(pick 'Если индекс не появился в поиске, выберите его в настройках (пункт 3 меню).' 'If the indexer is missing from search, select it in settings (menu option 3).')" "$C_RESET"
+  printf '\n'
 }
 
 # --------------------------------------------------------------------------
@@ -2088,6 +2195,7 @@ existing_advanced_menu() {
     menu_opt 7 "Мета-поиск" "Meta-search"
     menu_opt 8 "Gateway/прокси" "Gateway/proxy"
     menu_opt 9 "Индексы Jackett" "Jackett indexers"
+    menu_opt 10 "Добавить индекс по названию" "Add an indexer by name"
     menu_opt 0 "Готово, применить" "Done, apply"
     printf '\n'
     ask2 "  Шаг [0]: " "  Step [0]: " "0"
@@ -2101,6 +2209,7 @@ existing_advanced_menu() {
       7) step_meta ;;
       8) step_gateway ;;
       9) step_indexers ;;
+      10) indexer_add_menu ;;
       0|q|Q) break ;;
       *) warn2 "Неизвестный шаг: $ANSWER" "Unknown step: $ANSWER" ;;
     esac
@@ -2195,8 +2304,9 @@ fresh_install() {
   cp "$SRC/prepare-lampa.py" "$ROOT/scripts/prepare-lampa.py"
   cp "$SRC/health.sh" "$ROOT/scripts/health.sh"
   cp "$SRC/warm_indexer.py" "$ROOT/scripts/warm_indexer.py"
+  cp "$SRC/indexer_tool.py" "$ROOT/scripts/indexer_tool.py"
   cp "$SRC/gateway_proxy.py" "$ROOT/scripts/gateway_proxy.py"
-  chmod +x "$ROOT/scripts/prepare-lampa.py" "$ROOT/scripts/health.sh" "$ROOT/scripts/warm_indexer.py"
+  chmod +x "$ROOT/scripts/prepare-lampa.py" "$ROOT/scripts/health.sh" "$ROOT/scripts/warm_indexer.py" "$ROOT/scripts/indexer_tool.py"
 
   install_legal_docs
 
@@ -2276,9 +2386,10 @@ existing_install() {
   cp "$SRC/prepare-lampa.py" "$ROOT/scripts/prepare-lampa.py"
   cp "$SRC/health.sh" "$ROOT/scripts/health.sh"
   cp "$SRC/warm_indexer.py" "$ROOT/scripts/warm_indexer.py"
+  cp "$SRC/indexer_tool.py" "$ROOT/scripts/indexer_tool.py"
   cp "$SRC/gateway_proxy.py" "$ROOT/scripts/gateway_proxy.py"
   cp "$SRC/modification.js" "$ROOT/lampa/html/plugins/modification.js"
-  chmod +x "$ROOT/scripts/prepare-lampa.py" "$ROOT/scripts/health.sh" "$ROOT/scripts/warm_indexer.py"
+  chmod +x "$ROOT/scripts/prepare-lampa.py" "$ROOT/scripts/health.sh" "$ROOT/scripts/warm_indexer.py" "$ROOT/scripts/indexer_tool.py"
 
   install_legal_docs
   install_lampa_nginx
@@ -2356,7 +2467,7 @@ settings_install() {
   prepare_source
 
   mkdir -p "$ROOT/scripts" "$ROOT/secrets" "$ROOT/api"
-  for _f in gateway_proxy.py health.sh prepare-lampa.py warm_indexer.py; do
+  for _f in gateway_proxy.py health.sh prepare-lampa.py warm_indexer.py indexer_tool.py; do
     [ -f "$ROOT/scripts/$_f" ] || cp "$SRC/$_f" "$ROOT/scripts/$_f"
   done
   chmod +x "$ROOT/scripts/health.sh" "$ROOT/scripts/prepare-lampa.py" \
@@ -2512,6 +2623,8 @@ print_summary() {
   if [ -n "$INDEXER_ALLOWLIST" ]; then
     kv2 "Индексы:" "Indexers:" "$INDEXER_ALLOWLIST"
   fi
+  printf '  %s%s%s\n' "$C_DIM" \
+    "$(pick "Добавить индекс по названию: sudo python3 $ROOT/scripts/indexer_tool.py add" "Add an indexer by name: sudo python3 $ROOT/scripts/indexer_tool.py add")" "$C_RESET"
 
   printf '\n  %s%s%s\n' "$C_DIM" \
     "$(pick "Секреты: $ROOT/secrets/secrets.json и /etc/default/media-api" "Secrets: $ROOT/secrets/secrets.json and /etc/default/media-api")" "$C_RESET"
@@ -2626,14 +2739,16 @@ main() {
     menu_opt 1 "Установить с нуля" "Fresh install"
     menu_opt 2 "Настроить уже установленный экземпляр (полная / advanced)" "Configure an existing instance (full / advanced)"
     menu_opt 3 "Изменить только настройки (PIN, пути, порты, gateway, индексы)" "Change settings only (PIN, paths, ports, gateway, indexers)"
-    menu_opt 4 "Выход" "Exit"
+    menu_opt 4 "Добавить индекс по названию" "Add an indexer by name"
+    menu_opt 5 "Выход" "Exit"
     printf '\n'
     ask2 "Выберите пункт [1]: " "Choose an option [1]: " "1"
     case "$ANSWER" in
       1) MODE="fresh" ;;
       2) MODE="existing" ;;
       3) MODE="settings" ;;
-      4|q|Q) exit 0 ;;
+      4) indexer_add_menu; exit 0 ;;
+      5|q|Q) exit 0 ;;
       *) die2 "Неизвестный пункт: $ANSWER" "Unknown option: $ANSWER" ;;
     esac
   fi

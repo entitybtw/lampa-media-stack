@@ -3243,11 +3243,57 @@ def warm_probes(paths, limit=16):
     threading.Thread(target=run, name="probe-warm", daemon=True).start()
 
 
+def _clock_seconds(value):
+    """Parse ffmpeg's ``HH:MM:SS.fraction`` clock strings into seconds."""
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    parts = text.split(":")
+    if len(parts) < 2:
+        return 0.0
+    try:
+        seconds = 0.0
+        for part in parts:
+            seconds = seconds * 60.0 + float(part)
+        return seconds
+    except ValueError:
+        return 0.0
+
+
+def _stream_duration(stream):
+    """Best-effort duration for one stream.
+
+    Matroska writers often omit the numeric ``duration`` field and store the
+    length only in the ``DURATION`` tag (``00:00:10.334000000``).  Without
+    this fallback a muxed file looked audio-length even when its video track
+    ended much earlier, and the VOD playlist advertised fragments that did
+    not exist.
+    """
+    try:
+        value = float(stream.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        value = 0.0
+    if value > 0:
+        return value
+    tags = stream.get("tags") or {}
+    for name in ("DURATION", "duration", "DURATION-ENG"):
+        parsed = _clock_seconds(tags.get(name))
+        if parsed > 0:
+            return parsed
+    return 0.0
+
+
 def probe_media(path):
     """Return the streams that matter for browser playback."""
     path = Path(path)
     size, mtime = _file_stamp(path)
-    cache_key = "%s|%d|%d" % (str(path), size, mtime)
+    # ``p2`` invalidates cache entries written before stream durations were
+    # recorded, so installs upgrading to the tail fix probe again.
+    cache_key = "%s|%d|%d|p2" % (str(path), size, mtime)
     _load_probe_cache()
     with _probe_lock:
         cached = _probe_cache.get(cache_key)
@@ -3291,6 +3337,10 @@ def probe_media(path):
             bit_depth = 0
         if not bit_depth:
             bit_depth = 10 if "10" in pix_fmt else (12 if "12" in pix_fmt else 8)
+        try:
+            video_duration = _stream_duration(video)
+        except (TypeError, ValueError):
+            video_duration = 0.0
         info["video"] = {
             "index": video.get("index"),
             "codec": str(video.get("codec_name") or "").lower(),
@@ -3300,6 +3350,7 @@ def probe_media(path):
             "color_transfer": str(video.get("color_transfer") or "").lower(),
             "color_primaries": str(video.get("color_primaries") or "").lower(),
             "bit_depth": bit_depth,
+            "duration": video_duration,
         }
     info["audio"] = [
         {
@@ -3455,7 +3506,7 @@ def _query_mode(query):
 def hls_key(path, audio_index=None, mode="encode", start=0.0, vod=False, width=None):
     size, mtime = _file_stamp(path)
     profile = _copy_profile() if mode == "copy" else _hls_profile(width)
-    raw = "%s|%d|%d|%s|%s|%s|%.3f|%s" % (
+    raw = "%s|%d|%d|%s|%s|%s|%.3f|%s|v2" % (
         Path(path).resolve(),
         size,
         mtime,
@@ -3832,10 +3883,20 @@ def _hls_vod_meta(path, info=None, audio_index=None, width=None):
         duration = float(info.get("duration") or 0.0)
     except (TypeError, ValueError):
         duration = 0.0
+    video = info.get("video") or {}
+    # Container duration is the longest stream.  A few remuxes carry an audio
+    # track that runs past the video; using the container length then made the
+    # playlist advertise fragments for a part of the file that has no video,
+    # so the final fragment 404'd and hls.js raised fragLoadError at the end.
+    try:
+        video_duration = float(video.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        video_duration = 0.0
+    if video_duration > 0 and (duration <= 0 or duration - video_duration > 1.0):
+        duration = video_duration
     if audio_index is None:
         audio_index = _pick_audio_index(info)
     segment = max(1, int(TRANSCODE_SEGMENT))
-    video = info.get("video") or {}
     source_width = int(video.get("width") or 0)
     target = int(width or TRANSCODE_WIDTH)
     width = min(target, source_width) if source_width else target
@@ -3879,12 +3940,32 @@ def _vod_ready(key, index):
         return False
 
 
+# A fragment shorter than this is folded into the previous one.  ffmpeg can
+# skip an almost empty tail segment, leaving a 404 at the very end of a file.
+VOD_MIN_TAIL = 0.35
+
+
 def _vod_index_count(meta):
     duration = float(meta.get("duration") or 0.0)
     segment = max(1, int(meta.get("segment") or TRANSCODE_SEGMENT))
     if duration <= 0:
         return 0
-    return int(math.ceil(duration / segment))
+    count = int(math.ceil(duration / segment))
+    if count > 1 and duration - (count - 1) * segment < VOD_MIN_TAIL:
+        count -= 1
+    return count
+
+
+def _vod_segment_duration(meta, index):
+    """Return the playlist duration for one absolute VOD fragment."""
+    duration = float(meta.get("duration") or 0.0)
+    segment = max(1, int(meta.get("segment") or TRANSCODE_SEGMENT))
+    count = _vod_index_count(meta)
+    if index < 0 or index >= count:
+        return 0.0
+    if index == count - 1:
+        return max(0.0, duration - index * segment)
+    return float(segment)
 
 
 def _start_vod_job(path, key, meta, start_index):
@@ -3902,7 +3983,13 @@ def _start_vod_job(path, key, meta, start_index):
     start_index = max(0, min(int(start_index), max(0, count - 1)))
     start = start_index * segment
     remaining = max(0.0, duration - start) if duration > 0 else 0.0
-    window = min(float(VOD_JOB_SEGMENTS * segment), remaining)
+    is_last = start_index >= count - 1
+    if is_last:
+        # Consume the whole tail in this job.  Splitting it on the normal
+        # four-second grid made ffmpeg drop a sub-second final fragment.
+        window = remaining
+    else:
+        window = min(float(VOD_JOB_SEGMENTS * segment), remaining)
     if window <= 0:
         return None
     audio_index = meta.get("audio_index")
@@ -3932,20 +4019,34 @@ def _start_vod_job(path, key, meta, start_index):
     command += ["-i", str(path), "-map", "0:v:0"]
     if audio_index is not None:
         command += ["-map", "0:%d" % int(audio_index)]
-    keyframe = max(24, segment * 24)
+    if is_last:
+        # One fragment for the tail: a keyframe interval longer than the
+        # window prevents the HLS muxer from splitting it again.
+        keyframe = max(24, int(math.ceil(window * 120)) + 24)
+        hls_time = max(1.0, window)
+        keyframes = [
+            "-g", str(keyframe), "-keyint_min", str(keyframe),
+            "-sc_threshold", "0",
+        ]
+    else:
+        keyframe = max(24, segment * 24)
+        hls_time = float(segment)
+        keyframes = [
+            "-g", str(keyframe), "-keyint_min", str(keyframe),
+            "-sc_threshold", "0",
+            "-force_key_frames", "expr:gte(t,n_forced*%d)" % segment,
+        ]
     command += [
         "-vf", "scale=%d:-2:flags=fast_bilinear,format=yuv420p"
         % int(meta.get("width") or TRANSCODE_WIDTH),
         "-c:v", "libx264",
         "-preset", str(meta.get("preset") or "ultrafast"),
         "-crf", str(meta.get("crf") or TRANSCODE_CRF),
-        "-g", str(keyframe), "-keyint_min", str(keyframe),
-        "-sc_threshold", "0",
-        "-force_key_frames", "expr:gte(t,n_forced*%d)" % segment,
+    ] + keyframes + [
         "-c:a", "aac", "-ac", "2", "-b:a", "160k",
         "-t", "%.3f" % window,
         "-avoid_negative_ts", "make_zero",
-        "-f", "hls", "-hls_time", str(segment), "-hls_list_size", "0",
+        "-f", "hls", "-hls_time", "%.3f" % hls_time, "-hls_list_size", "0",
         "-hls_playlist_type", "event",
         "-hls_segment_type", "fmp4",
         "-hls_fmp4_init_filename", "init.mp4",
@@ -4315,7 +4416,8 @@ def hls_vod_playlist_text(key, token, meta=None):
     segment = max(1, int(meta.get("segment") or TRANSCODE_SEGMENT))
     duration = float(meta.get("duration") or 0.0)
     count = _vod_index_count(meta)
-    target = max(1, int(math.ceil(segment)))
+    last_duration = duration - max(0, count - 1) * segment if count else segment
+    target = max(1, int(math.ceil(max(float(segment), last_duration))))
     out = [
         "#EXTM3U",
         "#EXT-X-VERSION:7",
@@ -4326,8 +4428,7 @@ def hls_vod_playlist_text(key, token, meta=None):
         % (urllib.parse.quote(key), urllib.parse.quote(token)),
     ]
     for index in range(count):
-        left = max(0.0, duration - index * segment) if duration > 0 else float(segment)
-        value = min(float(segment), left) if left > 0 else float(segment)
+        value = _vod_segment_duration(meta, index)
         name = _vod_segment_name(index)
         out.append("#EXTINF:%.6f," % value)
         out.append(
