@@ -4918,7 +4918,7 @@ main() {
       "$(pick 'Стрелки — выбор, Enter — подтвердить, q — выход' 'Arrow keys move, Enter confirms, q quits')" "1" <<EOF || true
 1|$(pick "Установить с нуля" "Fresh install")|$(pick 'Новая установка со всеми вопросами' 'A new install with the full questionnaire')|0
 2|$(pick "Настроить уже установленный экземпляр" "Configure an existing instance")|$(pick 'Полная или расширенная настройка' 'Full or advanced configuration')|0
-3|$(pick "Изменить только настройки" "Change settings only")|$(pick 'PIN, пути, порты, gateway, индексы' 'PIN, paths, ports, gateway, indexers')|0
+3|$(pick "Изменить только настройки" "Change settings only")|$(pick 'IP, PIN, пути, порты, gateway, индексы' 'IP, PIN, paths, ports, gateway, indexers')|0
 4|$(pick "Добавить индекс из каталога Jackett" "Add an indexer from the Jackett catalogue")|$(pick 'Каталог с поиском и навигацией' 'Searchable catalogue with arrow-key navigation')|0
 5|$(pick "Настроить индексы в веб-интерфейсе Jackett" "Configure indexers in the Jackett web UI")|$(pick 'Для капчи и приватных трекеров' 'For captcha and private trackers')|0
 6|$(pick "Обновить софт и плагин" "Update software and plugin")|$(pick 'Без повторной настройки' 'Without reconfiguring')|0
