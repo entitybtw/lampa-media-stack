@@ -779,6 +779,11 @@ server {
         try_files $uri =404;
     }
 
+    location ^~ /plugins/ {
+        add_header Cache-Control "no-cache";
+        try_files $uri =404;
+    }
+
     location ~* \.js$ {
         try_files $uri =404;
     }
