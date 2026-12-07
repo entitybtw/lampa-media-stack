@@ -338,7 +338,7 @@ cd lampa-media-stack
 sudo sh install.sh
 ```
 
-The installer offers five modes:
+The installer offers six modes:
 
 1. **Fresh install** — creates the directory tree, downloads Lampa and a
    GStreamer-enabled TorrServer build, writes `.env`, the qBittorrent
@@ -368,6 +368,14 @@ The installer offers five modes:
    later `docker compose up -d` does not recreate Lampa.  The Lampa files are
    kept unless you confirm their deletion; a fresh install into the same root
    brings Lampa back.
+6. **Remove the stack** — shows a checklist and deletes only what you tick:
+   containers and the Docker network, application files, Lampa, secrets and
+   `.env`, the media-api systemd unit, Jackett/qBittorrent/Jellyfin settings,
+   the media library, unfinished downloads, Docker images, and empty
+   directories.  Containers, application files, Lampa, secrets and the systemd
+   unit are ticked by default; the media library, downloads and tracker/client
+   settings are not.  Deleting the media library additionally requires typing
+   `DELETE`.
 
 The questionnaire asks for:
 

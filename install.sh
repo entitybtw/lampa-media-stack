@@ -903,6 +903,277 @@ EOF
     '  To bring Lampa back, run a fresh install into the same directory.\n\n'
 }
 
+# --------------------------------------------------------------------------
+# Full stack removal
+# --------------------------------------------------------------------------
+
+STACK_DEL_CONTAINERS=1
+STACK_DEL_APP=1
+STACK_DEL_LAMPA=1
+STACK_DEL_SECRETS=1
+STACK_DEL_SYSTEMD=1
+STACK_DEL_JACKETT=0
+STACK_DEL_QBT=0
+STACK_DEL_JELLYFIN=0
+STACK_DEL_MEDIA=0
+STACK_DEL_DOWNLOADS=0
+STACK_DEL_IMAGES=0
+STACK_DEL_EMPTY=1
+
+stack_chk() {
+  if [ "$1" = "1" ]; then printf 'x'; else printf ' '; fi
+}
+
+stack_toggle() {
+  case "$1" in
+    1) STACK_DEL_CONTAINERS=$((1 - STACK_DEL_CONTAINERS)) ;;
+    2) STACK_DEL_APP=$((1 - STACK_DEL_APP)) ;;
+    3) STACK_DEL_LAMPA=$((1 - STACK_DEL_LAMPA)) ;;
+    4) STACK_DEL_SECRETS=$((1 - STACK_DEL_SECRETS)) ;;
+    5) STACK_DEL_SYSTEMD=$((1 - STACK_DEL_SYSTEMD)) ;;
+    6) STACK_DEL_JACKETT=$((1 - STACK_DEL_JACKETT)) ;;
+    7) STACK_DEL_QBT=$((1 - STACK_DEL_QBT)) ;;
+    8) STACK_DEL_JELLYFIN=$((1 - STACK_DEL_JELLYFIN)) ;;
+    9) STACK_DEL_MEDIA=$((1 - STACK_DEL_MEDIA)) ;;
+    10) STACK_DEL_DOWNLOADS=$((1 - STACK_DEL_DOWNLOADS)) ;;
+    11) STACK_DEL_IMAGES=$((1 - STACK_DEL_IMAGES)) ;;
+    12) STACK_DEL_EMPTY=$((1 - STACK_DEL_EMPTY)) ;;
+  esac
+}
+
+stack_show_menu() {
+  printf '\n  %sЧто удалить? Введите номер, чтобы переключить галочку.%s\n' "$C_BOLD" "$C_RESET"
+  printf '    [%s]  1) Контейнеры и сеть Docker\n' "$(stack_chk "$STACK_DEL_CONTAINERS")"
+  printf '    [%s]  2) Файлы приложения (api, scripts, torrserver, torrserver-gst, compose)\n' "$(stack_chk "$STACK_DEL_APP")"
+  printf '    [%s]  3) Lampa и её файлы\n' "$(stack_chk "$STACK_DEL_LAMPA")"
+  printf '    [%s]  4) Секреты и .env\n' "$(stack_chk "$STACK_DEL_SECRETS")"
+  printf '    [%s]  5) Службы media-api (systemd)\n' "$(stack_chk "$STACK_DEL_SYSTEMD")"
+  printf '    [%s]  6) Настройки Jackett (индексы и аккаунты)\n' "$(stack_chk "$STACK_DEL_JACKETT")"
+  printf '    [%s]  7) Настройки qBittorrent (торренты и сессии)\n' "$(stack_chk "$STACK_DEL_QBT")"
+  printf '    [%s]  8) Настройки Jellyfin\n' "$(stack_chk "$STACK_DEL_JELLYFIN")"
+  printf '    [%s]  9) Медиатека\n' "$(stack_chk "$STACK_DEL_MEDIA")"
+  printf '         %s\n' "$STACK_MOVIES"
+  printf '         %s\n' "$STACK_SERIES"
+  printf '         %s\n' "$STACK_MUSIC"
+  printf '    [%s] 10) Недокачанные загрузки (%s)\n' "$(stack_chk "$STACK_DEL_DOWNLOADS")" "$STACK_DOWNLOADS"
+  printf '    [%s] 11) Docker-образы стека\n' "$(stack_chk "$STACK_DEL_IMAGES")"
+  printf '    [%s] 12) Удалить опустевшие каталоги\n' "$(stack_chk "$STACK_DEL_EMPTY")"
+  printf '\n'
+}
+
+# Refuse the paths where a mistaken rm -rf would destroy the system.
+stack_safe_path() {
+  case "$1" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *"/../"*|*"/.."|*"/./"*|*"/.") return 1 ;;
+  esac
+  case "$1" in
+    ""|"/"|"/root"|"/home"|"/opt"|"/usr"|"/etc"|"/var"|"/bin"|"/sbin"| \
+    "/boot"|"/dev"|"/proc"|"/sys"|"/tmp"|"/mnt"|"/media"|"/srv"|"/data")
+      return 1 ;;
+  esac
+  [ "${#1}" -ge 5 ] || return 1
+  return 0
+}
+
+stack_apply() {
+  _sr=$STACK_ROOT
+
+  if [ "$STACK_DEL_MEDIA" = "1" ]; then
+    lprintf '\n  ВНИМАНИЕ: будут удалены фильмы, сериалы и музыка:\n' \
+      '\n  WARNING: movies, series and music will be deleted:\n'
+    printf '    %s\n    %s\n    %s\n' "$STACK_MOVIES" "$STACK_SERIES" "$STACK_MUSIC"
+    ask2 "  Введите DELETE, чтобы разрешить удаление медиатеки: " \
+      "  Type DELETE to allow deleting the media library: " ""
+    if [ "$ANSWER" != "DELETE" ]; then
+      warn2 "Медиатека не будет удалена. Снимите галочку 9, если передумали." \
+        "The media library will not be deleted. Untick item 9 if you changed your mind."
+      return 0
+    fi
+  fi
+
+  if ! confirm2 "  Удалить выбранное? Это необратимо." \
+      "  Delete the selected items? This cannot be undone." "n"; then
+    log2 "Удаление стека отменено" "Stack removal cancelled"
+    return 0
+  fi
+
+  if { [ "$STACK_DEL_MEDIA" = "1" ] || [ "$STACK_DEL_DOWNLOADS" = "1" ]; } && \
+     [ "$STACK_DEL_CONTAINERS" != "1" ] && \
+     confirm2 "  Остановить контейнеры перед удалением файлов?" \
+       "  Stop the containers before deleting files?" "y"; then
+    STACK_DEL_CONTAINERS=1
+  fi
+
+  if [ "$STACK_DEL_SYSTEMD" = "1" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl disable --now media-api.service >/dev/null 2>&1 || true
+      systemctl stop media-api.service >/dev/null 2>&1 || true
+      systemctl disable --now media-indexer-warm.timer >/dev/null 2>&1 || true
+      systemctl stop media-indexer-warm.timer >/dev/null 2>&1 || true
+    fi
+    rm -f /etc/systemd/system/media-api.service /etc/default/media-api
+    rm -f /etc/systemd/system/media-indexer-warm.service \
+      /etc/systemd/system/media-indexer-warm.timer
+    rm -rf /etc/systemd/system/media-api.service.d
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    ok_line "Службы media-api удалены" "The media-api services were removed"
+  fi
+
+  if [ "$STACK_DEL_CONTAINERS" = "1" ]; then
+    [ -n "$COMPOSE" ] || compose_set || true
+    if [ -n "$COMPOSE" ] && [ -f "$_sr/docker-compose.yml" ]; then
+      spin "$(pick 'Останавливаю и удаляю контейнеры...' 'Stopping and removing containers...')" \
+        sh -c 'cd "$1" && shift && exec "$@"' sh "$_sr" \
+        $COMPOSE --profile jellyfin --profile gateway down --remove-orphans || true
+    fi
+    if command -v docker >/dev/null 2>&1; then
+      for _c in lampa jackett qbittorrent torrserver flaresolverr jellyfin gateway-proxy; do
+        docker rm -f "$_c" >/dev/null 2>&1 || true
+      done
+      docker network rm media_media-network >/dev/null 2>&1 || true
+    fi
+    ok_line "Контейнеры и сеть удалены" "Containers and the network were removed"
+  fi
+
+  if [ "$STACK_DEL_IMAGES" = "1" ] && command -v docker >/dev/null 2>&1; then
+    _imgs="local/torrserver-gst:latest"
+    if [ -f "$_sr/docker-compose.yml" ]; then
+      _imgs="$_imgs
+$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' "$_sr/docker-compose.yml" | sed 's/[[:space:]]*$//' | sort -u)"
+    fi
+    for _img in $_imgs; do
+      [ -n "$_img" ] || continue
+      docker rmi "$_img" >/dev/null 2>&1 || true
+    done
+    ok_line "Docker-образы удалены (если не используются другими)" \
+      "Docker images removed (unless used by other containers)"
+  fi
+
+  if [ "$STACK_DEL_APP" = "1" ]; then
+    rm -rf "$_sr/api" "$_sr/scripts" "$_sr/torrserver-gst" "$_sr/torrserver"
+    rm -f "$_sr/docker-compose.yml" "$_sr/docker-compose.override.yml" \
+      "$_sr/README.md" "$_sr/README_ru.md" "$_sr/DISCLAIMER.md" \
+      "$_sr/DISCLAIMER_ru.md" "$_sr/PRIVACY.md" "$_sr/PRIVACY_ru.md" \
+      "$_sr/SECURITY.md" "$_sr/THIRD_PARTY.md" "$_sr/LICENSE" \
+      "$_sr/compose.env.example" "$_sr/.env.example"
+    rm -rf "$_sr/licenses"
+    ok_line "Файлы приложения удалены" "Application files were removed"
+  fi
+
+  if [ "$STACK_DEL_LAMPA" = "1" ]; then
+    rm -rf "$_sr/lampa"
+    ok_line "Файлы Lampa удалены" "Lampa files were removed"
+  fi
+
+  if [ "$STACK_DEL_SECRETS" = "1" ]; then
+    rm -rf "$_sr/secrets"
+    rm -f "$_sr/.env"
+    ok_line "Секреты и .env удалены" "Secrets and .env were removed"
+  fi
+
+  if [ "$STACK_DEL_JACKETT" = "1" ]; then
+    rm -rf "$_sr/jackett"
+    ok_line "Настройки Jackett удалены" "Jackett settings were removed"
+  fi
+
+  if [ "$STACK_DEL_QBT" = "1" ]; then
+    rm -rf "$_sr/qbittorrent"
+    ok_line "Настройки qBittorrent удалены" "qBittorrent settings were removed"
+  fi
+
+  if [ "$STACK_DEL_JELLYFIN" = "1" ]; then
+    rm -rf "$_sr/jellyfin"
+    ok_line "Настройки Jellyfin удалены" "Jellyfin settings were removed"
+  fi
+
+  if [ "$STACK_DEL_MEDIA" = "1" ]; then
+    for _p in "$STACK_MOVIES" "$STACK_SERIES" "$STACK_MUSIC"; do
+      if stack_safe_path "$_p" && [ "$_p" != "$_sr" ]; then
+        rm -rf -- "$_p"
+        ok_line "Удалено: $_p" "Deleted: $_p"
+      else
+        warn2 "Пропускаю небезопасный путь: $_p" "Skipping an unsafe path: $_p"
+      fi
+    done
+  fi
+
+  if [ "$STACK_DEL_DOWNLOADS" = "1" ]; then
+    if stack_safe_path "$STACK_DOWNLOADS"; then
+      rm -rf -- "$STACK_DOWNLOADS"
+      ok_line "Загрузки удалены: $STACK_DOWNLOADS" "Downloads deleted: $STACK_DOWNLOADS"
+    else
+      warn2 "Пропускаю небезопасный путь: $STACK_DOWNLOADS" \
+        "Skipping an unsafe path: $STACK_DOWNLOADS"
+    fi
+  fi
+
+  if [ "$STACK_DEL_EMPTY" = "1" ]; then
+    for _d in "$_sr/content/.incoming" "$_sr/content" "$_sr"; do
+      [ -d "$_d" ] && rmdir "$_d" 2>/dev/null || true
+    done
+    ok_line "Пустые каталоги убраны" "Empty directories were removed"
+  fi
+
+  printf '\n'
+  lprintf '  Готово. Если что-то осталось, его можно удалить вручную.\n' \
+    '  Done. Anything left can be removed manually.\n\n'
+}
+
+uninstall_stack() {
+  _us_root=${ROOT:-$DEFAULT_ROOT}
+  ask2 "Корень установки [$_us_root]: " "Install root [$_us_root]: " "$_us_root"
+  _us_root=$ANSWER
+  [ -d "$_us_root" ] || { warn2 "Каталог не найден: $_us_root" "Directory not found: $_us_root"; return 0; }
+
+  STACK_ROOT=$_us_root
+  STACK_MOVIES=$(env_get "$_us_root/.env" MOVIES_PATH 2>/dev/null || true)
+  STACK_SERIES=$(env_get "$_us_root/.env" SERIES_PATH 2>/dev/null || true)
+  STACK_MUSIC=$(env_get "$_us_root/.env" MUSIC_PATH 2>/dev/null || true)
+  [ -n "$STACK_MOVIES" ] || STACK_MOVIES="$_us_root/content/movies"
+  [ -n "$STACK_SERIES" ] || STACK_SERIES="$_us_root/content/series"
+  [ -n "$STACK_MUSIC" ] || STACK_MUSIC="$_us_root/content/music"
+  STACK_DOWNLOADS="$_us_root/content/.incoming"
+
+  STACK_DEL_CONTAINERS=1
+  STACK_DEL_APP=1
+  STACK_DEL_LAMPA=1
+  STACK_DEL_SECRETS=1
+  STACK_DEL_SYSTEMD=1
+  STACK_DEL_JACKETT=0
+  STACK_DEL_QBT=0
+  STACK_DEL_JELLYFIN=0
+  STACK_DEL_MEDIA=0
+  STACK_DEL_DOWNLOADS=0
+  STACK_DEL_IMAGES=0
+  STACK_DEL_EMPTY=1
+
+  lprintf '\n  Удаление стека из %s.\n' '\n  Removing the stack from %s.\n' "$_us_root"
+  lprintf '  Медиатека, загрузки и настройки Jackett/qBittorrent по умолчанию остаются.\n' \
+    '  The media library, downloads and Jackett/qBittorrent settings are kept by default.\n'
+  if ! confirm2 "  Настроить удаление?" "  Configure the removal?" "y"; then
+    log2 "Удаление стека отменено" "Stack removal cancelled"
+    return 0
+  fi
+
+  while :; do
+    stack_show_menu
+    ask2 "  Номер (a — применить, q — отмена) [a]: " \
+      "  Number (a - apply, q - cancel) [a]: " "a"
+    case "$ANSWER" in
+      a|A) stack_apply; return 0 ;;
+      q|Q) log2 "Удаление стека отменено" "Stack removal cancelled"; return 0 ;;
+      1|2|3|4|5|6|7|8|9|10|11|12) stack_toggle "$ANSWER" ;;
+      *) warn2 "Неизвестный пункт: $ANSWER" "Unknown option: $ANSWER" ;;
+    esac
+  done
+}
+
 install_legal_docs() {
   for _doc in DISCLAIMER.md DISCLAIMER_ru.md PRIVACY.md PRIVACY_ru.md \
               SECURITY.md THIRD_PARTY.md LICENSE; do
@@ -2994,7 +3265,8 @@ main() {
     menu_opt 3 "Изменить только настройки (PIN, пути, порты, gateway, индексы)" "Change settings only (PIN, paths, ports, gateway, indexers)"
     menu_opt 4 "Добавить индекс из каталога Jackett" "Add an indexer from the Jackett catalogue"
     menu_opt 5 "Удалить Lampa (веб-интерфейс)" "Remove Lampa (web UI)"
-    menu_opt 6 "Выход" "Exit"
+    menu_opt 6 "Удалить стек (выбрать папки и данные)" "Remove the stack (choose folders and data)"
+    menu_opt 7 "Выход" "Exit"
     printf '\n'
     ask2 "Выберите пункт [1]: " "Choose an option [1]: " "1"
     case "$ANSWER" in
@@ -3003,7 +3275,8 @@ main() {
       3) MODE="settings" ;;
       4) indexer_add_menu; exit 0 ;;
       5) uninstall_lampa; exit 0 ;;
-      6|q|Q) exit 0 ;;
+      6) uninstall_stack; exit 0 ;;
+      7|q|Q) exit 0 ;;
       *) die2 "Неизвестный пункт: $ANSWER" "Unknown option: $ANSWER" ;;
     esac
   fi
