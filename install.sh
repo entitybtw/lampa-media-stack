@@ -161,6 +161,17 @@ hr() {
   printf '  %s%s%s\n' "$C_DIM" "────────────────────────────────────────────────────────" "$C_RESET"
 }
 
+# Clear the terminal before a new screen so the logo and menus do not pile up
+# in the scrollback.  Only when the installer is actually drawing to a
+# terminal: piped output and unattended runs keep their plain log.
+clear_screen() {
+  [ "${LAMPA_NO_CLEAR:-0}" = "1" ] && return 0
+  [ "${NONINTERACTIVE:-0}" = "1" ] && return 0
+  [ -t 1 ] || return 0
+  [ -n "${TTY:-}" ] || return 0
+  printf '\033[H\033[2J\033[3J' >"$TTY" 2>/dev/null || true
+}
+
 section() {
   printf '\n  %s%s%s\n' "$C_BOLD$C_CYAN" "$(pick "$1" "$2")" "$C_RESET"
   hr
@@ -218,6 +229,7 @@ spin() {
 }
 
 banner() {
+  clear_screen
   _cols=$(tput cols 2>/dev/null || printf '80')
   case "$_cols" in ''|*[!0-9]*) _cols=80 ;; esac
   printf '\n'
@@ -988,6 +1000,7 @@ def main(argv=None):
                 return 130
 
         if output is not None:
+            screen.clear()
             print(output)
         return 0
     except KeyboardInterrupt:
@@ -1564,6 +1577,7 @@ LAMPA_OVERRIDE_MARKER="# Managed by install.sh: Lampa was removed."
 # Stop and remove the Lampa container and keep Compose from recreating it.
 # Media, downloads and the library are not touched.
 uninstall_lampa() {
+  clear_screen
   _lr_root=${ROOT:-$DEFAULT_ROOT}
   ask2 "Корень установки [$_lr_root]: " "Install root [$_lr_root]: " "$_lr_root"
   _lr_root=$ANSWER
@@ -1869,6 +1883,7 @@ $(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' "$_sr/docker-compose.yml" | sed 
 }
 
 uninstall_stack() {
+  clear_screen
   _us_root=${ROOT:-$DEFAULT_ROOT}
   ask2 "Корень установки [$_us_root]: " "Install root [$_us_root]: " "$_us_root"
   _us_root=$ANSWER
@@ -3133,6 +3148,7 @@ indexer_allowlist_add() {
 # name.  The tool asks Jackett for the form; this repository keeps no tracker
 # names or domains.
 indexer_add_menu() {
+  clear_screen
   _root="$ROOT"
   [ -n "$_root" ] || _root="$DEFAULT_ROOT"
   ask2 "Корень установки [$_root]: " "Install root [$_root]: " "$_root"
@@ -3249,6 +3265,7 @@ EOF
 
 # Open the Jackett dashboard and wait for the operator to add indexers there.
 indexer_web_menu() {
+  clear_screen
   _root=${ROOT:-$DEFAULT_ROOT}
   ask2 "Корень установки [$_root]: " "Install root [$_root]: " "$_root"
   _root=$ANSWER
@@ -3714,6 +3731,7 @@ EOF
 }
 
 fresh_questionnaire() {
+  clear_screen
   section "Установка с нуля" "Fresh install"
   ask2 "Корень установки [$DEFAULT_ROOT]: " "Install root [$DEFAULT_ROOT]: " "$DEFAULT_ROOT"
   ROOT=$ANSWER
@@ -4051,6 +4069,7 @@ EOF
 }
 
 existing_questionnaire() {
+  clear_screen
   section "Настройка уже установленного экземпляра" "Configure an existing instance"
   ask2 "Корень установки [$DEFAULT_ROOT]: " "Install root [$DEFAULT_ROOT]: " "$DEFAULT_ROOT"
   ROOT=$ANSWER
@@ -4094,6 +4113,7 @@ EOF
 }
 
 settings_questionnaire() {
+  clear_screen
   section "Изменение настроек" "Change settings"
   ask2 "Корень установки [$DEFAULT_ROOT]: " "Install root [$DEFAULT_ROOT]: " "$DEFAULT_ROOT"
   ROOT=$ANSWER
@@ -4395,6 +4415,7 @@ settings_install() {
 # --------------------------------------------------------------------------
 
 update_questionnaire() {
+  clear_screen
   section "Обновление софта и плагина" "Update software and plugin"
   _uq_root=$(env_get "/etc/default/media-api" MEDIA_ROOT 2>/dev/null || true)
   [ -n "$_uq_root" ] || _uq_root="$DEFAULT_ROOT"

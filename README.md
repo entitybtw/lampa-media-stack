@@ -343,9 +343,10 @@ sudo sh install.sh
 Every menu is a real terminal UI: move with the arrow keys (or `j`/`k`,
 PageUp/PageDown, Home/End), confirm with Enter, tick items in a checklist with
 Space, use `a`/`n`/`i` to select all/none/invert, press `/` to search a long
-list, and `q` or Esc to cancel.  If Python or a real terminal is unavailable,
-the installer falls back to plain numbered prompts, so `curl | sudo sh` and
-unattended runs keep working.
+list, and `q` or Esc to cancel.  Screens are cleared between steps, so the
+logo and menus do not pile up in the scrollback.  If Python or a real terminal
+is unavailable, the installer falls back to plain numbered prompts, so
+`curl | sudo sh` and unattended runs keep working.
 
 The installer offers eight modes:
 

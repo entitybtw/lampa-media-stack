@@ -546,6 +546,7 @@ def main(argv=None):
                 return 130
 
         if output is not None:
+            screen.clear()
             print(output)
         return 0
     except KeyboardInterrupt:
