@@ -226,8 +226,9 @@ gst=$(curl -fsS --max-time "$gst_timeout" "http://127.0.0.1:$TORRSERVER_PORT/gst
 if python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d["config"].get("TranscodeAVI") else 1)' <<<"$gst" 2>/dev/null; then
   echo "ok    GStreamer (TranscodeAVI=true)"
 else
-  echo "FAIL  GStreamer (TranscodeAVI is off)"
-  fail=1
+  # AVI is a niche container; the rest of the stack is healthy without this
+  # flag.  Keep it visible as a warning instead of failing the whole check.
+  echo "warn  GStreamer (TranscodeAVI is off; AVI playback may fail)"
 fi
 
 check "Lampa" "http://127.0.0.1:$LAMPA_PORT/" "Lampa"
