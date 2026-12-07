@@ -51,6 +51,8 @@ QBT_USER="admin"
 QBT_PASS=""
 QBT_USER_OLD=""
 QBT_PASS_OLD=""
+JACKETT_ADMIN_PASS=""
+JACKETT_ADMIN_PASS_OLD=""
 QBT_CSRF="${QBT_CSRF:-1}"
 QBT_HOST_HEADER_VALIDATION="${QBT_HOST_HEADER_VALIDATION:-0}"
 QBT_SERVER_DOMAINS="${QBT_SERVER_DOMAINS:-}"
@@ -166,10 +168,6 @@ section() {
 
 ok_line() {
   printf '  %s✔%s %s\n' "$C_GREEN" "$C_RESET" "$(pick "$1" "$2")"
-}
-
-menu_opt() {
-  printf '  %s%s)%s %s\n' "$C_BOLD$C_CYAN" "$1" "$C_RESET" "$(pick "$2" "$3")"
 }
 
 kv2() {
@@ -399,11 +397,728 @@ ask_secret2() {
 }
 
 confirm2() {
+  if [ "$NONINTERACTIVE" = "1" ]; then
+    case "${3:-n}" in
+      y|Y|yes|YES|Yes|да|Да|д|Д) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  if ensure_tui; then
+    if tui_confirm "$1" "$2" "${3:-n}"; then
+      return 0
+    fi
+    return 1
+  fi
   if [ "$UI_LANG" = "en" ]; then
     confirm "$2" "${3:-n}"
   else
     confirm "$1" "${3:-n}"
   fi
+}
+
+# --------------------------------------------------------------------------
+# Interactive picker (arrow keys, checkboxes, search)
+# --------------------------------------------------------------------------
+# The Python source is embedded so the first menu works even when the
+# installer itself was piped from curl and the project archive has not been
+# downloaded yet.  It is written to the work directory on first use.  If
+# Python or a real terminal is unavailable, tui_pick falls back to a plain
+# numbered prompt so unattended and minimal systems keep working.
+TUI_FILE=""
+TUI_READY=0
+TUI_RESULT=""
+
+ensure_tui() {
+  [ "$TUI_READY" = "1" ] && [ -f "$TUI_FILE" ] && return 0
+  [ "${LAMPA_NO_TUI:-0}" = "1" ] && return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  [ -n "$TTY" ] || return 1
+  case "${TERM:-dumb}" in
+    dumb|"") return 1 ;;
+  esac
+  _et_dir=${WORKDIR:-${TMPDIR:-/tmp}}
+  [ -d "$_et_dir" ] || _et_dir=${TMPDIR:-/tmp}
+  TUI_FILE="$_et_dir/lampa-tui.py"
+  cat >"$TUI_FILE" <<'LAMPA_TUI_EOF'
+#!/usr/bin/env python3
+"""Interactive arrow-key picker used by the Lampa installer.
+
+Items are read from stdin, one per line:
+
+    key|label|description|checked
+
+``checked`` is ``1`` or ``0``.  The menu is drawn on /dev/tty (so it also
+works when the installer itself comes from ``curl | sh``) and the chosen
+keys are printed to stdout:
+
+* ``select``  - one key
+* ``multi``   - comma-separated keys
+
+Exit codes: 0 ok, 130 cancelled, 2 no usable terminal (the shell falls back
+to a plain numbered prompt).
+
+Only the Python standard library is used.  This file is also embedded in
+install.sh, because the first menu is shown before the project archive is
+downloaded; keep both copies in sync.
+"""
+
+import argparse
+import os
+import select
+import shutil
+import sys
+import termios
+import tty
+import unicodedata
+
+ESC = "\x1b"
+CSI = ESC + "["
+RESET = CSI + "0m"
+BOLD = CSI + "1m"
+DIM = CSI + "2m"
+REVERSE = CSI + "7m"
+CYAN = CSI + "36m"
+YELLOW = CSI + "33m"
+
+FOOTERS = {
+    "select": {
+        "ru": "↑/↓ — выбор · Enter — подтвердить · / — поиск · q — отмена",
+        "en": "↑/↓ move · Enter select · / search · q cancel",
+    },
+    "multi": {
+        "ru": "↑/↓ — выбор · Пробел — отметить · Enter — готово · a — все · n — снять · / — поиск · q — отмена",
+        "en": "↑/↓ move · Space toggle · Enter confirm · a all · n none · / search · q cancel",
+    },
+}
+
+SEARCH_FOOTERS = {
+    "ru": "Введите текст · Enter — применить · Esc — очистить · ←/→ — курсор",
+    "en": "Type to filter · Enter apply · Esc clear · ←/→ move",
+}
+
+HINTS = {
+    "ru": "Пробел отмечает пункт, Enter сохраняет выбор.",
+    "en": "Space toggles an item, Enter saves the selection.",
+}
+
+
+def _width(text):
+    width = 0
+    for char in text:
+        if unicodedata.combining(char):
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return width
+
+
+def _fit(text, width):
+    if width <= 0:
+        return ""
+    if _width(text) <= width:
+        return text
+    out = []
+    used = 0
+    for char in text:
+        char_width = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if used + char_width > width - 1:
+            break
+        out.append(char)
+        used += char_width
+    return "".join(out) + "…"
+
+
+def _pad(text, width):
+    return text + " " * max(0, width - _width(text))
+
+
+def _read_items():
+    items = []
+    for raw in sys.stdin:
+        line = raw.rstrip("\n")
+        if not line:
+            continue
+        parts = line.split("|", 3)
+        key = parts[0]
+        label = parts[1] if len(parts) > 1 else key
+        description = parts[2] if len(parts) > 2 else ""
+        checked = len(parts) > 3 and parts[3].strip() == "1"
+        items.append({
+            "key": key,
+            "label": label,
+            "description": description,
+            "checked": checked,
+        })
+    return items
+
+
+def _matches(item, query):
+    if not query:
+        return True
+    haystack = " ".join(
+        (item["key"], item["label"], item["description"])
+    ).lower()
+    return all(part in haystack for part in query.lower().split())
+
+
+def _read_char(fd, first):
+    """Read one complete UTF-8 character (Cyrillic is two bytes)."""
+    if not first:
+        return ""
+    lead = first[0]
+    if lead < 0x80:
+        need = 0
+    elif lead >> 5 == 0b110:
+        need = 1
+    elif lead >> 4 == 0b1110:
+        need = 2
+    elif lead >> 3 == 0b11110:
+        need = 3
+    else:
+        return ""
+    data = first
+    for _ in range(need):
+        ready, _, _ = select.select([fd], [], [], 0.05)
+        if not ready:
+            return ""
+        data += os.read(fd, 1)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+
+
+def _read_key(fd):
+    data = os.read(fd, 1)
+    if not data:
+        return "eof"
+    if data == b"\x03":
+        return "cancel"
+    if data in (b"\r", b"\n"):
+        return "enter"
+    if data in (b"\x7f", b"\x08"):
+        return "backspace"
+    if data == b"\t":
+        return "down"
+    if data == b"\x1b":
+        ready, _, _ = select.select([fd], [], [], 0.035)
+        if not ready:
+            return "cancel"
+        second = os.read(fd, 1)
+        if second not in (b"[", b"O"):
+            return "cancel"
+        sequence = b""
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0.035)
+            if not ready:
+                break
+            char = os.read(fd, 1)
+            sequence += char
+            if char.isalpha() or char in (b"~",):
+                break
+        code = sequence.decode("ascii", "ignore")
+        return {
+            "A": "up", "B": "down", "C": "right", "D": "left",
+            "H": "home", "F": "end",
+            "1~": "home", "7~": "home", "4~": "end", "8~": "end",
+            "5~": "pageup", "6~": "pagedown",
+        }.get(code, "none")
+    try:
+        char = _read_char(fd, data)
+    except OSError:
+        return "none"
+    return char or "none"
+
+
+class Screen:
+    def __init__(self, stream):
+        self.stream = stream
+        self.lines = 0
+
+    def draw(self, lines):
+        if self.lines:
+            self.stream.write(CSI + "%dA" % self.lines)
+        for line in lines:
+            self.stream.write("\r" + CSI + "K" + line + "\n")
+        if len(lines) < self.lines:
+            for _ in range(self.lines - len(lines)):
+                self.stream.write("\r" + CSI + "K\n")
+            self.stream.write(CSI + "%dA" % (self.lines - len(lines)))
+        self.lines = len(lines)
+        self.stream.flush()
+
+    def clear(self):
+        if self.lines:
+            self.stream.write(CSI + "%dA" % self.lines)
+            for _ in range(self.lines):
+                self.stream.write("\r" + CSI + "K\n")
+            self.stream.write(CSI + "%dA" % self.lines)
+            self.lines = 0
+            self.stream.flush()
+
+
+def _render(args, items, cursor, top, query, searching, cursor_pos, width):
+    term = shutil.get_terminal_size((80, 24))
+    height = max(8, term.lines)
+    search_line = bool(query or searching)
+    body_rows = max(3, height - (6 if search_line else 5))
+    view = [item for item in items if _matches(item, query)]
+    rows = min(body_rows, max(1, len(view)))
+    if view:
+        cursor = min(cursor, len(view) - 1)
+        if cursor < top:
+            top = cursor
+        if cursor >= top + rows:
+            top = cursor - rows + 1
+        top = max(0, min(top, max(0, len(view) - rows)))
+    else:
+        cursor = 0
+        top = 0
+
+    lines = []
+    status = "%d/%d" % (cursor + 1, len(view)) if view else "0/0"
+    title = args.title or ""
+    if args.mode == "multi":
+        selected = sum(1 for item in view if item["checked"])
+        status += " · " + ("выбрано %d" % selected if args.lang == "ru"
+                            else "%d selected" % selected)
+    lines.append("  " + BOLD + CYAN + _fit(title, max(1, width - 4)) + RESET
+                 + "  " + DIM + status + RESET)
+    hint = args.hint
+    if hint:
+        lines.append("  " + DIM + _fit(hint, width - 2) + RESET)
+    else:
+        lines.append("")
+
+    if search_line:
+        visible_query = query
+        visible_cursor = cursor_pos
+        limit = max(4, width - 6)
+        if _width(visible_query) > limit:
+            visible_query = visible_query[-limit:]
+            visible_cursor = max(0, cursor_pos - (len(query) - len(visible_query)))
+        if searching:
+            before = visible_query[:visible_cursor]
+            at = visible_query[visible_cursor:visible_cursor + 1] or " "
+            after = visible_query[visible_cursor + 1:] if visible_cursor < len(visible_query) else ""
+            shown = before + REVERSE + at + RESET + after
+            lines.append("  " + CYAN + "/ " + RESET + shown)
+        else:
+            lines.append("  " + DIM + "/ " + visible_query + RESET)
+
+    if not view:
+        lines.append("  " + YELLOW + ("ничего не найдено" if args.lang == "ru"
+                                       else "nothing found") + RESET)
+    else:
+        for offset in range(rows):
+            index = top + offset
+            if index >= len(view):
+                lines.append("")
+                continue
+            item = view[index]
+            marker = "[x] " if item["checked"] else "[ ] "
+            if args.mode == "select":
+                marker = ""
+            text = "  " + marker + item["label"]
+            if item["description"]:
+                text += "  " + item["description"]
+            text = _fit(text, width - 1)
+            if index == cursor:
+                text = REVERSE + _pad(text, width - 1) + RESET
+            lines.append(text)
+
+    can_search = args.search or len(items) > 12
+    footer = SEARCH_FOOTERS[args.lang] if searching else FOOTERS[args.mode][args.lang]
+    if not can_search and not searching:
+        footer = footer.replace(" · / — поиск", "").replace(" · / search", "")
+    lines.append("  " + DIM + _fit(footer, width - 2) + RESET)
+    return lines, view, cursor, top
+
+
+def _read_line(prompt):
+    try:
+        with open("/dev/tty", "r", encoding="utf-8", errors="replace") as tty_in:
+            print(prompt, end="", file=sys.stderr, flush=True)
+            return tty_in.readline().strip()
+    except OSError:
+        try:
+            return input(prompt).strip()
+        except (EOFError, OSError):
+            return ""
+
+
+def _fallback(args, items):
+    """Plain numbered prompt for terminals without arrow-key support."""
+    if not items:
+        return 130
+    checked = {item["key"] for item in items if item["checked"]}
+    default = [key for key in args.default.split(",") if key]
+    if default:
+        checked = set(default)
+    print("", file=sys.stderr)
+    for index, item in enumerate(items, 1):
+        mark = "[x]" if item["key"] in checked else "[ ]"
+        line = "  %2d) %s %s" % (index, mark, item["label"])
+        if item["description"]:
+            line += "  " + item["description"]
+        print(line, file=sys.stderr)
+    if args.mode == "select":
+        prompt = "  Номер [1]: " if args.lang == "ru" else "  Number [1]: "
+    else:
+        prompt = ("  Номера через запятую (Enter — оставить): " if args.lang == "ru"
+                  else "  Numbers separated by commas (Enter to keep): ")
+    answer = _read_line(prompt)
+    if answer.lower() in ("q", "quit", "exit", "отмена"):
+        return 130
+    if not answer:
+        if args.mode == "select":
+            chosen = [default[0] if default else items[0]["key"]]
+        else:
+            chosen = [item["key"] for item in items if item["key"] in checked]
+    else:
+        chosen = []
+        for part in answer.replace(",", " ").split():
+            if part.isdigit():
+                number = int(part)
+                if 1 <= number <= len(items):
+                    chosen.append(items[number - 1]["key"])
+            else:
+                for item in items:
+                    if item["key"] == part:
+                        chosen.append(item["key"])
+                        break
+    if args.mode == "select":
+        if not chosen:
+            chosen = [items[0]["key"]]
+        print(chosen[0])
+    else:
+        print(",".join(chosen))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--mode", choices=("select", "multi"), default="select")
+    parser.add_argument("--title", default="")
+    parser.add_argument("--hint", default="")
+    parser.add_argument("--default", default="")
+    parser.add_argument("--lang", choices=("ru", "en"), default="ru")
+    parser.add_argument("--min", type=int, default=0)
+    parser.add_argument("--max", type=int, default=0)
+    parser.add_argument("--search", action="store_true")
+    parser.add_argument("--no-cancel", action="store_true")
+    parser.add_argument("--fallback", action="store_true")
+    args = parser.parse_args(argv)
+
+    items = _read_items()
+    if not items:
+        return 2
+
+    default_keys = [key for key in args.default.split(",") if key]
+    if default_keys:
+        for item in items:
+            item["checked"] = item["key"] in default_keys
+
+    if args.fallback:
+        return _fallback(args, items)
+
+    try:
+        tty_fd = os.open("/dev/tty", os.O_RDWR)
+    except OSError:
+        return 2
+    try:
+        tty_out = os.fdopen(os.dup(tty_fd), "w", encoding="utf-8", errors="replace")
+    except OSError:
+        os.close(tty_fd)
+        return 2
+
+    term = shutil.get_terminal_size((80, 24))
+    width = max(24, term.columns)
+    screen = Screen(tty_out)
+    old_settings = None
+
+    def restore():
+        if old_settings is not None:
+            try:
+                termios.tcsetattr(tty_fd, termios.TCSADRAIN, old_settings)
+            except OSError:
+                pass
+        try:
+            tty_out.write(CSI + "?25h")
+            tty_out.flush()
+        except OSError:
+            pass
+
+    try:
+        try:
+            old_settings = termios.tcgetattr(tty_fd)
+            tty.setraw(tty_fd)
+        except (OSError, termios.error):
+            return 2
+        tty_out.write(CSI + "?25l")
+        tty_out.flush()
+
+        cursor = 0
+        if args.mode == "select" and default_keys:
+            for index, item in enumerate(items):
+                if item["key"] == default_keys[0]:
+                    cursor = index
+                    break
+        top = 0
+        query = ""
+        cursor_pos = 0
+        searching = False
+        output = None
+        while True:
+            term = shutil.get_terminal_size((80, 24))
+            width = max(24, term.columns)
+            lines, view, cursor, top = _render(
+                args, items, cursor, top, query, searching, cursor_pos, width
+            )
+            screen.draw(lines)
+            key = _read_key(tty_fd)
+
+            if key in ("cancel", "eof"):
+                if searching:
+                    searching = False
+                    query = ""
+                    cursor_pos = 0
+                    cursor = 0
+                    continue
+                if args.no_cancel:
+                    continue
+                screen.clear()
+                return 130
+            if searching:
+                if key == "enter":
+                    searching = False
+                    cursor = 0
+                    top = 0
+                    continue
+                if key == "backspace":
+                    if cursor_pos > 0:
+                        query = query[:cursor_pos - 1] + query[cursor_pos:]
+                        cursor_pos -= 1
+                    cursor = 0
+                    top = 0
+                    continue
+                if key == "left":
+                    cursor_pos = max(0, cursor_pos - 1)
+                    continue
+                if key == "right":
+                    cursor_pos = min(len(query), cursor_pos + 1)
+                    continue
+                if key == "home":
+                    cursor_pos = 0
+                    continue
+                if key == "end":
+                    cursor_pos = len(query)
+                    continue
+                if key in ("up", "down"):
+                    # Let the list scroll while the search box stays open.
+                    if view:
+                        if key == "up":
+                            cursor = max(0, cursor - 1)
+                        else:
+                            cursor = min(len(view) - 1, cursor + 1)
+                    continue
+                if len(key) == 1 and key.isprintable():
+                    query = query[:cursor_pos] + key + query[cursor_pos:]
+                    cursor_pos += 1
+                    cursor = 0
+                    top = 0
+                    continue
+                continue
+
+            if key == "up":
+                cursor = max(0, cursor - 1)
+            elif key == "down":
+                cursor = min(max(0, len(view) - 1), cursor + 1)
+            elif key == "pageup":
+                cursor = max(0, cursor - max(1, len(lines) - 6))
+            elif key == "pagedown":
+                cursor = min(max(0, len(view) - 1), cursor + max(1, len(lines) - 6))
+            elif key == "home":
+                cursor = 0
+            elif key == "end":
+                cursor = max(0, len(view) - 1)
+            elif key == "enter":
+                if args.mode == "select":
+                    if view:
+                        output = view[cursor]["key"]
+                    break
+                chosen = [item["key"] for item in items if item["checked"]]
+                if args.min and len(chosen) < args.min:
+                    continue
+                if args.max and len(chosen) > args.max:
+                    continue
+                output = ",".join(chosen)
+                break
+            elif key == " ":
+                if args.mode == "multi" and view:
+                    item = view[cursor]
+                    if args.max and not item["checked"]:
+                        selected = sum(1 for entry in items if entry["checked"])
+                        if selected >= args.max:
+                            continue
+                    item["checked"] = not item["checked"]
+            elif key in ("a", "A", "ф", "Ф"):
+                if args.mode == "multi":
+                    for item in view:
+                        item["checked"] = True
+            elif key in ("n", "N", "т", "Т"):
+                if args.mode == "multi":
+                    for item in view:
+                        item["checked"] = False
+            elif key in ("i", "I", "ш", "Ш"):
+                if args.mode == "multi":
+                    for item in view:
+                        item["checked"] = not item["checked"]
+            elif key == "/":
+                if args.search or len(items) > 12:
+                    searching = True
+                    cursor_pos = len(query)
+            elif key in ("j", "J"):
+                cursor = min(max(0, len(view) - 1), cursor + 1)
+            elif key in ("k", "K"):
+                cursor = max(0, cursor - 1)
+            elif key in ("q", "Q", "й", "Й"):
+                if args.no_cancel:
+                    continue
+                screen.clear()
+                return 130
+
+        if output is not None:
+            print(output)
+        return 0
+    except KeyboardInterrupt:
+        screen.clear()
+        return 130
+    finally:
+        restore()
+        try:
+            tty_out.close()
+        except OSError:
+            pass
+        try:
+            os.close(tty_fd)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+LAMPA_TUI_EOF
+  TUI_READY=1
+  return 0
+}
+
+# Plain numbered fallback.  $1 is select/multi, $2 is the item file, $3 is
+# the default key list.  The result goes to TUI_RESULT.
+tui_shell_pick() {
+  _tsp_mode=$1
+  _tsp_file=$2
+  _tsp_default=${3-}
+  if [ "$_tsp_mode" = "select" ]; then
+    lprintf '\n  Выберите пункт:\n' '\n  Choose an item:\n'
+  else
+    lprintf '\n  Отметьте пункты (номера через запятую):\n' '\n  Choose items (comma-separated numbers):\n'
+  fi
+  awk -F '|' '{printf "    %2d) %s%s\n", NR, ($4 == "1" ? "[x] " : "[ ] "), $2}' "$_tsp_file"
+  if [ "$_tsp_mode" = "select" ]; then
+    ask2 "  Номер [1]: " "  Number [1]: " "1"
+  else
+    ask2 "  Номера (Enter — оставить отмеченные): " "  Numbers (Enter to keep the checked ones): " ""
+  fi
+  _tsp_answer=$ANSWER
+  case "$_tsp_answer" in
+    q|Q|quit|exit|отмена|Отмена) return 130 ;;
+  esac
+  if [ -z "$_tsp_answer" ]; then
+    if [ "$_tsp_mode" = "select" ]; then
+      if [ -n "$_tsp_default" ]; then
+        TUI_RESULT=${_tsp_default%%,*}
+      else
+        TUI_RESULT=$(sed -n '1s/|.*//p' "$_tsp_file")
+      fi
+    else
+      TUI_RESULT=$(awk -F '|' '$4 == "1" {printf "%s%s", (n++ ? "," : ""), $1}' "$_tsp_file")
+    fi
+    return 0
+  fi
+  _tsp_result=""
+  for _tsp_part in $(printf '%s' "$_tsp_answer" | tr ',' ' '); do
+    case "$_tsp_part" in
+      *[!0-9]*) _tsp_key=$_tsp_part ;;
+      *) _tsp_key=$(sed -n "${_tsp_part}s/|.*//p" "$_tsp_file") ;;
+    esac
+    [ -n "$_tsp_key" ] || continue
+    if [ -z "$_tsp_result" ]; then
+      _tsp_result=$_tsp_key
+    else
+      _tsp_result="$_tsp_result,$_tsp_key"
+    fi
+  done
+  if [ -z "$_tsp_result" ] && [ "$_tsp_mode" = "select" ]; then
+    _tsp_result=$(sed -n '1s/|.*//p' "$_tsp_file")
+  fi
+  TUI_RESULT=$_tsp_result
+  return 0
+}
+
+# tui_pick select|multi "title" "hint" "default keys" < items
+# Items are lines: key|label|description|checked
+tui_pick() {
+  _tp_mode=$1
+  _tp_title=$2
+  _tp_hint=${3-}
+  _tp_default=${4-}
+  TUI_RESULT=""
+  if [ "$NONINTERACTIVE" = "1" ]; then
+    # Unattended mode: return the default selection.
+    TUI_RESULT=$_tp_default
+    return 0
+  fi
+  _tp_items=$(mktemp "${TMPDIR:-/tmp}/lampa-tui-items.XXXXXX" 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/lampa-tui-items.$$")
+  cat >"$_tp_items"
+  _tp_rc=2
+  if ensure_tui; then
+    _tp_rc=0
+    TUI_RESULT=$(python3 "$TUI_FILE" --mode "$_tp_mode" --lang "$UI_LANG" \
+      --title "$_tp_title" --hint "$_tp_hint" --default "$_tp_default" \
+      <"$_tp_items") || _tp_rc=$?
+  fi
+  if [ "$_tp_rc" = "2" ]; then
+    _tp_rc=0
+    tui_shell_pick "$_tp_mode" "$_tp_items" "$_tp_default" || _tp_rc=$?
+  fi
+  rm -f "$_tp_items" 2>/dev/null || true
+  [ "$_tp_rc" = "0" ] || return "$_tp_rc"
+  return 0
+}
+
+tui_select() {
+  tui_pick select "$1" "${2-}" "${3-}"
+}
+
+tui_multi() {
+  tui_pick multi "$1" "${2-}" "${3-}"
+}
+
+# Arrow-key yes/no prompt.  Cancel and Esc mean "no".
+tui_confirm() {
+  _tc_ru=$1
+  _tc_en=$2
+  _tc_default=${3:-n}
+  _tc_key="2"
+  case "$_tc_default" in y|Y|yes|YES|да|Да|д|Д) _tc_key="1" ;; esac
+  tui_select "$(pick "$_tc_ru" "$_tc_en")" "" "$_tc_key" <<EOF
+1|$(pick 'Да' 'Yes')||0
+2|$(pick 'Нет' 'No')||0
+EOF
+  case "${TUI_RESULT:-}" in
+    1) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 rand_hex() {
@@ -920,46 +1635,68 @@ STACK_DEL_DOWNLOADS=0
 STACK_DEL_IMAGES=0
 STACK_DEL_EMPTY=1
 
-stack_chk() {
-  if [ "$1" = "1" ]; then printf 'x'; else printf ' '; fi
+# Item lines for the arrow-key removal checklist.
+stack_menu_items() {
+  printf '1|%s|%s|%s\n' "$(pick 'Контейнеры и сеть этого стека (не все Docker)' 'Containers and network of this stack (not all Docker)')" \
+    "$(pick 'Только сервисы media: lampa, jackett, qbittorrent, torrserver, flaresolverr, jellyfin, gateway-proxy.' 'Only media services: lampa, jackett, qbittorrent, torrserver, flaresolverr, jellyfin, gateway-proxy.')" "$STACK_DEL_CONTAINERS"
+  printf '2|%s|%s|%s\n' "$(pick 'Файлы приложения' 'Application files')" "$(pick 'api, scripts, torrserver, torrserver-gst, compose' 'api, scripts, torrserver, torrserver-gst, compose')" "$STACK_DEL_APP"
+  printf '3|%s|%s|%s\n' "$(pick 'Lampa и её файлы' 'Lampa and its files')" "" "$STACK_DEL_LAMPA"
+  printf '4|%s|%s|%s\n' "$(pick 'Секреты и .env' 'Secrets and .env')" "$(pick 'Пароли, PIN и настройки окружения' 'Passwords, PIN and environment settings')" "$STACK_DEL_SECRETS"
+  printf '5|%s|%s|%s\n' "$(pick 'Службы media-api (systemd)' 'media-api services (systemd)')" "" "$STACK_DEL_SYSTEMD"
+  printf '6|%s|%s|%s\n' "$(pick 'Настройки Jackett' 'Jackett settings')" "$(pick 'Индексы и аккаунты' 'Indexers and accounts')" "$STACK_DEL_JACKETT"
+  printf '7|%s|%s|%s\n' "$(pick 'Настройки qBittorrent' 'qBittorrent settings')" "$(pick 'Торренты и сессии' 'Torrents and sessions')" "$STACK_DEL_QBT"
+  printf '8|%s|%s|%s\n' "$(pick 'Настройки Jellyfin' 'Jellyfin settings')" "" "$STACK_DEL_JELLYFIN"
+  printf '9|%s|%s; %s; %s|%s\n' "$(pick 'Медиатека' 'Media library')" "$STACK_MOVIES" "$STACK_SERIES" "$STACK_MUSIC" "$STACK_DEL_MEDIA"
+  printf '10|%s|%s|%s\n' "$(pick 'Недокачанные загрузки' 'Unfinished downloads')" "$STACK_DOWNLOADS" "$STACK_DEL_DOWNLOADS"
+  printf '11|%s|%s|%s\n' "$(pick 'Docker-образы стека' 'Stack Docker images')" "" "$STACK_DEL_IMAGES"
+  printf '12|%s|%s|%s\n' "$(pick 'Удалить опустевшие каталоги' 'Remove empty directories')" "" "$STACK_DEL_EMPTY"
 }
 
-stack_toggle() {
-  case "$1" in
-    1) STACK_DEL_CONTAINERS=$((1 - STACK_DEL_CONTAINERS)) ;;
-    2) STACK_DEL_APP=$((1 - STACK_DEL_APP)) ;;
-    3) STACK_DEL_LAMPA=$((1 - STACK_DEL_LAMPA)) ;;
-    4) STACK_DEL_SECRETS=$((1 - STACK_DEL_SECRETS)) ;;
-    5) STACK_DEL_SYSTEMD=$((1 - STACK_DEL_SYSTEMD)) ;;
-    6) STACK_DEL_JACKETT=$((1 - STACK_DEL_JACKETT)) ;;
-    7) STACK_DEL_QBT=$((1 - STACK_DEL_QBT)) ;;
-    8) STACK_DEL_JELLYFIN=$((1 - STACK_DEL_JELLYFIN)) ;;
-    9) STACK_DEL_MEDIA=$((1 - STACK_DEL_MEDIA)) ;;
-    10) STACK_DEL_DOWNLOADS=$((1 - STACK_DEL_DOWNLOADS)) ;;
-    11) STACK_DEL_IMAGES=$((1 - STACK_DEL_IMAGES)) ;;
-    12) STACK_DEL_EMPTY=$((1 - STACK_DEL_EMPTY)) ;;
-  esac
+stack_set_from_keys() {
+  STACK_DEL_CONTAINERS=0
+  STACK_DEL_APP=0
+  STACK_DEL_LAMPA=0
+  STACK_DEL_SECRETS=0
+  STACK_DEL_SYSTEMD=0
+  STACK_DEL_JACKETT=0
+  STACK_DEL_QBT=0
+  STACK_DEL_JELLYFIN=0
+  STACK_DEL_MEDIA=0
+  STACK_DEL_DOWNLOADS=0
+  STACK_DEL_IMAGES=0
+  STACK_DEL_EMPTY=0
+  for _ssk_key in $(printf '%s' "$1" | tr ',' ' '); do
+    case "$_ssk_key" in
+      1) STACK_DEL_CONTAINERS=1 ;;
+      2) STACK_DEL_APP=1 ;;
+      3) STACK_DEL_LAMPA=1 ;;
+      4) STACK_DEL_SECRETS=1 ;;
+      5) STACK_DEL_SYSTEMD=1 ;;
+      6) STACK_DEL_JACKETT=1 ;;
+      7) STACK_DEL_QBT=1 ;;
+      8) STACK_DEL_JELLYFIN=1 ;;
+      9) STACK_DEL_MEDIA=1 ;;
+      10) STACK_DEL_DOWNLOADS=1 ;;
+      11) STACK_DEL_IMAGES=1 ;;
+      12) STACK_DEL_EMPTY=1 ;;
+    esac
+  done
 }
 
-stack_show_menu() {
-  printf '\n  %sЧто удалить? Введите номер, чтобы переключить галочку.%s\n' "$C_BOLD" "$C_RESET"
-  printf '    [%s]  1) Контейнеры и сеть этого стека (не все Docker)\n' "$(stack_chk "$STACK_DEL_CONTAINERS")"
-  printf '         %s\n' "Только сервисы media: lampa, jackett, qbittorrent, torrserver, flaresolverr, jellyfin, gateway-proxy."
-  printf '    [%s]  2) Файлы приложения (api, scripts, torrserver, torrserver-gst, compose)\n' "$(stack_chk "$STACK_DEL_APP")"
-  printf '    [%s]  3) Lampa и её файлы\n' "$(stack_chk "$STACK_DEL_LAMPA")"
-  printf '    [%s]  4) Секреты и .env\n' "$(stack_chk "$STACK_DEL_SECRETS")"
-  printf '    [%s]  5) Службы media-api (systemd)\n' "$(stack_chk "$STACK_DEL_SYSTEMD")"
-  printf '    [%s]  6) Настройки Jackett (индексы и аккаунты)\n' "$(stack_chk "$STACK_DEL_JACKETT")"
-  printf '    [%s]  7) Настройки qBittorrent (торренты и сессии)\n' "$(stack_chk "$STACK_DEL_QBT")"
-  printf '    [%s]  8) Настройки Jellyfin\n' "$(stack_chk "$STACK_DEL_JELLYFIN")"
-  printf '    [%s]  9) Медиатека\n' "$(stack_chk "$STACK_DEL_MEDIA")"
-  printf '         %s\n' "$STACK_MOVIES"
-  printf '         %s\n' "$STACK_SERIES"
-  printf '         %s\n' "$STACK_MUSIC"
-  printf '    [%s] 10) Недокачанные загрузки (%s)\n' "$(stack_chk "$STACK_DEL_DOWNLOADS")" "$STACK_DOWNLOADS"
-  printf '    [%s] 11) Docker-образы стека\n' "$(stack_chk "$STACK_DEL_IMAGES")"
-  printf '    [%s] 12) Удалить опустевшие каталоги\n' "$(stack_chk "$STACK_DEL_EMPTY")"
-  printf '\n'
+stack_checked_keys() {
+  _sck=""
+  for _sck_pair in \
+    "1:$STACK_DEL_CONTAINERS" "2:$STACK_DEL_APP" "3:$STACK_DEL_LAMPA" \
+    "4:$STACK_DEL_SECRETS" "5:$STACK_DEL_SYSTEMD" "6:$STACK_DEL_JACKETT" \
+    "7:$STACK_DEL_QBT" "8:$STACK_DEL_JELLYFIN" "9:$STACK_DEL_MEDIA" \
+    "10:$STACK_DEL_DOWNLOADS" "11:$STACK_DEL_IMAGES" "12:$STACK_DEL_EMPTY"; do
+    case "$_sck_pair" in
+      *:1)
+        _sck="${_sck}${_sck:+,}${_sck_pair%%:*}"
+        ;;
+    esac
+  done
+  printf '%s' "$_sck"
 }
 
 # Refuse the paths where a mistaken rm -rf would destroy the system.
@@ -1167,17 +1904,18 @@ uninstall_stack() {
     return 0
   fi
 
-  while :; do
-    stack_show_menu
-    ask2 "  Номер (a — применить, q — отмена) [a]: " \
-      "  Number (a - apply, q - cancel) [a]: " "a"
-    case "$ANSWER" in
-      a|A) stack_apply; return 0 ;;
-      q|Q) log2 "Удаление стека отменено" "Stack removal cancelled"; return 0 ;;
-      1|2|3|4|5|6|7|8|9|10|11|12) stack_toggle "$ANSWER" ;;
-      *) warn2 "Неизвестный пункт: $ANSWER" "Unknown option: $ANSWER" ;;
-    esac
-  done
+  if ! tui_multi "$(pick 'Что удалить?' 'What should be deleted?')" \
+      "$(pick 'Пробел — галочка. Enter — применить. Медиатека требует отдельного подтверждения.' 'Space toggles. Enter applies. The media library needs a separate confirmation.')" \
+      "$(stack_checked_keys)" <<EOF
+$(stack_menu_items)
+EOF
+  then
+    log2 "Удаление стека отменено" "Stack removal cancelled"
+    return 0
+  fi
+  stack_set_from_keys "${TUI_RESULT:-}"
+  stack_apply
+  return 0
 }
 
 install_legal_docs() {
@@ -1246,10 +1984,135 @@ write_secrets() {
   "pin_lockout_seconds": $PIN_LOCKOUT_SECONDS,
   "pin_session_seconds": $PIN_SESSION_SECONDS,
   "qbittorrent_user": "$QBT_USER",
-  "qbittorrent_password": "$QBT_PASS"
+  "qbittorrent_password": "$QBT_PASS",
+  "jackett_admin_password": "$JACKETT_ADMIN_PASS"
 }
 EOF
   chmod 600 "$ROOT/secrets/secrets.json"
+}
+
+# Merge the Jackett admin password into an existing secrets.json without
+# touching the other keys.  Used by modes that must not rewrite every secret
+# (for example an upgrade that only adds the password).
+save_jackett_admin_password() {
+  _sjap_root=${1:-${ROOT:-$DEFAULT_ROOT}}
+  _sjap_file="$_sjap_root/secrets/secrets.json"
+  [ -n "${JACKETT_ADMIN_PASS:-}" ] || return 0
+  mkdir -p "$_sjap_root/secrets"
+  python3 - "$_sjap_file" "$JACKETT_ADMIN_PASS" <<'PY' 2>/dev/null || return 1
+import json
+import os
+import sys
+
+path, value = sys.argv[1], sys.argv[2]
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        data = {}
+data["jackett_admin_password"] = value
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(data, handle, ensure_ascii=False, indent=2)
+    handle.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+}
+
+load_jackett_admin_password() {
+  _ljap_root=${1:-${ROOT:-$DEFAULT_ROOT}}
+  _ljap_file="$_ljap_root/secrets/secrets.json"
+  [ -f "$_ljap_file" ] || return 0
+  _ljap_value=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("jackett_admin_password") or "")' "$_ljap_file" 2>/dev/null || true)
+  [ -n "$_ljap_value" ] || return 0
+  JACKETT_ADMIN_PASS="$_ljap_value"
+  [ -n "${JACKETT_ADMIN_PASS_OLD:-}" ] || JACKETT_ADMIN_PASS_OLD="$_ljap_value"
+  export JACKETT_ADMIN_PASSWORD="$_ljap_value"
+}
+
+# Push the generated password into Jackett through its own API, so Jackett
+# hashes it exactly the way its login expects.  JACKETT_ADMIN_PASS_OLD is the
+# password Jackett currently has (empty on a fresh install).
+configure_jackett_admin_password() {
+  _cjap_root=${1:-${ROOT:-$DEFAULT_ROOT}}
+  [ -n "${JACKETT_ADMIN_PASS:-}" ] || load_jackett_admin_password "$_cjap_root"
+  [ -n "${JACKETT_ADMIN_PASS:-}" ] || return 0
+
+  _cjap_tool="$_cjap_root/scripts/indexer_tool.py"
+  if [ ! -f "$_cjap_tool" ]; then
+    warn2 "Скрипт indexer_tool.py не найден; пароль Jackett не задан." \
+      "indexer_tool.py was not found; the Jackett password was not set."
+    return 1
+  fi
+  _cjap_port=$(env_get "$_cjap_root/.env" JACKETT_PORT 2>/dev/null || true)
+  [ -n "$_cjap_port" ] || _cjap_port="${JACKETT_PORT:-9117}"
+  jackett_ensure_running "$_cjap_root" || return 1
+
+  if [ -n "${JACKETT_ADMIN_PASS_OLD:-}" ]; then
+    export JACKETT_ADMIN_PASSWORD="$JACKETT_ADMIN_PASS_OLD"
+  else
+    unset JACKETT_ADMIN_PASSWORD 2>/dev/null || true
+  fi
+  _cjap_rc=0
+  printf '%s\n' "$JACKETT_ADMIN_PASS" | \
+    python3 "$_cjap_tool" --url "http://127.0.0.1:$_cjap_port" \
+      --media-root "$_cjap_root" set-admin-password >/dev/null 2>&1 || _cjap_rc=$?
+  # Whatever happened, later calls (indexer picker, web wait) must use the
+  # password the operator is told about.
+  export JACKETT_ADMIN_PASSWORD="$JACKETT_ADMIN_PASS"
+  if [ "$_cjap_rc" != "0" ]; then
+    warn2 "Не удалось задать пароль администратора Jackett. Если пароль уже был задан вручную, сбросьте его в веб-интерфейсе Jackett или в $ROOT/jackett/config/Jackett/ServerConfig.json." \
+      "Could not set the Jackett admin password. If one was already set by hand, reset it in the Jackett web UI or in $ROOT/jackett/config/Jackett/ServerConfig.json."
+    return 1
+  fi
+  JACKETT_ADMIN_PASS_OLD="$JACKETT_ADMIN_PASS"
+  ok_line "Пароль администратора Jackett задан" "Jackett admin password is set"
+  return 0
+}
+
+# Human-readable credentials file in the install root plus copies in the SSH
+# user's home (the person who ran sudo) and /root.
+write_credentials_file() {
+  _wcf_root=${ROOT:-$DEFAULT_ROOT}
+  _wcf_file="$_wcf_root/secrets/credentials.txt"
+  mkdir -p "$_wcf_root/secrets"
+  {
+    printf 'Lampa media stack credentials\n'
+    printf 'Generated: %s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null || date)"
+    printf 'Install root: %s\n\n' "$_wcf_root"
+    printf 'Lampa:        %s\n' "$(host_url "$LAMPA_PORT")"
+    printf 'Jackett:      %s\n' "$(host_url "$JACKETT_PORT")"
+    printf '  admin password: %s\n' "${JACKETT_ADMIN_PASS:-—}"
+    printf 'qBittorrent:  %s\n' "$(host_url "$QBITTORRENT_PORT")"
+    printf '  username: %s\n' "$QBT_USER"
+    printf '  password: %s\n' "$QBT_PASS"
+    printf 'TorrServer:   %s\n' "$(host_url "$TORRSERVER_PORT")"
+    printf 'media-api:    %s\n' "$(host_url "$MEDIA_API_PORT")"
+    printf 'Download PIN: %s\n' "$DOWNLOAD_PIN"
+  } >"$_wcf_file"
+  chmod 600 "$_wcf_file"
+
+  CREDENTIALS_FILES="$_wcf_file"
+  _wcf_home=""
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    _wcf_home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)
+  fi
+  for _wcf_dir in /root "$_wcf_home"; do
+    [ -n "$_wcf_dir" ] && [ -d "$_wcf_dir" ] || continue
+    _wcf_dst="$_wcf_dir/media-credentials.txt"
+    [ "$_wcf_dst" = "$_wcf_file" ] && continue
+    if cp -f "$_wcf_file" "$_wcf_dst" 2>/dev/null; then
+      chmod 600 "$_wcf_dst" 2>/dev/null || true
+      case " $CREDENTIALS_FILES " in
+        *" $_wcf_dst "*) ;;
+        *) CREDENTIALS_FILES="$CREDENTIALS_FILES $_wcf_dst" ;;
+      esac
+    fi
+  done
+  return 0
 }
 
 write_qbt_config() {
@@ -1957,19 +2820,6 @@ apply_provided_indexers() {
   return 2
 }
 
-show_indexers() {
-  _list=$1
-  _n=0
-  lprintf '\n  Настроенные индексы Jackett:\n' '\n  Configured Jackett indexers:\n'
-  while IFS= read -r _id; do
-    [ -n "$_id" ] || continue
-    _n=$((_n + 1))
-    printf '    %2d) %s\n' "$_n" "$_id"
-  done <<EOF
-$_list
-EOF
-  printf '\n'
-}
 
 # Open Jackett's live catalogue from the installer.  The tool prints the
 # tracker list with numbers and explanations, asks for logins/passkeys only
@@ -1977,6 +2827,8 @@ EOF
 browse_indexers_now() {
   _tool="$ROOT/scripts/indexer_tool.py"
   [ -f "$_tool" ] || return 1
+  load_jackett_admin_password "$ROOT"
+  export JACKETT_ADMIN_PASSWORD="${JACKETT_ADMIN_PASS:-}"
   jackett_ensure_running "$ROOT" || return 1
   if [ -n "$TTY" ]; then
     # The installer may itself run from a pipe (curl | sh); the picker needs
@@ -2010,11 +2862,18 @@ jackett_web_wait() {
   _jww_root=${1:-${ROOT:-$DEFAULT_ROOT}}
   _jww_url=$(jackett_web_url "$_jww_root")
   _jww_before=$(list_indexers "$_jww_root")
+  [ -n "${JACKETT_ADMIN_PASS:-}" ] || load_jackett_admin_password "$_jww_root"
 
   printf '\n'
   lprintf '  Добавьте индекс в веб-интерфейсе Jackett:\n' \
     '  Add an indexer in the Jackett web UI:\n'
-  printf '    %s%s%s\n\n' "$C_BOLD$C_BCYAN" "$_jww_url" "$C_RESET"
+  printf '    %s%s%s\n' "$C_BOLD$C_BCYAN" "$_jww_url" "$C_RESET"
+  if [ -n "${JACKETT_ADMIN_PASS:-}" ]; then
+    printf '    %s%s: %s%s\n' "$C_BOLD" \
+      "$(pick 'Пароль администратора Jackett' 'Jackett admin password')" \
+      "$JACKETT_ADMIN_PASS" "$C_RESET"
+  fi
+  printf '\n'
   lprintf '  1. Откройте ссылку в браузере (можно с телефона в той же сети).\n' \
     '  1. Open the link in a browser (a phone on the same network works).\n'
   lprintf '  2. Нажмите «Add indexer», найдите нужный трекер и выберите его.\n' \
@@ -2046,6 +2905,10 @@ jackett_web_wait() {
 select_indexers() {
   _current=${1-}
 
+  # Make sure Jackett has the generated admin password before the picker logs
+  # in.  On a fresh install this already ran; elsewhere it is the first time.
+  configure_jackett_admin_password "${ROOT:-$DEFAULT_ROOT}" || true
+
   # If the operator supplied a list (env, file or URL), offer it first.  The
   # list is never part of this repository - it only lives on the operator's
   # side.
@@ -2070,8 +2933,13 @@ select_indexers() {
       '    3) Skip and add later (menu option 4 or 5).\n'
     printf '\n'
     if [ "$NONINTERACTIVE" != "1" ]; then
-      ask2 "  Вариант [1]: " "  Option [1]: " "1"
-      case "$ANSWER" in
+      tui_select "$(pick 'Как добавить индексы?' 'How to add indexers?')" \
+        "$(pick 'Стрелки — выбор, Enter — подтвердить' 'Arrow keys move, Enter confirms')" "1" <<EOF || true
+1|$(pick 'В веб-интерфейсе Jackett' 'In the Jackett web UI')|$(pick 'Рекомендуется для приватных трекеров и капчи' 'Recommended for private trackers and captcha')|0
+2|$(pick 'В терминале' 'In the terminal')|$(pick 'Для простых публичных индексов без капчи' 'For simple public indexers without a captcha')|0
+3|$(pick 'Пропустить' 'Skip')|$(pick 'Добавить позже в меню' 'Add later from the menu')|0
+EOF
+      case "${TUI_RESULT:-1}" in
         2|t|T|terminal|Терминал|терминал)
           _browse_rc=0
           browse_indexers_now || _browse_rc=$?
@@ -2121,66 +2989,90 @@ select_indexers() {
     fi
   fi
 
+  # Checkbox list.  An empty allowlist means "all configured indexers", so
+  # nothing checked is treated as "all".
+  _default=$_current
+  if [ -z "$_default" ]; then
+    _default=$(printf '%s\n' "$_list" | paste -sd, -)
+  fi
+
   while :; do
-    show_indexers "$_list"
-    if [ -n "$_current" ]; then
-      log2 "Сейчас используются: $_current" "Currently used: $_current"
+    _items=""
+    while IFS= read -r _id; do
+      [ -n "$_id" ] || continue
+      _chk=0
+      case ",$_default," in
+        *",$_id,"*) _chk=1 ;;
+      esac
+      _items="${_items}${_id}|${_id}||${_chk}
+"
+    done <<EOF
+$_list
+EOF
+    _items="${_items}__add__|$(pick 'Добавить из каталога Jackett' 'Add from the Jackett catalogue')|$(pick 'Каталог с поиском и настройкой' 'Catalogue with search and setup')|0
+__web__|$(pick 'Открыть веб-интерфейс Jackett' 'Open the Jackett web UI')|$(pick 'Для капчи и приватных трекеров' 'For captcha and private trackers')|0
+"
+    if ! tui_multi "$(pick 'Индексы Jackett' 'Jackett indexers')" \
+        "$(pick 'Пробел — включить/выключить. Если ничего не отмечено — используются все.' 'Space toggles. If nothing is checked, all indexers are used.')" \
+        "$_default" <<EOF
+$_items
+EOF
+    then
+      if [ -n "$_current" ]; then
+        INDEXER_ALLOWLIST=$_current
+        INDEXER_PRIORITY=$_current
+      else
+        INDEXER_ALLOWLIST=""
+        INDEXER_PRIORITY=""
+      fi
+      return 0
     fi
-    lprintf '  Добавить ещё индексы в веб-интерфейсе: %s\n' \
-      '  Add more indexers in the Jackett web UI: %s\n' "$(jackett_web_url "$ROOT")"
-    ask2 "  Выберите номера через запятую, 'all', 'w' (веб-интерфейс) или оставьте пустым для всех: " \
-      "  Choose numbers separated by commas, 'all', 'w' (web UI), or leave empty for all: " ""
-    _choice=$ANSWER
-    case "$_choice" in
-      w|W|web|Web|веб|Веб)
+    _choice=${TUI_RESULT:-}
+    case ",$_choice," in
+      *,__add__,*)
+        _browse_rc=0
+        browse_indexers_now || _browse_rc=$?
+        if [ "$_browse_rc" = "3" ]; then
+          lprintf '\n  Этот индекс требует браузера (капча или приватный вход).\n' \
+            '\n  This indexer needs a browser (captcha or a private login).\n'
+          if jackett_web_wait "$ROOT"; then
+            _list=$(list_indexers)
+            INDEXER_ALLOWLIST=""
+            INDEXER_PRIORITY=""
+            return 0
+          fi
+        fi
+        _list=$(list_indexers)
+        if [ -z "$_list" ]; then
+          INDEXER_ALLOWLIST=""
+          INDEXER_PRIORITY=""
+          return 0
+        fi
+        _default=$(printf '%s\n' "$_list" | paste -sd, -)
+        continue
+        ;;
+      *,__web__,*)
         jackett_web_wait "$ROOT" || true
         _list=$(list_indexers)
+        if [ -z "$_list" ]; then
+          INDEXER_ALLOWLIST=""
+          INDEXER_PRIORITY=""
+          return 0
+        fi
+        _default=$(printf '%s\n' "$_list" | paste -sd, -)
         continue
         ;;
     esac
     break
   done
 
-  if [ -z "$_choice" ] || [ "$_choice" = "all" ] || [ "$_choice" = "ALL" ] || [ "$_choice" = "все" ]; then
+  if [ -z "$_choice" ]; then
     INDEXER_ALLOWLIST=$(printf '%s\n' "$_list" | paste -sd, -)
     INDEXER_PRIORITY="$INDEXER_ALLOWLIST"
     return 0
   fi
-
-  if printf '%s' "$_choice" | grep -q '[^0-9, ]'; then
-    # The user typed indexer IDs directly.
-    INDEXER_ALLOWLIST=$(printf '%s' "$_choice" | tr -d ' ' | tr ',' '\n' | sed '/^$/d' | paste -sd, -)
-    INDEXER_PRIORITY="$INDEXER_ALLOWLIST"
-    return 0
-  fi
-
-  _selected=""
-  _i=0
-  while IFS= read -r _id; do
-    [ -n "$_id" ] || continue
-    _i=$((_i + 1))
-    _hit=0
-    for _want in $(printf '%s' "$_choice" | tr ',' ' '); do
-      if [ "$_want" = "$_i" ]; then
-        _hit=1
-      fi
-    done
-    if [ "$_hit" = "1" ]; then
-      if [ -z "$_selected" ]; then
-        _selected="$_id"
-      else
-        _selected="$_selected,$_id"
-      fi
-    fi
-  done <<EOF
-$_list
-EOF
-  if [ -z "$_selected" ]; then
-    warn2 "Ничего не выбрано; использую все индексы." "Nothing selected; using all indexers."
-    _selected=$(printf '%s\n' "$_list" | paste -sd, -)
-  fi
-  INDEXER_ALLOWLIST="$_selected"
-  INDEXER_PRIORITY="$_selected"
+  INDEXER_ALLOWLIST=$(printf '%s' "$_choice" | tr -d ' ' | tr ',' '\n' | sed '/^$/d' | paste -sd, -)
+  INDEXER_PRIORITY="$INDEXER_ALLOWLIST"
 }
 
 # Add one indexer ID to media-api's allowlist.  An empty allowlist means "all
@@ -2255,6 +3147,7 @@ indexer_add_menu() {
     if [ -n "${SRC:-}" ] && [ -f "$SRC/indexer_tool.py" ]; then
       mkdir -p "$_root/scripts"
       cp "$SRC/indexer_tool.py" "$_tool"
+      [ -f "$SRC/tui.py" ] && cp "$SRC/tui.py" "$_root/scripts/tui.py"
     fi
   fi
   if [ ! -f "$_tool" ]; then
@@ -2265,20 +3158,24 @@ indexer_add_menu() {
   _port=$(env_get "$_root/.env" JACKETT_PORT 2>/dev/null || true)
   [ -n "$_port" ] || _port="$JACKETT_PORT"
   JACKETT_PORT=$_port
+  load_jackett_admin_password "$_root"
+  configure_jackett_admin_password "$_root" || true
+  export JACKETT_ADMIN_PASSWORD="${JACKETT_ADMIN_PASS:-}"
   if ! jackett_ensure_running "$_root"; then
     return 0
   fi
 
   printf '\n'
-  lprintf '  Как добавить индекс?\n' '  How would you like to add an indexer?\n'
-  lprintf '    1) В веб-интерфейсе Jackett — рекомендуется для капчи и приватных трекеров.\n' \
-    '    1) In the Jackett web UI - recommended for captcha and private trackers.\n'
-  lprintf '    2) В терминале — для простых публичных индексов.\n' \
-    '    2) In the terminal - for simple public indexers.\n'
-  lprintf '    3) Назад.\n' '    3) Back.\n'
-  printf '\n'
-  ask2 "  Вариант [1]: " "  Option [1]: " "1"
-  case "$ANSWER" in
+  if ! tui_select "$(pick 'Как добавить индекс?' 'How would you like to add an indexer?')" \
+    "$(pick 'Стрелки — выбор, Enter — подтвердить' 'Arrow keys move, Enter confirms')" "1" <<EOF
+1|$(pick 'В веб-интерфейсе Jackett' 'In the Jackett web UI')|$(pick 'Рекомендуется для капчи и приватных трекеров' 'Recommended for captcha and private trackers')|0
+2|$(pick 'В терминале' 'In the terminal')|$(pick 'Для простых публичных индексов' 'For simple public indexers')|0
+3|$(pick 'Назад' 'Back')||0
+EOF
+  then
+    return 0
+  fi
+  case "${TUI_RESULT:-1}" in
     2|t|T|terminal|Терминал|терминал) ;;
     3|b|B|back|назад|Назад) return 0 ;;
     *)
@@ -2360,6 +3257,9 @@ indexer_web_menu() {
   [ -n "$_port" ] || _port="$JACKETT_PORT"
   JACKETT_PORT=$_port
   ROOT=$_root
+  load_jackett_admin_password "$_root"
+  configure_jackett_admin_password "$_root" || true
+  export JACKETT_ADMIN_PASSWORD="${JACKETT_ADMIN_PASS:-}"
   if ! jackett_ensure_running "$_root"; then
     return 0
   fi
@@ -2512,56 +3412,34 @@ select_gateway_indexers() {
     GATEWAY_INDEXERS=""
     return 0
   fi
-  show_indexers "$_list"
-  if [ -n "$GATEWAY_INDEXERS" ]; then
-    log2 "Сейчас через gateway: $GATEWAY_INDEXERS" "Currently through the gateway: $GATEWAY_INDEXERS"
-    ask2 "  Номера индексов через gateway (пусто = оставить текущие, all = все): " "  Index numbers through the gateway (empty = keep current, all = all): " ""
-  else
-    ask2 "  Номера индексов через gateway (all или пусто = все): " "  Index numbers through the gateway (all or empty = all): " ""
+
+  # Empty GATEWAY_INDEXERS means "all indexers"; show everything checked.
+  _default=$GATEWAY_INDEXERS
+  if [ -z "$_default" ]; then
+    _default=$(printf '%s\n' "$_list" | paste -sd, -)
   fi
-  _choice=$ANSWER
-  if [ -z "$_choice" ]; then
-    if [ -n "$GATEWAY_INDEXERS" ]; then
-      return 0
-    fi
-    GATEWAY_INDEXERS=$(printf '%s\n' "$_list" | paste -sd, -)
-    return 0
-  fi
-  case "$_choice" in
-    all|ALL|все|Все)
-      GATEWAY_INDEXERS=$(printf '%s\n' "$_list" | paste -sd, -)
-      return 0
-      ;;
-  esac
-  if printf '%s' "$_choice" | grep -q '[^0-9, ]'; then
-    GATEWAY_INDEXERS=$(printf '%s' "$_choice" | tr -d ' ' | tr ',' '\n' | sed '/^$/d' | paste -sd, -)
-    return 0
-  fi
-  _selected=""
-  _i=0
+
+  _items=""
   while IFS= read -r _id; do
     [ -n "$_id" ] || continue
-    _i=$((_i + 1))
-    _hit=0
-    for _want in $(printf '%s' "$_choice" | tr ',' ' '); do
-      if [ "$_want" = "$_i" ]; then
-        _hit=1
-      fi
-    done
-    if [ "$_hit" = "1" ]; then
-      if [ -z "$_selected" ]; then
-        _selected="$_id"
-      else
-        _selected="$_selected,$_id"
-      fi
-    fi
+    _chk=0
+    case ",$_default," in
+      *",$_id,"*) _chk=1 ;;
+    esac
+    _items="${_items}${_id}|${_id}||${_chk}
+"
   done <<EOF
 $_list
 EOF
-  if [ -z "$_selected" ]; then
+
+  tui_multi "$(pick 'Индексы через gateway' 'Indexers through the gateway')" \
+    "$(pick 'Пробел — включить/выключить. Если ничего не отмечено — используются все индексы.' 'Space toggles. If nothing is checked, all indexers are used.')" \
+    "$_default" <<EOF || true
+$_items
+EOF
+  GATEWAY_INDEXERS=${TUI_RESULT:-}
+  if [ -z "$GATEWAY_INDEXERS" ]; then
     GATEWAY_INDEXERS=$(printf '%s\n' "$_list" | paste -sd, -)
-  else
-    GATEWAY_INDEXERS="$_selected"
   fi
 }
 
@@ -2648,14 +3526,15 @@ ask_pin_session() {
 
   while :; do
     section "Срок жизни сессии PIN (сколько действует ввод PIN)" "PIN session lifetime (how long an entered PIN stays valid)"
-    menu_opt 1 "секунды" "seconds"
-    menu_opt 2 "минуты" "minutes"
-    menu_opt 3 "часы" "hours"
-    menu_opt 4 "дни" "days"
-    printf '\n'
-    ask2 "  Единица [$_unit]: " "  Unit [$_unit]: " "$_unit"
-    case "$ANSWER" in
-      1|2|3|4) _unit=$ANSWER ;;
+    tui_select "$(pick 'Единица измерения' 'Unit')" \
+      "$(pick 'Стрелки — выбор, Enter — подтвердить' 'Arrow keys move, Enter confirms')" "$_unit" <<EOF || true
+1|$(pick 'секунды' 'seconds')||0
+2|$(pick 'минуты' 'minutes')||0
+3|$(pick 'часы' 'hours')||0
+4|$(pick 'дни' 'days')||0
+EOF
+    case "${TUI_RESULT:-$_unit}" in
+      1|2|3|4) _unit=${TUI_RESULT:-$_unit} ;;
       *) warn2 "Выберите 1-4" "Choose 1-4"; continue ;;
     esac
     case "$_unit" in
@@ -2719,11 +3598,12 @@ ask_gateway() {
   esac
 
   section "Куда отправлять трафик выбранных индексов" "Where to send traffic for the selected indexers"
-  menu_opt 1 "Локальный адрес этой машины + порт прокси/VPN-клиента" "A local address of this machine + the proxy/VPN client port"
-  menu_opt 2 "Отдельный (удалённый) gateway host:port" "A separate (remote) gateway host:port"
-  printf '\n'
-  ask2 "  Вариант [1]: " "  Option [1]: " "1"
-  _where=$ANSWER
+  tui_select "$(pick 'Куда отправлять трафик?' 'Where should the traffic go?')" \
+    "$(pick 'Стрелки — выбор, Enter — подтвердить' 'Arrow keys move, Enter confirms')" "1" <<EOF || true
+1|$(pick 'Локальный адрес этой машины + порт прокси/VPN-клиента' 'A local address of this machine + the proxy/VPN client port')|$(pick 'Например, 192.168.2.91:1080' 'For example, 192.168.2.91:1080')|0
+2|$(pick 'Отдельный (удалённый) gateway host:port' 'A separate (remote) gateway host:port')|$(pick 'Другой сервер или роутер' 'Another server or router')|0
+EOF
+  _where=${TUI_RESULT:-1}
 
   if [ "$_where" = "2" ]; then
     while :; do
@@ -2878,6 +3758,10 @@ fresh_questionnaire() {
     log2 "Сгенерирован пароль qBittorrent: $QBT_PASS" "Generated qBittorrent password: $QBT_PASS"
   fi
 
+  JACKETT_ADMIN_PASS=$(rand_hex)
+  log2 "Сгенерирован пароль администратора Jackett: $JACKETT_ADMIN_PASS" \
+    "Generated Jackett admin password: $JACKETT_ADMIN_PASS"
+
   lprintf '\n  PIN — это код для подтверждения скачивания и удаления файлов в Lampa.\n' '\n  The PIN confirms downloads and file deletion in Lampa.\n'
   lprintf '  Он должен состоять из 4-12 цифр; храните его отдельно от медиатеки.\n' '  It must contain 4-12 digits; keep it separate from the media library.\n\n'
   _pin=$(rand_pin)
@@ -2897,9 +3781,11 @@ fresh_questionnaire() {
   ask_pin_policy
   ask_pin_session
 
+  step_gateway
+
   # Indexers are chosen after Jackett starts, from its live catalogue: the
-  # installer prints the list and asks for numbers.  Meta-search and gateway
-  # stay in "Change settings only" so a fresh install has no extra URLs.
+  # installer prints the list and asks for numbers.  Meta-search stays in
+  # "Change settings only" so a fresh install has no extra URLs.
 }
 
 load_existing_settings() {
@@ -2949,6 +3835,16 @@ load_existing_settings() {
   if [ -f "$_secrets" ]; then
     QBT_USER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("qbittorrent_user") or "admin")' "$_secrets" 2>/dev/null || echo admin)
     QBT_PASS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("qbittorrent_password") or "")' "$_secrets" 2>/dev/null || echo "")
+    JACKETT_ADMIN_PASS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("jackett_admin_password") or "")' "$_secrets" 2>/dev/null || true)
+    JACKETT_ADMIN_PASS_OLD="$JACKETT_ADMIN_PASS"
+    if [ -z "$JACKETT_ADMIN_PASS" ]; then
+      # An older install has no Jackett password yet.  Generate one now and
+      # persist it, so even "update only" secures Jackett.
+      JACKETT_ADMIN_PASS=$(rand_hex)
+      save_jackett_admin_password "$ROOT" || true
+      log2 "Сгенерирован пароль администратора Jackett: $JACKETT_ADMIN_PASS" \
+        "Generated Jackett admin password: $JACKETT_ADMIN_PASS"
+    fi
     DOWNLOAD_PIN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("download_pin") or "")' "$_secrets" 2>/dev/null || echo "")
     _cur_max=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pin_max_attempts", 3))' "$_secrets" 2>/dev/null || echo 3)
     _cur_lock=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pin_lockout_seconds", 18000))' "$_secrets" 2>/dev/null || echo 18000)
@@ -3123,20 +4019,21 @@ step_indexers() {
 existing_advanced_menu() {
   while :; do
     section "Шаги настройки" "Configuration steps"
-    menu_opt 1 "Порты" "Ports"
-    menu_opt 2 "Папки медиатеки" "Media directories"
-    menu_opt 3 "Логин/пароль qBittorrent" "qBittorrent username/password"
-    menu_opt 4 "PIN для скачивания" "Download PIN"
-    menu_opt 5 "Защита PIN" "PIN protection"
-    menu_opt 6 "Срок сессии PIN" "PIN session lifetime"
-    menu_opt 7 "Мета-поиск" "Meta-search"
-    menu_opt 8 "Gateway/прокси" "Gateway/proxy"
-    menu_opt 9 "Индексы Jackett" "Jackett indexers"
-    menu_opt 10 "Добавить индекс из каталога Jackett" "Add an indexer from the Jackett catalogue"
-    menu_opt 0 "Готово, применить" "Done, apply"
-    printf '\n'
-    ask2 "  Шаг [0]: " "  Step [0]: " "0"
-    case "$ANSWER" in
+    tui_select "$(pick 'Шаги настройки' 'Configuration steps')" \
+      "$(pick 'Выберите шаг и нажмите Enter. «Готово» применяет изменения.' 'Pick a step and press Enter. Done applies the changes.')" "0" <<EOF || true
+1|$(pick 'Порты' 'Ports')|$(pick 'Порты Lampa, media-api, TorrServer, Jackett, qBittorrent' 'Ports for Lampa, media-api, TorrServer, Jackett, qBittorrent')|0
+2|$(pick 'Папки медиатеки' 'Media directories')|$(pick 'Фильмы, сериалы, музыка, входящие' 'Movies, series, music, incoming')|0
+3|$(pick 'Логин/пароль qBittorrent' 'qBittorrent username/password')|$(pick 'Учётная запись веб-интерфейса' 'Web UI account')|0
+4|$(pick 'PIN для скачивания' 'Download PIN')|$(pick 'Код подтверждения скачивания и удаления' 'Confirmation code for downloads and deletion')|0
+5|$(pick 'Защита PIN' 'PIN protection')|$(pick 'Лимит попыток и блокировка' 'Attempt limit and lockout')|0
+6|$(pick 'Срок сессии PIN' 'PIN session lifetime')|$(pick 'Сколько действует вход по PIN' 'How long a PIN login lasts')|0
+7|$(pick 'Мета-поиск' 'Meta-search')|$(pick 'Дополнительный источник результатов' 'An extra results source')|0
+8|$(pick 'Gateway/прокси' 'Gateway/proxy')|$(pick 'Маршрутизация индексов и TorrServer' 'Routing for indexers and TorrServer')|0
+9|$(pick 'Индексы Jackett' 'Jackett indexers')|$(pick 'Выбрать активные индексы галочками' 'Tick the active indexers')|0
+10|$(pick 'Добавить индекс из каталога Jackett' 'Add an indexer from the Jackett catalogue')|$(pick 'Каталог с поиском' 'Searchable catalogue')|0
+0|$(pick 'Готово, применить' 'Done, apply')||0
+EOF
+    case "${TUI_RESULT:-0}" in
       1) step_ports ;;
       2) step_directories ;;
       3) step_qbt ;;
@@ -3148,7 +4045,7 @@ existing_advanced_menu() {
       9) step_indexers ;;
       10) indexer_add_menu ;;
       0|q|Q) break ;;
-      *) warn2 "Неизвестный шаг: $ANSWER" "Unknown step: $ANSWER" ;;
+      *) warn2 "Неизвестный шаг: $TUI_RESULT" "Unknown step: $TUI_RESULT" ;;
     esac
   done
 }
@@ -3166,12 +4063,13 @@ existing_questionnaire() {
   LAN_IP=$ANSWER
 
   section "Что сделать?" "What would you like to do?"
-  menu_opt 1 "Полная настройка (все шаги)" "Full configuration (all steps)"
-  menu_opt 2 "Advanced: выбрать отдельные шаги" "Advanced: choose individual steps"
-  menu_opt 3 "Применить без изменений" "Apply without changes"
-  printf '\n'
-  ask2 "  Вариант [1]: " "  Option [1]: " "1"
-  case "$ANSWER" in
+  tui_select "$(pick 'Что сделать?' 'What would you like to do?')" \
+    "$(pick 'Стрелки — выбор, Enter — подтвердить' 'Arrow keys move, Enter confirms')" "1" <<EOF || true
+1|$(pick 'Полная настройка (все шаги)' 'Full configuration (all steps)')|$(pick 'Пройти все вопросы заново' 'Walk through every question again')|0
+2|$(pick 'Advanced: выбрать отдельные шаги' 'Advanced: choose individual steps')|$(pick 'Меню шагов с галочками и навигацией' 'Step menu with navigation')|0
+3|$(pick 'Применить без изменений' 'Apply without changes')|$(pick 'Только перезапустить изменившееся' 'Only restart what changed')|0
+EOF
+  case "${TUI_RESULT:-1}" in
     2|a|A|advanced|Advanced|адванс|расширенный|Расширенный)
       existing_advanced_menu
       ;;
@@ -3242,6 +4140,7 @@ fresh_install() {
   cp "$SRC/health.sh" "$ROOT/scripts/health.sh"
   cp "$SRC/warm_indexer.py" "$ROOT/scripts/warm_indexer.py"
   cp "$SRC/indexer_tool.py" "$ROOT/scripts/indexer_tool.py"
+  cp "$SRC/tui.py" "$ROOT/scripts/tui.py"
   cp "$SRC/gateway_proxy.py" "$ROOT/scripts/gateway_proxy.py"
   chmod +x "$ROOT/scripts/prepare-lampa.py" "$ROOT/scripts/health.sh" "$ROOT/scripts/warm_indexer.py" "$ROOT/scripts/indexer_tool.py"
 
@@ -3272,6 +4171,7 @@ fresh_install() {
   write_jackett_config || warn2 "Не удалось записать конфигурацию Jackett; настройте прокси вручную" "Could not write the Jackett configuration; configure the proxy manually"
   compose_restart jackett
   if jackett_ensure_running; then
+    configure_jackett_admin_password "$ROOT" || true
     select_indexers ""
   else
     warn2 "Индексы можно добавить позже: пункт 4 главного меню." \
@@ -3336,6 +4236,7 @@ existing_install() {
   cp "$SRC/health.sh" "$ROOT/scripts/health.sh"
   cp "$SRC/warm_indexer.py" "$ROOT/scripts/warm_indexer.py"
   cp "$SRC/indexer_tool.py" "$ROOT/scripts/indexer_tool.py"
+  cp "$SRC/tui.py" "$ROOT/scripts/tui.py"
   cp "$SRC/gateway_proxy.py" "$ROOT/scripts/gateway_proxy.py"
   cp "$SRC/modification.js" "$ROOT/lampa/html/plugins/modification.js"
   chmod +x "$ROOT/scripts/prepare-lampa.py" "$ROOT/scripts/health.sh" "$ROOT/scripts/warm_indexer.py" "$ROOT/scripts/indexer_tool.py"
@@ -3402,6 +4303,7 @@ existing_install() {
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
+  configure_jackett_admin_password "$ROOT" || true
   ensure_jackett_ready
   log2 "Проверяю стек..." "Checking the stack..."
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
@@ -3419,7 +4321,7 @@ settings_install() {
   prepare_source
 
   mkdir -p "$ROOT/scripts" "$ROOT/secrets" "$ROOT/api"
-  for _f in gateway_proxy.py health.sh prepare-lampa.py warm_indexer.py indexer_tool.py; do
+  for _f in gateway_proxy.py health.sh prepare-lampa.py warm_indexer.py indexer_tool.py tui.py; do
     [ -f "$ROOT/scripts/$_f" ] || cp "$SRC/$_f" "$ROOT/scripts/$_f"
   done
   chmod +x "$ROOT/scripts/health.sh" "$ROOT/scripts/prepare-lampa.py" \
@@ -3477,6 +4379,7 @@ settings_install() {
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
+  configure_jackett_admin_password "$ROOT" || true
   ensure_jackett_ready
   log2 "Проверяю стек..." "Checking the stack..."
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
@@ -3532,6 +4435,7 @@ update_install() {
   cp "$SRC/health.sh" "$ROOT/scripts/health.sh"
   cp "$SRC/warm_indexer.py" "$ROOT/scripts/warm_indexer.py"
   cp "$SRC/indexer_tool.py" "$ROOT/scripts/indexer_tool.py"
+  cp "$SRC/tui.py" "$ROOT/scripts/tui.py"
   cp "$SRC/gateway_proxy.py" "$ROOT/scripts/gateway_proxy.py"
   cp "$SRC/modification.js" "$ROOT/lampa/html/plugins/modification.js"
   chmod +x "$ROOT/scripts/prepare-lampa.py" "$ROOT/scripts/health.sh" \
@@ -3587,6 +4491,7 @@ update_install() {
     ok_line "Плагин Lampa обновлён" "Lampa plugin updated"
   fi
 
+  configure_jackett_admin_password "$ROOT" || true
   ensure_jackett_ready
   log2 "Проверяю стек..." "Checking the stack..."
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
@@ -3688,6 +4593,9 @@ print_summary() {
   kv2 "Сессия PIN:" "PIN session:" \
     "$(format_duration "$PIN_SESSION_SECONDS") ($PIN_SESSION_SECONDS $(pick 'сек.' 's'))"
   kv2 "qBittorrent:" "qBittorrent:" "$QBT_USER / $QBT_PASS"
+  if [ -n "${JACKETT_ADMIN_PASS:-}" ]; then
+    kv2 "Jackett admin:" "Jackett admin:" "$JACKETT_ADMIN_PASS"
+  fi
   if [ "$GATEWAY_ENABLED" = "1" ]; then
     [ -n "$GATEWAY_UPSTREAM" ] || GATEWAY_UPSTREAM=$(build_upstream_url)
     kv2 "Gateway:" "Gateway:" "$GATEWAY_UPSTREAM ($GATEWAY_MODE)"
@@ -3706,6 +4614,10 @@ print_summary() {
 
   printf '\n  %s%s%s\n' "$C_DIM" \
     "$(pick "Секреты: $ROOT/secrets/secrets.json и /etc/default/media-api" "Secrets: $ROOT/secrets/secrets.json and /etc/default/media-api")" "$C_RESET"
+  if write_credentials_file; then
+    printf '  %s%s%s\n' "$C_DIM" \
+      "$(pick "Пароли сохранены: $CREDENTIALS_FILES" "Passwords saved to: $CREDENTIALS_FILES")" "$C_RESET"
+  fi
   printf '  %s%s%s\n' "$C_DIM" \
     "$(pick 'Не публикуйте эти файлы и сгенерированный setup.js.' 'Do not publish these files or the generated setup.js.')" "$C_RESET"
   printf '  %s%s%s\n' "$C_DIM" \
@@ -3717,11 +4629,11 @@ print_summary() {
 select_language() {
   [ -n "$LAMPA_LANG" ] && return 0
   [ "$NONINTERACTIVE" = "1" ] && return 0
-  printf '\n  %sLanguage / Язык%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
-  printf '  %s1)%s Русский\n' "$C_BOLD$C_CYAN" "$C_RESET"
-  printf '  %s2)%s English\n\n' "$C_BOLD$C_CYAN" "$C_RESET"
-  ask "  Выберите / Choose [1]: " "1"
-  case "$ANSWER" in
+  tui_select "Language / Язык" "Выберите язык интерфейса / Choose the interface language" "1" <<EOF || true
+1|Русский|Интерфейс и подсказки на русском|0
+2|English|Interface and hints in English|0
+EOF
+  case "${TUI_RESULT:-1}" in
     2|en|EN|English|english) UI_LANG="en" ;;
     *) UI_LANG="ru" ;;
   esac
@@ -3803,10 +4715,10 @@ main() {
   esac
 
   banner prelang
-  select_language
-  need_root
   WORKDIR=$(mktemp -d)
   trap 'rm -rf "$WORKDIR"' EXIT INT TERM
+  select_language
+  need_root
 
   if [ -n "$LAMPA_MODE" ]; then
     MODE="$LAMPA_MODE"
@@ -3814,18 +4726,19 @@ main() {
     MODE="fresh"
   else
     banner
-    menu_opt 1 "Установить с нуля" "Fresh install"
-    menu_opt 2 "Настроить уже установленный экземпляр (полная / advanced)" "Configure an existing instance (full / advanced)"
-    menu_opt 3 "Изменить только настройки (PIN, пути, порты, gateway, индексы)" "Change settings only (PIN, paths, ports, gateway, indexers)"
-    menu_opt 4 "Добавить индекс из каталога Jackett" "Add an indexer from the Jackett catalogue"
-    menu_opt 5 "Настроить индексы в веб-интерфейсе Jackett" "Configure indexers in the Jackett web UI"
-    menu_opt 6 "Обновить софт и плагин (без перенастройки)" "Update software and plugin (without reconfiguring)"
-    menu_opt 7 "Удалить Lampa (веб-интерфейс)" "Remove Lampa (web UI)"
-    menu_opt 8 "Удалить стек (выбрать папки и данные)" "Remove the stack (choose folders and data)"
-    menu_opt 9 "Выход" "Exit"
-    printf '\n'
-    ask2 "Выберите пункт [1]: " "Choose an option [1]: " "1"
-    case "$ANSWER" in
+    tui_select "$(pick 'Главное меню' 'Main menu')" \
+      "$(pick 'Стрелки — выбор, Enter — подтвердить, q — выход' 'Arrow keys move, Enter confirms, q quits')" "1" <<EOF || true
+1|$(pick "Установить с нуля" "Fresh install")|$(pick 'Новая установка со всеми вопросами' 'A new install with the full questionnaire')|0
+2|$(pick "Настроить уже установленный экземпляр" "Configure an existing instance")|$(pick 'Полная или расширенная настройка' 'Full or advanced configuration')|0
+3|$(pick "Изменить только настройки" "Change settings only")|$(pick 'PIN, пути, порты, gateway, индексы' 'PIN, paths, ports, gateway, indexers')|0
+4|$(pick "Добавить индекс из каталога Jackett" "Add an indexer from the Jackett catalogue")|$(pick 'Каталог с поиском и навигацией' 'Searchable catalogue with arrow-key navigation')|0
+5|$(pick "Настроить индексы в веб-интерфейсе Jackett" "Configure indexers in the Jackett web UI")|$(pick 'Для капчи и приватных трекеров' 'For captcha and private trackers')|0
+6|$(pick "Обновить софт и плагин" "Update software and plugin")|$(pick 'Без повторной настройки' 'Without reconfiguring')|0
+7|$(pick "Удалить Lampa" "Remove Lampa")|$(pick 'Только веб-интерфейс, файлы можно сохранить' 'Web UI only; files can be kept')|0
+8|$(pick "Удалить стек" "Remove the stack")|$(pick 'Выбрать папки и данные галочками' 'Choose folders and data with checkboxes')|0
+9|$(pick "Выход" "Exit")||0
+EOF
+    case "${TUI_RESULT:-9}" in
       1) MODE="fresh" ;;
       2) MODE="existing" ;;
       3) MODE="settings" ;;
@@ -3835,7 +4748,7 @@ main() {
       7) uninstall_lampa; exit 0 ;;
       8) uninstall_stack; exit 0 ;;
       9|q|Q) exit 0 ;;
-      *) die2 "Неизвестный пункт: $ANSWER" "Unknown option: $ANSWER" ;;
+      *) die2 "Неизвестный пункт: $TUI_RESULT" "Unknown option: $TUI_RESULT" ;;
     esac
   fi
 

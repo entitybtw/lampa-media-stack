@@ -29,6 +29,7 @@ import os
 import re
 import select
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -196,12 +197,11 @@ class Jackett:
 
         password = self.password
         if password is None:
-            if not sys.stdin.isatty():
-                password = os.environ.get("JACKETT_ADMIN_PASSWORD", "")
-            elif self._server_password_set():
+            # The installer exports the generated admin password, so a normal
+            # run never asks for it.  Manual runs can still type it.
+            password = os.environ.get("JACKETT_ADMIN_PASSWORD", "")
+            if not password and sys.stdin.isatty() and self._server_password_set():
                 password = getpass.getpass("Пароль администратора Jackett: ")
-            else:
-                password = ""
         if not password:
             raise ToolError(
                 "Jackett не пустил без пароля. Задайте JACKETT_ADMIN_PASSWORD "
@@ -211,6 +211,18 @@ class Jackett:
         if not self._can_list():
             raise ToolError("Неверный пароль администратора Jackett")
         self.password = None
+        self.logged_in = True
+
+    def set_admin_password(self, password):
+        """Set Jackett's admin password through its own API (it hashes it)."""
+        if not password:
+            raise ToolError("Пустой пароль администратора Jackett")
+        self.login()
+        self.request(
+            "POST", "/api/v2.0/server/AdminPassword", data=password,
+            allow_json=False,
+        )
+        self.password = password
         self.logged_in = True
 
     def _can_list(self):
@@ -328,12 +340,73 @@ def _print_catalogue(entries, title):
         print("  %-28s %-45s %-14s %s" % (indexer_id[:28], name[:45], kind[:14], mark))
 
 
+def _tui_path():
+    """Return the shared arrow-key picker installed next to this script."""
+    candidate = Path(__file__).resolve().with_name("tui.py")
+    return candidate if candidate.is_file() else None
+
+
+def _tui_pick(mode, title, hint, default, items, search=True):
+    """Run tui.py.  Returns the chosen key, "" on cancel, None if unavailable."""
+    tui = _tui_path()
+    if not tui:
+        return None
+    payload = "".join(
+        "%s|%s|%s|%s\n" % (
+            key,
+            str(label).replace("|", "/").replace("\n", " "),
+            str(description).replace("|", "/").replace("\n", " "),
+            1 if checked else 0,
+        )
+        for key, label, description, checked in items
+    )
+    command = [
+        sys.executable, str(tui), "--mode", mode, "--title", title,
+        "--hint", hint, "--default", default, "--lang", "ru",
+    ]
+    if search:
+        command.append("--search")
+    try:
+        proc = subprocess.run(
+            command, input=payload, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+    if proc.returncode == 2:
+        # No usable terminal: let the caller use its numbered fallback.
+        return None
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
 def _choose(entries, auto):
     if not entries:
         raise ToolError("В каталоге Jackett нет такого индекса. Обновите Jackett и повторите.")
     if len(entries) == 1 or auto:
         return entries[0]
     shown = entries[:20]
+    items = []
+    for entry in shown:
+        indexer_id = str(_field(entry, "id") or "")
+        name = str(_field(entry, "name") or indexer_id)
+        kind = str(_field(entry, "type") or "")
+        mark = "настроен" if _field(entry, "configured") else "не настроен"
+        items.append((indexer_id, "%s (%s)" % (name, indexer_id),
+                      "%s · %s" % (kind, mark), False))
+    picked = _tui_pick(
+        "select", "Найдено несколько вариантов",
+        "Стрелки — выбор, Enter — подтвердить, q — отмена",
+        items[0][0], items, search=False,
+    )
+    if picked is not None:
+        if not picked:
+            raise KeyboardInterrupt
+        for entry in shown:
+            if str(_field(entry, "id") or "") == picked:
+                return entry
+        raise ToolError("Индекс не найден")
     print("Найдено несколько вариантов:")
     for number, entry in enumerate(shown, 1):
         indexer_id = str(_field(entry, "id") or "")
@@ -359,6 +432,12 @@ def _choose(entries, auto):
 
 
 def _confirm(question):
+    picked = _tui_pick(
+        "select", question, "Стрелки — выбор, Enter — подтвердить",
+        "2", [("1", "Да", "", False), ("2", "Нет", "", False)], search=False,
+    )
+    if picked is not None:
+        return picked == "1"
     if not sys.stdin.isatty():
         return False
     try:
@@ -404,6 +483,26 @@ def _filter_catalogue(entries, query):
 
 def _choose_from_catalogue(client, entries):
     entries = _catalogue_sort(entries)
+    items = []
+    for entry in entries:
+        indexer_id = str(_field(entry, "id") or "")
+        name = str(_field(entry, "name") or indexer_id)
+        kind = str(_field(entry, "type") or "")
+        mark = "настроен" if _field(entry, "configured") else "не настроен"
+        items.append((indexer_id, "%s (%s)" % (name, indexer_id),
+                      "%s · %s" % (kind, mark), False))
+    picked = _tui_pick(
+        "select", "Каталог Jackett",
+        "Нажмите / и начните вводить название. Стрелки — выбор, Enter — подтвердить.",
+        "", items, search=True,
+    )
+    if picked is not None:
+        if not picked:
+            raise KeyboardInterrupt
+        for entry in entries:
+            if str(_field(entry, "id") or "") == picked:
+                return entry
+        raise ToolError("Индекс не найден в каталоге Jackett")
     page = 0
     query = ""
     while True:
@@ -617,6 +716,33 @@ def _jackett_web_url(client):
     return urllib.parse.urlunsplit(
         (parsed.scheme or "http", netloc, "/UI/Dashboard", "", "")
     )
+
+
+def _web_ui_instructions(client):
+    """Explain how to add a private indexer in Jackett's web UI.
+
+    Private trackers ask for the account login/password (and often a captcha)
+    that the terminal cannot know.  The installer generates the Jackett admin
+    password, so the operator only needs the URL and that password.
+    """
+    url = _jackett_web_url(client)
+    password = os.environ.get("JACKETT_ADMIN_PASSWORD", "")
+    lines = [
+        "Это приватный трекер: Jackett попросит логин и пароль вашего аккаунта.",
+        "Откройте веб-интерфейс Jackett: %s" % url,
+    ]
+    if password:
+        lines.append("Пароль администратора Jackett: %s" % password)
+    else:
+        lines.append(
+            "Пароль администратора Jackett — в файле с паролями "
+            "(если он уже задан)."
+        )
+    lines.append(
+        "Нажмите «Add indexer», найдите трекер, заполните его данные и «Save»."
+    )
+    lines.append("После сохранения вернитесь в терминал.")
+    return "\n  ".join(lines)
 
 
 class _CaptchaServer:
@@ -868,6 +994,13 @@ def configure(client, entry, force=False, overrides=None, auto=False):
         print("Чтобы изменить его данные, повторите с --force.")
         return 0
 
+    private = str(_field(entry, "type") or "").lower() == "private"
+    if private and not overrides:
+        # A private tracker needs the operator's account login/password and
+        # often a captcha.  Do not ask for those in the terminal: send the
+        # operator to Jackett's web UI and give them the admin password.
+        raise WebUIRequired(_web_ui_instructions(client))
+
     print("Читаю форму настроек %s (%s)…" % (name, indexer_id))
     items = client.config(indexer_id)
     if not isinstance(items, list):
@@ -876,7 +1009,6 @@ def configure(client, entry, force=False, overrides=None, auto=False):
 
     prompted = 0
     secret_items = []
-    private = str(_field(entry, "type") or "").lower() == "private"
     for item in items:
         if not _is_editable(item):
             continue
@@ -1109,6 +1241,23 @@ def command_test(client, args, auto=False):
     return 2
 
 
+def command_set_admin_password(client, args):
+    password = args.password or os.environ.get("JACKETT_ADMIN_PASSWORD_NEW", "")
+    if not password:
+        try:
+            password = sys.stdin.readline().strip()
+        except (OSError, EOFError):
+            password = ""
+    if not password:
+        raise ToolError(
+            "Пустой пароль. Передайте его через stdin или "
+            "JACKETT_ADMIN_PASSWORD_NEW."
+        )
+    client.set_admin_password(password)
+    print("Пароль администратора Jackett установлен.")
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Добавление и проверка индексов Jackett по названию (живой каталог Cardigann)."
@@ -1154,6 +1303,15 @@ def build_parser():
     show = sub.add_parser("show", help="показать поля индекса")
     show.add_argument("name", nargs="?", default="", help="часть названия")
 
+    setpass = sub.add_parser(
+        "set-admin-password",
+        help="задать пароль администратора Jackett (читается из stdin)",
+    )
+    setpass.add_argument(
+        "--password", default="",
+        help="пароль (лучше не указывать: он останется в истории команд)",
+    )
+
     return parser
 
 
@@ -1178,6 +1336,8 @@ def main(argv=None):
             if not args.name:
                 args.name = input("Название индекса (часть названия): ").strip()
             return command_show(client, args, args.yes)
+        if args.command == "set-admin-password":
+            return command_set_admin_password(client, args)
     except KeyboardInterrupt:
         print("\nОтменено.")
         return 130

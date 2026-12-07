@@ -290,6 +290,7 @@ to their respective rights holders and are shown for illustration only.*
 ├── prepare-lampa.py              # generates setup.js from env/Jackett config
 ├── warm_indexer.py               # keeps a Jackett indexer's clearance warm
 ├── indexer_tool.py               # picks indexers from Jackett's catalogue
+├── tui.py                        # arrow-key picker with checkboxes and search
 ├── health.sh                     # end-to-end health check
 ├── docker-compose.example.yml    # Docker stack example
 ├── compose.env.example           # variables for docker compose
@@ -339,14 +340,23 @@ cd lampa-media-stack
 sudo sh install.sh
 ```
 
+Every menu is a real terminal UI: move with the arrow keys (or `j`/`k`,
+PageUp/PageDown, Home/End), confirm with Enter, tick items in a checklist with
+Space, use `a`/`n`/`i` to select all/none/invert, press `/` to search a long
+list, and `q` or Esc to cancel.  If Python or a real terminal is unavailable,
+the installer falls back to plain numbered prompts, so `curl | sudo sh` and
+unattended runs keep working.
+
 The installer offers eight modes:
 
 1. **Fresh install** — creates the directory tree, downloads Lampa and a
    GStreamer-enabled TorrServer build, writes `.env`, the qBittorrent
    configuration and the media-api environment, starts the Docker stack,
    waits for Jackett and then offers to add indexers either in Jackett's web
-   UI (recommended for captcha and private trackers) or from a numbered
-   catalogue in the terminal, and runs the health check.  media-api is
+   UI (recommended for captcha and private trackers) or from a searchable
+   arrow-key catalogue in the terminal, and runs the health check.  A
+   Jackett admin password is generated automatically, and an optional
+   gateway/proxy can be configured in the same questionnaire.  media-api is
    started even with zero indexers and its `/health` endpoint is checked.
 2. **Configure an existing instance** — reads the current ports, media
    directories, credentials and gateway settings, then offers full
@@ -359,8 +369,9 @@ The installer offers eight modes:
    the changes without reinstalling files or rebuilding images.  Use it to
    change the PIN, PIN policy or session lifetime, media paths, ports, the
    gateway or the indexer list.
-4. **Add an indexer from the Jackett catalogue** — shows the live catalogue in
-   pages: pick an indexer by number or search for part of its name, enter the
+4. **Add an indexer from the Jackett catalogue** — opens the live catalogue
+   in a searchable arrow-key list: move with the arrow keys, press `/` and
+   type part of a name to filter, then press Enter.  Enter the
    login/password/key if needed, then add another one right away.  If the
    tracker shows a captcha, the tool prints a short local URL with the image
    and a code box, so you can enter the code from a phone or browser.  If
@@ -369,10 +380,10 @@ The installer offers eight modes:
    asking for a code blindly.  The same action is in the Advanced menu
    (step 10); select the new indexer afterwards (menu option 3).
 5. **Configure indexers in the Jackett web UI** — opens the same flow as the
-   fresh install: prints `http://<LAN>:9117/UI/Dashboard`, explains the exact
-   steps, waits for you to add the indexer in the browser and then appends the
-   new indexers to media-api's allowlist.  This is the recommended path for
-   captcha and private trackers.
+   fresh install: prints `http://<LAN>:9117/UI/Dashboard`, the generated
+   Jackett admin password, explains the exact steps, waits for you to add the
+   indexer in the browser and then appends the new indexers to media-api's
+   allowlist.  This is the recommended path for captcha and private trackers.
 6. **Update software and plugin** — replaces `media_api.py`, the player,
    `modification.js`, `setup.js`, the scripts and the systemd units with the
    current versions, restarts only what changed and runs the health check.
@@ -384,7 +395,8 @@ The installer offers eight modes:
    later `docker compose up -d` does not recreate Lampa.  The Lampa files are
    kept unless you confirm their deletion; a fresh install into the same root
    brings Lampa back.
-8. **Remove the stack** — shows a checklist and deletes only what you tick:
+8. **Remove the stack** — opens an arrow-key checklist (Space toggles an
+   item, Enter applies) and deletes only what you tick:
    this stack's containers and Docker network (other containers on the server
    are not touched), application files, Lampa, secrets and `.env`, the
    media-api systemd units, Jackett/qBittorrent/Jellyfin settings, the media
@@ -401,18 +413,28 @@ The questionnaire asks for:
   FlareSolverr and (optionally) Jellyfin;
 * the media directories;
 * a qBittorrent username/password (a password is generated when left empty);
+* the Jackett admin password is generated automatically; it is printed in the
+  summary, stored in `secrets/secrets.json` and copied to a readable
+  credentials file (see below);
 * a numeric download PIN, its protection policy (attempt limit and lockout
   duration) and the PIN session lifetime (seconds, minutes, hours or days);
+* an optional gateway/proxy (type, local or remote address, port, optional
+  login) and whether it applies to all indexers, to TorrServer tracker
+  traffic or to media-api requests.  For selected indexers the list is chosen
+  after Jackett starts;
 * which indexers from Jackett's catalogue to add and use.  The list is shown
-  after Jackett starts; enter numbers, then the login, password or key only
-  for the indexers that need one.  Meta-search and gateway/proxy settings are
-  not part of a fresh install; configure them later in **Change settings
-  only** if you need them.
+  after Jackett starts; tick the indexers with Space, then enter the login,
+  password or key only for public indexers that need one.  Private indexers
+  and trackers with a captcha are added in Jackett's web UI instead, so their
+  account password is never typed into the terminal.
 
 At the end the installer prints a summary with the ready-to-open Lampa URL
 and the status of every service (Lampa, media-api, Jackett, TorrServer,
 qBittorrent, Jellyfin).  Everything it writes stays on the server: `.env`,
 `secrets/secrets.json`, `/etc/default/media-api` and the generated `setup.js`.
+A human-readable copy of the generated passwords is written to
+`/opt/media/secrets/credentials.txt`, `/root/media-credentials.txt` and
+`~/media-credentials.txt` of the SSH user who ran `sudo` (mode 600).
 None of those files belong in the repository.
 
 For automation, skip the questionnaire:
@@ -453,7 +475,7 @@ Copy the repository files into `/opt/media`:
 
 ```bash
 sudo cp media_api.py player.html /opt/media/api/
-sudo cp warm_indexer.py indexer_tool.py health.sh prepare-lampa.py /opt/media/scripts/
+sudo cp warm_indexer.py indexer_tool.py tui.py health.sh prepare-lampa.py /opt/media/scripts/
 sudo cp modification.js /opt/media/lampa/html/plugins/
 sudo cp setup.js /opt/media/lampa/html/
 sudo cp lampa/nginx.conf /opt/media/lampa/nginx.conf
@@ -554,6 +576,9 @@ sudoedit /opt/media/secrets/secrets.json
   (default `43200`, i.e. 12 hours). The installer lets you enter the value in
   seconds, minutes, hours or days.
 * `qbittorrent_user` / `qbittorrent_password` — qBittorrent WebUI account.
+* `jackett_admin_password` — the generated Jackett admin password.  The
+  installer sets it through Jackett's own API, so Jackett stores only its
+  hash.  It is also copied to the readable credentials file described above.
 * Indexer credentials, if needed, are configured **inside Jackett**, not in
   this file.
 
@@ -651,24 +676,30 @@ install and does not mean media-api is broken.
    sudo python3 /opt/media/scripts/indexer_tool.py test PART_OF_NAME
    ```
 
-   `browse` (and `add` with no name) shows the whole catalogue in pages: enter
-   an indexer number or part of its name to search, then the login, password
-   or key if it is actually required.  After configuring one indexer you can
-   pick the next immediately.  Public indexers need no answers at all.  The
+   `browse` (and `add` with no name) opens the whole catalogue in an
+   arrow-key list: move with the arrows, press `/` and type part of a name to
+   filter, then press Enter and enter the login, password or key if it is
+   actually required.  After configuring one indexer you can pick the next
+   immediately.  Public indexers need no answers at all.  The
    catalogue is Jackett's own set of Cardigann parser definitions (read from
    `/api/v2.0/indexers`), so no tracker list is hardcoded here.  After a
    successful add, the installer also appends the indexer to media-api's
-   allowlist and restarts media-api, so it appears in search immediately.  If
-   Jackett has an admin password, it is asked once; automation can pass it
-   through `JACKETT_ADMIN_PASSWORD`.  For indexers with a captcha the tool
-   starts a temporary local page with the image and a code box, prints its LAN
-   URL, and continues as soon as you submit the code (the terminal prompt still
-   works too).  Some trackers (RuTracker, for example) do not expose the
-   captcha image through the API at all; for those the tool does not ask for a
-   code, prints `http://YOUR_LAN_IP:9117/UI/Dashboard` and waits for you to add
-   the indexer in the browser.  Menu option 5 does the same directly.
-   The script never writes passwords or keys anywhere; they go only into
-   Jackett's own configuration.
+   allowlist and restarts media-api, so it appears in search immediately.
+   The installer generates Jackett's admin password and sets it through
+   Jackett's own API; the password is printed in the summary and stored in
+   `secrets/credentials.txt`.  Manual runs can pass it through
+   `JACKETT_ADMIN_PASSWORD`.  Private indexers are never asked for their
+   account password in the terminal: the tool prints
+   `http://YOUR_LAN_IP:9117/UI/Dashboard` and the admin password, and you add
+   the indexer in the browser.  For indexers with a captcha the tool starts a
+   temporary local page with the image and a code box, prints its LAN URL, and
+   continues as soon as you submit the code (the terminal prompt still works
+   too).  Some trackers (RuTracker, for example) do not expose the captcha
+   image through the API at all; for those the tool does not ask for a code,
+   prints the dashboard URL and waits for you to add the indexer in the
+   browser.  Menu option 5 does the same directly.
+   The script never writes indexer passwords or keys anywhere; they go only
+   into Jackett's own configuration.
 3. Set the FlareSolverr URL to `http://YOUR_LAN_IP:8191` (or
    `http://flaresolverr:8191` from inside the Docker network).
 4. For indexers behind Cloudflare:
@@ -1310,8 +1341,12 @@ which fragment the server could not produce.
 
 ## Security
 
-* `secrets.json` contains the download PIN and qBittorrent password. Keep it
-  `chmod 600`, owned by root. Never commit it.
+* `secrets.json` contains the download PIN, the qBittorrent password and the
+  Jackett admin password. Keep it `chmod 600`, owned by root. Never commit it.
+* The installer also writes a readable copy to `secrets/credentials.txt`,
+  `/root/media-credentials.txt` and the SSH user's home as
+  `media-credentials.txt` (mode 600). Delete those copies after you have
+  stored the passwords in a password manager.
 * The Jackett API key is a credential. It lives in Jackett’s
   `ServerConfig.json` and in `setup.js` (because the browser must query
   Jackett). Do not publish your real `setup.js`.
