@@ -23,11 +23,16 @@ import base64
 import difflib
 import getpass
 import http.cookiejar
+import http.server
 import json
 import os
 import re
+import select
+import socket
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,6 +41,7 @@ from pathlib import Path
 DEFAULT_ROOT = Path(os.environ.get("MEDIA_ROOT", "/opt/media"))
 DEFAULT_URL = os.environ.get("JACKETT_BASE", "http://127.0.0.1:9117")
 TIMEOUT = float(os.environ.get("INDEXER_TOOL_TIMEOUT", "150"))
+CAPTCHA_TIMEOUT = float(os.environ.get("INDEXER_CAPTCHA_TIMEOUT", "300"))
 USER_AGENT = "lampa-media-stack-indexer-tool/1.0"
 
 PASSWORD_PLACEHOLDER = "|||%%PREVJACKPASSWD%%|||"
@@ -581,6 +587,106 @@ def _apply_overrides(items, overrides):
         _set_value(item, value)
 
 
+def _lan_ip():
+    """Best-effort LAN address for a URL the operator can open elsewhere."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            return sock.getsockname()[0]
+        finally:
+            sock.close()
+    except OSError:
+        return ""
+
+
+class _CaptchaServer:
+    """Serve the captcha image and accept the code from a phone or browser."""
+
+    def __init__(self, data, content_type):
+        self.data = data
+        self.content_type = content_type
+        self.code = ""
+        self.event = threading.Event()
+        self.httpd = None
+        self.thread = None
+
+    def start(self):
+        data = self.data
+        content_type = self.content_type
+        holder = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, status, body, ctype="text/html; charset=utf-8"):
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path.startswith("/captcha"):
+                    self._send(200, data, content_type)
+                    return
+                page = (
+                    "<!doctype html><meta charset=utf-8>"
+                    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                    "<title>Капча Jackett</title>"
+                    "<style>body{font-family:system-ui,sans-serif;margin:2rem;}"
+                    "img{max-width:100%;image-rendering:pixelated;border:1px solid #ccc}"
+                    "input{font-size:1.5rem;padding:.5rem;width:9rem;letter-spacing:.2em}"
+                    "button{font-size:1.2rem;padding:.5rem 1rem}</style>"
+                    "<h2>Введите код с картинки</h2>"
+                    "<p><img src='/captcha' alt='captcha'></p>"
+                    "<form method=post><input name=code autofocus "
+                    "autocomplete=off inputmode=text> "
+                    "<button type=submit>Готово</button></form>"
+                    "<p style='color:#666'>После отправки вернитесь в терминал.</p>"
+                ).encode("utf-8")
+                self._send(200, page)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length).decode("utf-8", "replace")
+                fields = urllib.parse.parse_qs(body)
+                code = (fields.get("code") or [""])[0].strip()
+                if not code:
+                    self._send(
+                        400,
+                        "<meta charset=utf-8><p>Пустой код. "
+                        "<a href='/'>Назад</a></p>".encode("utf-8"),
+                    )
+                    return
+                holder.code = code
+                holder.event.set()
+                self._send(
+                    200,
+                    "<!doctype html><meta charset=utf-8>"
+                    "<h2>Готово</h2><p>Вернитесь в терминал — "
+                    "установка продолжается.</p>".encode("utf-8"),
+                )
+
+        self.httpd = http.server.ThreadingHTTPServer(("", 0), Handler)
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, daemon=True
+        )
+        self.thread.start()
+        return self.httpd.server_address[1]
+
+    def stop(self):
+        if not self.httpd:
+            return
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        except OSError:
+            pass
+
+
 def _captcha_suffix(content_type, data):
     ctype = str(content_type or "").lower()
     for needle, suffix in (
@@ -654,24 +760,71 @@ def _captcha_prompt(client, items):
                 except (OSError, urllib.error.URLError, ValueError):
                     path = None
 
+    server = None
     if path:
-        print("  Капча сохранена в %s" % path)
-        print("  Скопируйте файл к себе: scp root@<сервер>:%s ." % path)
+        try:
+            data = path.read_bytes()
+            suffix = path.suffix.lstrip(".").lower()
+            ctype = {
+                "jpg": "image/jpeg", "jpeg": "image/jpeg",
+                "png": "image/png", "gif": "image/gif",
+                "svg": "image/svg+xml", "webp": "image/webp",
+            }.get(suffix, "application/octet-stream")
+            server = _CaptchaServer(data, ctype)
+            port = server.start()
+            lan = _lan_ip()
+            print("  Откройте капчу в браузере:")
+            if lan:
+                print("    http://%s:%d/" % (lan, port))
+            print("    http://127.0.0.1:%d/  (на самом сервере)" % port)
+            print("  Введите код на странице и нажмите «Готово».")
+        except OSError as exc:
+            server = None
+            print("  Не удалось открыть страницу капчи: %s" % exc)
+    if path:
+        print("  Файл капчи: %s" % path)
     if shown_url:
         print("  Или откройте картинку в браузере: %s" % shown_url)
     if not path and not shown_url:
         print("  Картинка капчи не пришла. Откройте Jackett в браузере:")
         print("    %s/UI/Dashboard" % client.base)
-    try:
-        code = input("  Код с картинки (Enter = открыть Jackett в браузере): ").strip()
-    except EOFError:
-        code = ""
+
+    code = ""
+    if server is not None:
+        print("  Можно также ввести код здесь в терминале.")
+        deadline = time.time() + CAPTCHA_TIMEOUT
+        while time.time() < deadline:
+            if server.event.is_set():
+                code = server.code
+                break
+            if sys.stdin.isatty():
+                try:
+                    ready, _, _ = select.select([sys.stdin], [], [], 0.5)
+                except (OSError, ValueError):
+                    ready = []
+                if ready:
+                    try:
+                        line = sys.stdin.readline().strip()
+                    except (EOFError, OSError):
+                        line = ""
+                    if line:
+                        code = line
+                        break
+            else:
+                server.event.wait(0.5)
+        server.stop()
+    else:
+        try:
+            code = input("  Код с картинки (Enter = открыть Jackett в браузере): ").strip()
+        except EOFError:
+            code = ""
     if not code:
         raise ToolError(
-            "Индекс с капчей нужно добавить через веб-интерфейс Jackett: %s/UI/Dashboard"
+            "Капча не введена. Индекс с капчей можно добавить через веб-интерфейс Jackett: %s/UI/Dashboard"
             % client.base
         )
     _set_value(field, code)
+    print("  Код принят.")
     return field
 
 
@@ -694,10 +847,6 @@ def configure(client, entry, force=False, overrides=None, auto=False):
         raise ToolError("Jackett вернул неожидаемую форму настроек")
     _apply_overrides(items, overrides or [])
 
-    captcha = _captcha_prompt(client, items)
-    if captcha is not None:
-        print("Капча отправлена, сохраняю настройки…")
-
     prompted = 0
     secret_items = []
     private = str(_field(entry, "type") or "").lower() == "private"
@@ -707,8 +856,6 @@ def configure(client, entry, force=False, overrides=None, auto=False):
         item_id = _item_id(item).lower()
         item_type = _item_type(item)
         value = _field(item, "value")
-        if item is captcha:
-            continue
         if item_type in ("displayinfo", "displayimage", "hiddendata"):
             continue
         secret = _is_secret(item)
@@ -756,6 +903,12 @@ def configure(client, entry, force=False, overrides=None, auto=False):
                 if answer:
                     _set_value(item, answer)
                     prompted += 1
+
+    # Ask for the captcha last: the image is tied to the config request and
+    # can expire while the operator types a login and password.
+    captcha = _captcha_prompt(client, items)
+    if captcha is not None:
+        print("Капча получена, сохраняю настройки…")
 
     if not secret_items and not overrides and not prompted:
         print("Логин и ключи не требуются — отправляю настройки по умолчанию.")

@@ -338,7 +338,7 @@ cd lampa-media-stack
 sudo sh install.sh
 ```
 
-The installer offers four modes:
+The installer offers five modes:
 
 1. **Fresh install** — creates the directory tree, downloads Lampa and a
    GStreamer-enabled TorrServer build, writes `.env`, the qBittorrent
@@ -358,9 +358,16 @@ The installer offers four modes:
    gateway or the indexer list.
 4. **Add an indexer from the Jackett catalogue** — shows the live catalogue in
    pages: pick an indexer by number or search for part of its name, enter the
-   login/password/key if needed, then add another one right away.  The same
-   action is in the Advanced menu (step 10); select the new indexer afterwards
-   (menu option 3).
+   login/password/key if needed, then add another one right away.  If the
+   tracker shows a captcha, the tool prints a short local URL with the image
+   and a code box, so you can enter the code from a phone or browser.  The
+   same action is in the Advanced menu (step 10); select the new indexer
+   afterwards (menu option 3).
+5. **Remove Lampa** — stops and removes the Lampa container without touching
+   movies, series, music or downloads.  It also writes a Compose override so a
+   later `docker compose up -d` does not recreate Lampa.  The Lampa files are
+   kept unless you confirm their deletion; a fresh install into the same root
+   brings Lampa back.
 
 The questionnaire asks for:
 
@@ -627,9 +634,11 @@ Expected: `"ok": true`, `"qbt": true`, a non-zero `torznab_indexers` and your
    successful add, the installer also appends the indexer to media-api's
    allowlist and restarts media-api, so it appears in search immediately.  If
    Jackett has an admin password, it is asked once; automation can pass it
-   through `JACKETT_ADMIN_PASSWORD`.  Indexers with a captcha must be added in
-   Jackett's web UI.  The script never writes passwords or keys anywhere; they
-   go only into Jackett's own configuration.
+   through `JACKETT_ADMIN_PASSWORD`.  For indexers with a captcha the tool
+   starts a temporary local page with the image and a code box, prints its LAN
+   URL, and continues as soon as you submit the code (the terminal prompt still
+   works too).  The script never writes passwords or keys anywhere; they go
+   only into Jackett's own configuration.
 3. Set the FlareSolverr URL to `http://YOUR_LAN_IP:8191` (or
    `http://flaresolverr:8191` from inside the Docker network).
 4. For indexers behind Cloudflare:

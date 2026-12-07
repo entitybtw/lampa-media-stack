@@ -844,6 +844,65 @@ server {
 EOF
 }
 
+LAMPA_OVERRIDE_MARKER="# Managed by install.sh: Lampa was removed."
+
+# Stop and remove the Lampa container and keep Compose from recreating it.
+# Media, downloads and the library are not touched.
+uninstall_lampa() {
+  _lr_root=${ROOT:-$DEFAULT_ROOT}
+  ask2 "Корень установки [$_lr_root]: " "Install root [$_lr_root]: " "$_lr_root"
+  _lr_root=$ANSWER
+  [ -d "$_lr_root" ] || { warn2 "Каталог не найден: $_lr_root" "Directory not found: $_lr_root"; return 0; }
+
+  lprintf '\n  Lampa — это веб-интерфейс. Её удаление не трогает фильмы,\n' \
+    '\n  Lampa is the web UI. Removing it does not touch movies,\n'
+  lprintf '  сериалы, музыку и скачанные файлы.\n' \
+    '  series, music or downloaded files.\n\n'
+  if ! confirm2 "Удалить Lampa?" "Remove Lampa?" "n"; then
+    log2 "Lampa: отменено" "Lampa: cancelled"
+    return 0
+  fi
+
+  [ -n "$COMPOSE" ] || compose_set || true
+  if [ -n "$COMPOSE" ] && [ -f "$_lr_root/docker-compose.yml" ]; then
+    spin "$(pick 'Останавливаю Lampa...' 'Stopping Lampa...')" \
+      sh -c 'cd "$1" && shift && exec "$@"' sh "$_lr_root" $COMPOSE stop lampa || true
+    ( cd "$_lr_root" && $COMPOSE rm -sf lampa ) >/dev/null 2>&1 || true
+  fi
+  if command -v docker >/dev/null 2>&1; then
+    docker rm -f lampa >/dev/null 2>&1 || true
+  fi
+
+  # An override keeps the service definition but puts it behind a profile, so
+  # a later "docker compose up -d" does not bring Lampa back.  Updates
+  # overwrite docker-compose.yml, but this file survives them.
+  if [ -f "$_lr_root/docker-compose.yml" ] && \
+     grep -qE '^[[:space:]]+lampa:' "$_lr_root/docker-compose.yml"; then
+    _lr_override="$_lr_root/docker-compose.override.yml"
+    if [ -f "$_lr_override" ] && ! grep -qF "$LAMPA_OVERRIDE_MARKER" "$_lr_override"; then
+      backup_file "$_lr_override"
+      warn2 "Существующий docker-compose.override.yml сохранён как копия .bak" \
+        "The existing docker-compose.override.yml was saved as a .bak copy"
+    fi
+    cat >"$_lr_override" <<EOF
+$LAMPA_OVERRIDE_MARKER
+services:
+  lampa:
+    profiles: ["lampa-removed"]
+EOF
+  fi
+
+  ok_line "Lampa остановлена и удалена" "Lampa has been stopped and removed"
+  if confirm2 "Удалить и файлы Lampa ($_lr_root/lampa)?" "Also delete the Lampa files ($_lr_root/lampa)?" "n"; then
+    rm -rf "$_lr_root/lampa"
+    ok_line "Файлы Lampa удалены" "Lampa files deleted"
+  else
+    lprintf '  Файлы оставлены: %s/lampa\n' '  Files kept: %s/lampa\n' "$_lr_root"
+  fi
+  lprintf '  Вернуть Lampa можно установкой с нуля в тот же каталог.\n' \
+    '  To bring Lampa back, run a fresh install into the same directory.\n\n'
+}
+
 install_legal_docs() {
   for _doc in DISCLAIMER.md DISCLAIMER_ru.md PRIVACY.md PRIVACY_ru.md \
               SECURITY.md THIRD_PARTY.md LICENSE; do
@@ -1193,6 +1252,83 @@ wait_for_http() {
   return 1
 }
 
+jackett_responds() {
+  _jr_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+    "http://127.0.0.1:$1/UI/Login" 2>/dev/null || true)
+  case "$_jr_code" in
+    200|204|301|302|401|403) return 0 ;;
+  esac
+  return 1
+}
+
+# Make sure Jackett answers before the installer asks for indexers.  When it
+# does not, show what Docker knows about the container, try to start it again
+# and, if it still fails, print the recent logs instead of a dead-end message.
+jackett_ensure_running() {
+  _jr_root=${1:-${ROOT:-$DEFAULT_ROOT}}
+  _jr_port=${JACKETT_PORT:-9117}
+  if [ -f "$_jr_root/.env" ]; then
+    _jr_env_port=$(env_get "$_jr_root/.env" JACKETT_PORT 2>/dev/null || true)
+    [ -n "$_jr_env_port" ] && _jr_port=$_jr_env_port
+  fi
+
+  if jackett_responds "$_jr_port"; then
+    return 0
+  fi
+
+  lprintf '\n  Jackett не отвечает — проверяю контейнер и пробую запустить его снова.\n' \
+    '\n  Jackett is not responding - checking the container and trying to start it again.\n'
+
+  _jr_cid=""
+  if command -v docker >/dev/null 2>&1; then
+    _jr_cid=$(docker ps -aq --filter "name=jackett" 2>/dev/null | head -n 1)
+    if [ -n "$_jr_cid" ]; then
+      docker ps -a --filter "id=$_jr_cid" \
+        --format '  Контейнер: {{.Names}}  {{.Status}}  {{.Image}}' 2>/dev/null || true
+    else
+      lprintf '  Контейнер jackett ещё не создан.\n' '  The jackett container does not exist yet.\n'
+    fi
+  fi
+
+  [ -n "$COMPOSE" ] || compose_set || true
+  if [ -n "$COMPOSE" ]; then
+    lprintf '  Запускаю: %s up -d jackett\n' '  Running: %s up -d jackett\n' "$COMPOSE"
+    ( cd "$_jr_root" && $COMPOSE up -d jackett ) >/dev/null 2>&1 || true
+    _jr_i=0
+    while [ "$_jr_i" -lt 180 ]; do
+      if jackett_responds "$_jr_port"; then
+        ok_line "Jackett запустился" "Jackett is running"
+        return 0
+      fi
+      _jr_i=$((_jr_i + 1))
+      wait_dot
+      sleep 1
+    done
+    wait_dot_end
+  fi
+
+  warn2 "Jackett так и не ответил на 127.0.0.1:$_jr_port" \
+    "Jackett still does not respond on 127.0.0.1:$_jr_port"
+  if command -v docker >/dev/null 2>&1; then
+    printf '\n  %sСостояние контейнеров:%s\n' "$C_DIM" "$C_RESET"
+    docker ps -a --filter "name=jackett" \
+      --format '    {{.Names}}  {{.Status}}  {{.Image}}' 2>/dev/null || true
+    if [ -n "$_jr_cid" ]; then
+      printf '\n  %sПоследние строки журнала Jackett:%s\n' "$C_DIM" "$C_RESET"
+      docker logs --tail 40 "$_jr_cid" 2>&1 | sed 's/^/    /' || true
+    fi
+  fi
+  lprintf '\n  Что можно сделать:\n' '\n  What you can try:\n'
+  lprintf '    1. Посмотрите журнал выше: чаще всего это занятый порт или права на %s/jackett.\n' \
+    '    1. Read the log above: usually it is a busy port or permissions on %s/jackett.\n' "$_jr_root"
+  lprintf '    2. Запустите стек вручную: cd %s && %s up -d\n' \
+    '    2. Start the stack manually: cd %s && %s up -d\n' "$_jr_root" "${COMPOSE:-docker compose}"
+  lprintf '    3. Затем повторите: пункт 4 главного меню.\n' \
+    '    3. Then retry: menu option 4.\n'
+  printf '\n'
+  return 1
+}
+
 # --------------------------------------------------------------------------
 # Indexers
 # --------------------------------------------------------------------------
@@ -1343,6 +1479,7 @@ EOF
 browse_indexers_now() {
   _tool="$ROOT/scripts/indexer_tool.py"
   [ -f "$_tool" ] || return 1
+  jackett_ensure_running "$ROOT" || return 1
   if [ -n "$TTY" ]; then
     # The installer may itself run from a pipe (curl | sh); the picker needs
     # a real terminal for its numbered prompt.
@@ -1522,12 +1659,9 @@ indexer_add_menu() {
   fi
   _port=$(env_get "$_root/.env" JACKETT_PORT 2>/dev/null || true)
   [ -n "$_port" ] || _port="$JACKETT_PORT"
-  if command -v curl >/dev/null 2>&1; then
-    if ! curl -fsSL --max-time 8 "http://127.0.0.1:$_port/UI/Login" >/dev/null 2>&1; then
-      warn2 "Jackett не отвечает на 127.0.0.1:$_port. Запустите стек и повторите." \
-        "Jackett is not responding on 127.0.0.1:$_port. Start the stack and try again."
-      return 0
-    fi
+  JACKETT_PORT=$_port
+  if ! jackett_ensure_running "$_root"; then
+    return 0
   fi
   printf '\n  %s%s%s\n' "$C_DIM" \
     "$(pick 'Выберите индекс из каталога Jackett: номер, поиск или q.' 'Pick an indexer from the Jackett catalogue: number, search or q.')" "$C_RESET"
@@ -2423,6 +2557,11 @@ fresh_install() {
   install_lampa_nginx
   cp "$SRC/modification.js" "$ROOT/lampa/html/plugins/modification.js"
   cp "$SRC/docker-compose.example.yml" "$ROOT/docker-compose.yml"
+  if [ -f "$ROOT/docker-compose.override.yml" ] && \
+     grep -qF "$LAMPA_OVERRIDE_MARKER" "$ROOT/docker-compose.override.yml"; then
+    rm -f "$ROOT/docker-compose.override.yml"
+    log2 "Возвращаю Lampa: удалён старый запрет запуска" "Restoring Lampa: removed the old removal override"
+  fi
   cp "$SRC/torrserver-gst/Dockerfile" "$ROOT/torrserver-gst/Dockerfile"
   cp "$SRC/torrserver-gst/docker-entrypoint.sh" "$ROOT/torrserver-gst/docker-entrypoint.sh"
   install_torrserver_binary
@@ -2438,9 +2577,14 @@ fresh_install() {
   wait_for_file "$ROOT/jackett/config/Jackett/ServerConfig.json" "Jackett" 120 || true
   write_jackett_config || warn2 "Не удалось записать конфигурацию Jackett; настройте прокси вручную" "Could not write the Jackett configuration; configure the proxy manually"
   compose_restart jackett
-  wait_for_http "http://127.0.0.1:$JACKETT_PORT/" "Jackett" 120 || true
-
-  select_indexers ""
+  if jackett_ensure_running; then
+    select_indexers ""
+  else
+    warn2 "Индексы можно добавить позже: пункт 4 главного меню." \
+      "You can add indexers later: menu option 4."
+    INDEXER_ALLOWLIST=""
+    INDEXER_PRIORITY=""
+  fi
 
   if [ "$GATEWAY_ENABLED" = "1" ] && [ "$GATEWAY_MODE" = "selected" ] && [ -z "$GATEWAY_INDEXERS" ]; then
     if confirm2 "Выбрать, какие из индексов идут через gateway?" "Choose which of the indexers use the gateway?"; then
@@ -2849,7 +2993,8 @@ main() {
     menu_opt 2 "Настроить уже установленный экземпляр (полная / advanced)" "Configure an existing instance (full / advanced)"
     menu_opt 3 "Изменить только настройки (PIN, пути, порты, gateway, индексы)" "Change settings only (PIN, paths, ports, gateway, indexers)"
     menu_opt 4 "Добавить индекс из каталога Jackett" "Add an indexer from the Jackett catalogue"
-    menu_opt 5 "Выход" "Exit"
+    menu_opt 5 "Удалить Lampa (веб-интерфейс)" "Remove Lampa (web UI)"
+    menu_opt 6 "Выход" "Exit"
     printf '\n'
     ask2 "Выберите пункт [1]: " "Choose an option [1]: " "1"
     case "$ANSWER" in
@@ -2857,7 +3002,8 @@ main() {
       2) MODE="existing" ;;
       3) MODE="settings" ;;
       4) indexer_add_menu; exit 0 ;;
-      5|q|Q) exit 0 ;;
+      5) uninstall_lampa; exit 0 ;;
+      6|q|Q) exit 0 ;;
       *) die2 "Неизвестный пункт: $ANSWER" "Unknown option: $ANSWER" ;;
     esac
   fi
