@@ -943,7 +943,8 @@ stack_toggle() {
 
 stack_show_menu() {
   printf '\n  %sЧто удалить? Введите номер, чтобы переключить галочку.%s\n' "$C_BOLD" "$C_RESET"
-  printf '    [%s]  1) Контейнеры и сеть Docker\n' "$(stack_chk "$STACK_DEL_CONTAINERS")"
+  printf '    [%s]  1) Контейнеры и сеть этого стека (не все Docker)\n' "$(stack_chk "$STACK_DEL_CONTAINERS")"
+  printf '         %s\n' "Только сервисы media: lampa, jackett, qbittorrent, torrserver, flaresolverr, jellyfin, gateway-proxy."
   printf '    [%s]  2) Файлы приложения (api, scripts, torrserver, torrserver-gst, compose)\n' "$(stack_chk "$STACK_DEL_APP")"
   printf '    [%s]  3) Lampa и её файлы\n' "$(stack_chk "$STACK_DEL_LAMPA")"
   printf '    [%s]  4) Секреты и .env\n' "$(stack_chk "$STACK_DEL_SECRETS")"
@@ -1026,19 +1027,24 @@ stack_apply() {
   fi
 
   if [ "$STACK_DEL_CONTAINERS" = "1" ]; then
+    _project=$(sed -n 's/^name:[[:space:]]*//p' "$_sr/docker-compose.yml" 2>/dev/null | head -n 1 | tr -d "\"'")
+    [ -n "$_project" ] || _project=$(basename "$_sr" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')
     [ -n "$COMPOSE" ] || compose_set || true
     if [ -n "$COMPOSE" ] && [ -f "$_sr/docker-compose.yml" ]; then
       spin "$(pick 'Останавливаю и удаляю контейнеры...' 'Stopping and removing containers...')" \
         sh -c 'cd "$1" && shift && exec "$@"' sh "$_sr" \
-        $COMPOSE --profile jellyfin --profile gateway down --remove-orphans || true
+        $COMPOSE --profile "*" down --remove-orphans || true
     fi
     if command -v docker >/dev/null 2>&1; then
-      for _c in lampa jackett qbittorrent torrserver flaresolverr jellyfin gateway-proxy; do
-        docker rm -f "$_c" >/dev/null 2>&1 || true
+      # Remove only containers that belong to this Compose project.  Other
+      # stacks and manually started containers are left alone.
+      _ids=$(docker ps -aq --filter "label=com.docker.compose.project=$_project" 2>/dev/null || true)
+      for _cid in $_ids; do
+        docker rm -f "$_cid" >/dev/null 2>&1 || true
       done
-      docker network rm media_media-network >/dev/null 2>&1 || true
+      docker network rm "${_project}_media-network" >/dev/null 2>&1 || true
     fi
-    ok_line "Контейнеры и сеть удалены" "Containers and the network were removed"
+    ok_line "Контейнеры и сеть этого стека удалены" "This stack's containers and network were removed"
   fi
 
   if [ "$STACK_DEL_IMAGES" = "1" ] && command -v docker >/dev/null 2>&1; then

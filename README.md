@@ -369,12 +369,13 @@ The installer offers six modes:
    kept unless you confirm their deletion; a fresh install into the same root
    brings Lampa back.
 6. **Remove the stack** — shows a checklist and deletes only what you tick:
-   containers and the Docker network, application files, Lampa, secrets and
-   `.env`, the media-api systemd unit, Jackett/qBittorrent/Jellyfin settings,
-   the media library, unfinished downloads, Docker images, and empty
-   directories.  Containers, application files, Lampa, secrets and the systemd
-   unit are ticked by default; the media library, downloads and tracker/client
-   settings are not.  Deleting the media library additionally requires typing
+   this stack's containers and Docker network (other containers on the server
+   are not touched), application files, Lampa, secrets and `.env`, the
+   media-api systemd units, Jackett/qBittorrent/Jellyfin settings, the media
+   library, unfinished downloads, Docker images, and empty directories.
+   Containers, application files, Lampa, secrets and the systemd units are
+   ticked by default; the media library, downloads and tracker/client settings
+   are not.  Deleting the media library additionally requires typing
    `DELETE`.
 
 The questionnaire asks for:
