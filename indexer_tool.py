@@ -641,6 +641,7 @@ class _CaptchaServer:
                     "input{font-size:1.5rem;padding:.5rem;width:9rem;letter-spacing:.2em}"
                     "button{font-size:1.2rem;padding:.5rem 1rem}</style>"
                     "<h2>Введите код с картинки</h2>"
+                    "<p style='color:#666'>Enter the code from the picture.</p>"
                     "<p><img src='/captcha' alt='captcha'></p>"
                     "<form method=post><input name=code autofocus "
                     "autocomplete=off inputmode=text> "
@@ -810,6 +811,8 @@ def _captcha_prompt(client, items):
                     if line:
                         code = line
                         break
+                    print("  Ввод отменён. Капчу можно пройти позже.")
+                    break
             else:
                 server.event.wait(0.5)
         server.stop()
