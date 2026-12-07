@@ -124,6 +124,11 @@ to their respective rights holders and are shown for illustration only.*
   episode names and stills come from TMDB, and the matching local file is
   merged into each episode. Local playback is a source, not a second watch
   button; on a local-only card Watch starts the single local source.
+* One title is one card everywhere. When a local file has a TMDB identity,
+  the library, search, history and “Continue watching” all use that same TMDB
+  card, and the file is only a **Local** source. Older local-only history
+  entries are folded into the canonical card on startup, so the same film or
+  series never appears twice.
 * Browse folders recursively, play a video directly, or run actions on a
   folder/file with a long press (or right click).
 * Create, rename, move and delete folders and files, including cross-type
@@ -281,7 +286,7 @@ to their respective rights holders and are shown for illustration only.*
 ├── setup.js                      # Lampa defaults (edit placeholders)
 ├── prepare-lampa.py              # generates setup.js from env/Jackett config
 ├── warm_indexer.py               # keeps a Jackett indexer's clearance warm
-├── indexer_tool.py               # adds indexers by name from Jackett's catalogue
+├── indexer_tool.py               # picks indexers from Jackett's catalogue
 ├── health.sh                     # end-to-end health check
 ├── docker-compose.example.yml    # Docker stack example
 ├── compose.env.example           # variables for docker compose
@@ -348,9 +353,11 @@ The installer offers four modes:
    the changes without reinstalling files or rebuilding images.  Use it to
    change the PIN, PIN policy or session lifetime, media paths, ports, the
    gateway or the indexer list.
-4. **Add an indexer by name** — asks for part of a name and configures it from
-   Jackett's live catalogue.  The same action is in the Advanced menu
-   (step 10); select the new indexer afterwards (menu option 3).
+4. **Add an indexer from the Jackett catalogue** — shows the live catalogue in
+   pages: pick an indexer by number or search for part of its name, enter the
+   login/password/key if needed, then add another one right away.  The same
+   action is in the Advanced menu (step 10); select the new indexer afterwards
+   (menu option 3).
 
 The questionnaire asks for:
 
@@ -599,22 +606,25 @@ Expected: `"ok": true`, `"qbt": true`, a non-zero `torznab_indexers` and your
 ### 6. Jackett
 
 1. Open `http://YOUR_LAN_IP:9117/`.
-2. Add the indexers you need. The easiest way is by name: the catalogue is
-   read from Jackett itself, so this repository stores no tracker list.
+2. Add the indexers you need. The easiest way is from Jackett's own catalogue,
+   so this repository stores no tracker list.
 
    ```bash
+   sudo python3 /opt/media/scripts/indexer_tool.py browse
    sudo python3 /opt/media/scripts/indexer_tool.py list --search PART_OF_NAME
    sudo python3 /opt/media/scripts/indexer_tool.py add
    sudo python3 /opt/media/scripts/indexer_tool.py test PART_OF_NAME
    ```
 
-   `add` finds the indexer, shows its form and asks only for the login, password
-   or key that is actually required.  Public indexers need no answers at all.
-   The catalogue is Jackett's own set of Cardigann parser definitions (read
-   from `/api/v2.0/indexers`), so no tracker list is hardcoded here.  After a
+   `browse` (and `add` with no name) shows the whole catalogue in pages: enter
+   an indexer number or part of its name to search, then the login, password
+   or key if it is actually required.  After configuring one indexer you can
+   pick the next immediately.  Public indexers need no answers at all.  The
+   catalogue is Jackett's own set of Cardigann parser definitions (read from
+   `/api/v2.0/indexers`), so no tracker list is hardcoded here.  After a
    successful add, the installer also appends the indexer to media-api's
-   allowlist and restarts media-api, so it appears in search immediately.
-   If Jackett has an admin password, it is asked once; automation can pass it
+   allowlist and restarts media-api, so it appears in search immediately.  If
+   Jackett has an admin password, it is asked once; automation can pass it
    through `JACKETT_ADMIN_PASSWORD`.  Indexers with a captcha must be added in
    Jackett's web UI.  The script never writes passwords or keys anywhere; they
    go only into Jackett's own configuration.

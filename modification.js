@@ -4293,6 +4293,16 @@
 
   function localPrepareAndPlay(kind, rel, meta, token) {
     meta = meta || {};
+    // The player writes its own history entry.  Use the canonical card when
+    // the title is known, so local playback and the online card share one
+    // history row instead of adding a second "local-" card.
+    var canonical = localCanonicalCard(meta.card);
+    if (canonical && canonical !== meta.card) {
+      meta.card = canonical;
+      if (meta.timeline !== undefined) {
+        meta.timeline = localTimeline(canonical, meta.season, meta.episode, rel);
+      }
+    }
     // Local playback is never a torrent.  Drop any torrent left over from a
     // previously opened online card so the player cannot offer a stale
     // "download this release" action for a local file.
@@ -5435,6 +5445,8 @@
         imdbid: imdbid,
         season: item.season || 0,
         episode: item.episode || 0,
+        number_of_seasons: Number(item.number_of_seasons) || 0,
+        number_of_episodes: Number(item.number_of_episodes) || Number(item.videos) || 0,
         videos: item.videos || 0,
         size: item.size || 0,
         parent: item.parent || '',
@@ -5640,6 +5652,192 @@
     if (changed) localHistoryStoreSave();
   }
 
+  // A canonical card is the normal TMDB/CUB card: a numeric id and no local
+  // source marker.  Everything else is a local-only card.
+  function localHistoryIsCanonical(card) {
+    if (!card) return false;
+    var id = String(card.id || '');
+    var source = String(card.source || '');
+    if (source === LOCAL_FULL_SOURCE || id.indexOf('local-') === 0) return false;
+    return /^\d+$/.test(id);
+  }
+
+  function localHistoryTitleKey(kind, title, year) {
+    var name = libraryTmdbNormalize(title || '');
+    if (!name) return '';
+    var value = String(year || '').replace(/\D/g, '').slice(0, 4);
+    return (kind === 'series' ? 'series' : 'movies') + '|' + name + '|' + value;
+  }
+
+  function localHistoryLooseKey(kind, title) {
+    var name = libraryTmdbNormalize(title || '');
+    return name ? (kind === 'series' ? 'series' : 'movies') + '|' + name : '';
+  }
+
+  // Find the canonical history card that represents the same title.  The
+  // exact key uses the year; the loose key is accepted only when it is unique,
+  // so a remake or a same-name film is not merged by accident.
+  function localHistoryFindCanonicalTwin(entry, cards) {
+    var tmdbid = String(entry.tmdbid || '').replace(/\D/g, '');
+    if (tmdbid) {
+      for (var n = 0; n < cards.length; n++) {
+        if (String(cards[n].id || '') === tmdbid) return cards[n];
+      }
+    }
+    var key = localHistoryTitleKey(entry.kind, entry.title, entry.year);
+    var loose = localHistoryLooseKey(entry.kind, entry.title);
+    var exact = null;
+    var looseMatches = [];
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      if (!localHistoryIsCanonical(card)) continue;
+      if (key && localHistoryTitleKey(
+        entry.kind,
+        card.title || card.name,
+        libraryTmdbItemYear(card)
+      ) === key) {
+        exact = card;
+        break;
+      }
+      if (loose && localHistoryLooseKey(
+        entry.kind,
+        card.title || card.name
+      ) === loose) {
+        looseMatches.push(card);
+      }
+    }
+    if (exact) return exact;
+    return looseMatches.length === 1 ? looseMatches[0] : null;
+  }
+
+  // Remove a local-only history card and replace it with the canonical card.
+  // The local payload stays in our own map, so "continue" still knows which
+  // file and episode to resume.
+  function localHistoryMergeCard(localCard, canonicalCard, entry) {
+    if (!canonicalCard) return false;
+    var oldId = String(localCard && localCard.id || '');
+    var newId = String(canonicalCard.id || '');
+    if (!newId) return false;
+    entry = localHistoryCompact(entry);
+    if (oldId && oldId !== newId) {
+      delete localHistoryCards[oldId];
+      if (window.Lampa && Lampa.Favorite && Lampa.Favorite.remove) {
+        try { Lampa.Favorite.remove('history', { id: oldId }); } catch (e) {}
+      }
+    }
+    if (entry.rel || entry.play_rel) {
+      localHistoryCards[newId] = entry;
+      localHistoryStoreSave();
+      if (entry.kind === 'series') {
+        localResumeRemember(entry.kind, newId, entry);
+      }
+    }
+    if (window.Lampa && Lampa.Favorite && Lampa.Favorite.add) {
+      try { Lampa.Favorite.add('history', canonicalCard, 100); } catch (e) {}
+    }
+    return true;
+  }
+
+  // One-time cleanup of history entries created before local playback started
+  // using the canonical card.  Without it an old "local-..." card and the new
+  // TMDB card both appear in "Продолжить просмотр".
+  var localHistoryCleanupDone = false;
+
+  function localHistoryCleanup() {
+    if (localHistoryCleanupDone) return;
+    if (!window.Lampa || !Lampa.Favorite || !Lampa.Favorite.get) return;
+    localHistoryStoreLoad();
+    var cards = [];
+    try {
+      cards = Lampa.Favorite.get({ type: 'history' }) || [];
+    } catch (e) {
+      return;
+    }
+    if (!cards.length) return;
+    localHistoryCleanupDone = true;
+    var canonical = [];
+    for (var i = 0; i < cards.length; i++) {
+      if (localHistoryIsCanonical(cards[i])) canonical.push(cards[i]);
+    }
+    var pending = [];
+    cards.forEach(function (card) {
+      if (localHistoryIsCanonical(card)) return;
+      var id = String(card.id || '');
+      var local = card._local || localHistoryCards[id] || null;
+      if (!local && id.indexOf('local-') !== 0 &&
+          String(card.source || '') !== LOCAL_FULL_SOURCE) {
+        return;
+      }
+      var entry = localHistoryCompact(local || {
+        kind: (card.media_type === 'tv' || card.name) ? 'series' : 'movies',
+        rel: '',
+        play_rel: '',
+        title: card.title || card.name || '',
+        year: libraryTmdbItemYear(card),
+        tmdbid: /^\d+$/.test(id) ? id : ''
+      });
+      var twin = localHistoryFindCanonicalTwin(entry, canonical);
+      if (twin) {
+        localHistoryMergeCard(card, twin, entry);
+        return;
+      }
+      pending.push({ card: card, entry: entry });
+    });
+
+    // Resolve the rest by title in the background.  Only a few requests are
+    // made, and each answer is cached by the poster resolver.
+    pending = pending.slice(0, 8);
+    var index = 0;
+    function next() {
+      if (index >= pending.length) return;
+      var item = pending[index++];
+      libraryTmdbResolve(item.entry, function (method, id) {
+        if (id) {
+          var canonicalCard = libraryCanonicalCard(item.entry.kind, {
+            tmdbid: id,
+            title: item.entry.title,
+            original_title: item.entry.original_title,
+            year: item.entry.year,
+            overview: item.entry.overview
+          }, item.entry);
+          if (canonicalCard) {
+            localHistoryMergeCard(item.card, canonicalCard, item.entry);
+          }
+        }
+        setTimeout(next, 150);
+      });
+    }
+    next();
+  }
+
+  // Return the canonical version of a card used for local playback.  The
+  // player itself writes history, so handing it a canonical card prevents a
+  // parallel "local-" entry from being created in the first place.
+  function localCanonicalCard(card) {
+    if (!card) return null;
+    if (localHistoryIsCanonical(card)) return card;
+    var local = card._local || localHistoryCards[String(card.id || '')] || null;
+    if (!local) return null;
+    var tmdbid = String(local.tmdbid || '').replace(/\D/g, '');
+    if (!tmdbid) {
+      try {
+        libraryPosterStoreLoad();
+        var cached = libraryPosterCache[libraryPosterKey(local.kind, local)];
+        if (cached && cached.id) tmdbid = String(cached.id).replace(/\D/g, '');
+      } catch (e) {}
+    }
+    if (!tmdbid) return null;
+    var canonical = libraryCanonicalCard(local.kind, {
+      tmdbid: tmdbid,
+      title: local.title || card.title || card.name || '',
+      original_title: local.original_title || card.original_title || '',
+      year: local.year || '',
+      overview: local.overview || ''
+    }, local);
+    if (canonical) canonical._local = local;
+    return canonical;
+  }
+
   function localHistoryStoreSave() {
     try {
       localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(localHistoryCards));
@@ -5665,6 +5863,8 @@
       overview: local.overview || '',
       season: kind === 'series' ? (Number(local.season) || 0) : 0,
       episode: kind === 'series' ? (Number(local.episode) || 0) : 0,
+      number_of_seasons: Number(local.number_of_seasons) || 0,
+      number_of_episodes: Number(local.number_of_episodes) || 0,
       videos: Number(local.videos) || 0,
       size: Number(local.size) || 0,
       parent: local.parent || '',
@@ -5773,7 +5973,7 @@
       // A previous build may have stored the same file under a "local-" id.
       // Drop that stale duplicate now that we know the canonical card.
       Object.keys(localHistoryCards).forEach(function (id) {
-        if (id.indexOf('local-') !== 0) return;
+        if (id === String(card.id)) return;
         var old = localHistoryCards[id];
         if (!old) return;
         if (!old.rel && !old.play_rel) return;
@@ -5877,6 +6077,10 @@
     Lampa.Player.listener.__mediaLocalHistory = true;
     Lampa.Player.listener.follow('start', rememberLocalHistoryFromPlay);
     localHistoryStoreLoad();
+    // Lampa loads account bookmarks asynchronously.  Run the cleanup after
+    // the first paint and again later, when a slow sync has filled history.
+    setTimeout(localHistoryCleanup, 4000);
+    setTimeout(localHistoryCleanup, 15000);
   }
 
   function libraryLocalData(card) {

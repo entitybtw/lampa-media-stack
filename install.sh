@@ -1302,7 +1302,7 @@ select_indexers() {
   if [ -z "$_list" ]; then
     lprintf '\n  В Jackett пока нет добавленных индексов.\n' '\n  No indexers have been added to Jackett yet.\n'
     lprintf '  Откройте http://%s:%s/ , добавьте нужные индексы и вернитесь сюда.\n' '  Open http://%s:%s/ , add the indexers you need and come back here.\n' "$LAN_IP" "$JACKETT_PORT"
-    lprintf '  Или добавьте индекс по названию: пункт 4 главного меню.\n' '  Or add an indexer by name: menu option 4.\n'
+    lprintf '  Или добавьте индекс из каталога Jackett: пункт 4 главного меню.\n' '  Or add an indexer from the Jackett catalogue: menu option 4.\n'
     ask2 "  Нажмите Enter, чтобы проверить снова, или введите ID через запятую: " "  Press Enter to check again, or enter comma-separated IDs: " ""
     _manual=$ANSWER
     if [ -n "$_manual" ]; then
@@ -1456,7 +1456,7 @@ indexer_add_menu() {
     fi
   fi
   printf '\n  %s%s%s\n' "$C_DIM" \
-    "$(pick 'Введите часть названия индекса; каталог берётся у Jackett.' 'Type part of an indexer name; the catalogue comes from Jackett.')" "$C_RESET"
+    "$(pick 'Выберите индекс из каталога Jackett: номер, поиск или q.' 'Pick an indexer from the Jackett catalogue: number, search or q.')" "$C_RESET"
   _result="${WORKDIR:-${TMPDIR:-/tmp}}/indexer-result.json"
   rm -f "$_result"
   MEDIA_ROOT="$_root" python3 "$_tool" --url "http://127.0.0.1:$_port" \
@@ -2237,7 +2237,7 @@ existing_advanced_menu() {
     menu_opt 7 "Мета-поиск" "Meta-search"
     menu_opt 8 "Gateway/прокси" "Gateway/proxy"
     menu_opt 9 "Индексы Jackett" "Jackett indexers"
-    menu_opt 10 "Добавить индекс по названию" "Add an indexer by name"
+    menu_opt 10 "Добавить индекс из каталога Jackett" "Add an indexer from the Jackett catalogue"
     menu_opt 0 "Готово, применить" "Done, apply"
     printf '\n'
     ask2 "  Шаг [0]: " "  Step [0]: " "0"
@@ -2666,7 +2666,7 @@ print_summary() {
     kv2 "Индексы:" "Indexers:" "$INDEXER_ALLOWLIST"
   fi
   printf '  %s%s%s\n' "$C_DIM" \
-    "$(pick "Добавить индекс по названию: sudo python3 $ROOT/scripts/indexer_tool.py add" "Add an indexer by name: sudo python3 $ROOT/scripts/indexer_tool.py add")" "$C_RESET"
+    "$(pick "Добавить индекс из каталога: sudo python3 $ROOT/scripts/indexer_tool.py browse" "Add an indexer from the catalogue: sudo python3 $ROOT/scripts/indexer_tool.py browse")" "$C_RESET"
 
   printf '\n  %s%s%s\n' "$C_DIM" \
     "$(pick "Секреты: $ROOT/secrets/secrets.json и /etc/default/media-api" "Secrets: $ROOT/secrets/secrets.json and /etc/default/media-api")" "$C_RESET"
@@ -2781,7 +2781,7 @@ main() {
     menu_opt 1 "Установить с нуля" "Fresh install"
     menu_opt 2 "Настроить уже установленный экземпляр (полная / advanced)" "Configure an existing instance (full / advanced)"
     menu_opt 3 "Изменить только настройки (PIN, пути, порты, gateway, индексы)" "Change settings only (PIN, paths, ports, gateway, indexers)"
-    menu_opt 4 "Добавить индекс по названию" "Add an indexer by name"
+    menu_opt 4 "Добавить индекс из каталога Jackett" "Add an indexer from the Jackett catalogue"
     menu_opt 5 "Выход" "Exit"
     printf '\n'
     ask2 "Выберите пункт [1]: " "Choose an option [1]: " "1"

@@ -39,6 +39,7 @@ TIMEOUT = float(os.environ.get("INDEXER_TOOL_TIMEOUT", "150"))
 USER_AGENT = "lampa-media-stack-indexer-tool/1.0"
 
 PASSWORD_PLACEHOLDER = "|||%%PREVJACKPASSWD%%|||"
+CATALOGUE_PAGE_SIZE = 25
 SECRET_ID_RE = re.compile(
     r"(pass(word|wd|phrase)?|"
     r"api[_-]?key|apikey|rss[_-]?key|passkey|token|secret|cookie|"
@@ -345,6 +346,162 @@ def _choose(entries, auto):
     if number < 1 or number > len(shown):
         raise ToolError("Нет такого номера")
     return shown[number - 1]
+
+
+def _confirm(question):
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input(question + " (y/N): ").strip().lower()
+    except EOFError:
+        return False
+    return answer in ("y", "yes", "д", "да")
+
+
+def _entry_line(entry):
+    indexer_id = str(_field(entry, "id") or "")
+    name = str(_field(entry, "name") or indexer_id)
+    kind = str(_field(entry, "type") or "")
+    mark = "настроен" if _field(entry, "configured") else ""
+    return "%-30s %-48s %-12s %s" % (
+        indexer_id[:30], name[:48], kind[:12], mark,
+    )
+
+
+def _catalogue_sort(entries):
+    return sorted(
+        entries,
+        key=lambda entry: str(
+            _field(entry, "name") or _field(entry, "id") or ""
+        ).lower(),
+    )
+
+
+def _filter_catalogue(entries, query):
+    wanted = _normalize(query)
+    if not wanted:
+        return entries
+    result = []
+    for entry in entries:
+        haystack = " ".join(
+            str(_field(entry, name) or "")
+            for name in ("id", "name", "description", "type")
+        )
+        if wanted in _normalize(haystack):
+            result.append(entry)
+    return result
+
+
+def _choose_from_catalogue(client, entries):
+    entries = _catalogue_sort(entries)
+    page = 0
+    query = ""
+    while True:
+        view = _filter_catalogue(entries, query)
+        pages = max(
+            1, (len(view) + CATALOGUE_PAGE_SIZE - 1) // CATALOGUE_PAGE_SIZE
+        )
+        if page >= pages:
+            page = pages - 1
+        start = page * CATALOGUE_PAGE_SIZE
+        shown = view[start:start + CATALOGUE_PAGE_SIZE]
+        heading = "Каталог Jackett"
+        if query:
+            heading += " по запросу «%s»" % query
+        print(
+            "\n%s — всего %d, страница %d/%d"
+            % (heading, len(view), page + 1, pages)
+        )
+        if not view:
+            print("  ничего не найдено")
+        for offset, entry in enumerate(shown, 1):
+            print("  %3d) %s" % (start + offset, _entry_line(entry)))
+        if pages > 1:
+            print("  n — следующая, p — предыдущая страница")
+        print("  Введите номер, часть названия для поиска или q для выхода.")
+        try:
+            answer = input("  Выбор: ").strip()
+        except EOFError:
+            raise KeyboardInterrupt
+        if not answer:
+            continue
+        low = answer.lower()
+        if low in ("q", "quit", "exit", "отмена"):
+            raise KeyboardInterrupt
+        if low in ("n", "next", "д", "дальше"):
+            if page + 1 < pages:
+                page += 1
+            else:
+                print("  Это последняя страница.")
+            continue
+        if low in ("p", "prev", "previous", "ш", "назад"):
+            if page > 0:
+                page -= 1
+            else:
+                print("  Это первая страница.")
+            continue
+        if answer.isdigit():
+            number = int(answer)
+            # The list prints global numbers (page offset + position), but a
+            # small number is also accepted as the position on the current
+            # page, so "1" always means the first entry the user can see.
+            if 1 <= number <= len(shown):
+                return shown[number - 1]
+            if start + 1 <= number <= start + len(shown):
+                return shown[number - start - 1]
+            if 1 <= number <= len(view):
+                print(
+                    "  Этот номер на странице %d."
+                    % ((number - 1) // CATALOGUE_PAGE_SIZE + 1)
+                )
+                continue
+            print("  Нет такого номера.")
+            continue
+        query = answer
+        page = 0
+
+
+def command_browse(client, args):
+    """Pick one or more indexers from Jackett's full live catalogue."""
+    entries = client.catalogue()
+    if not entries:
+        raise ToolError(
+            "Jackett не вернул ни одного индекса. Обновите Jackett и повторите."
+        )
+    if not sys.stdin.isatty():
+        raise ToolError(
+            "Для выбора из списка нужен интерактивный терминал. "
+            "Передайте название: indexer_tool.py add <часть названия>"
+        )
+    code = 0
+    while True:
+        entry = _choose_from_catalogue(client, entries)
+        indexer_id = str(_field(entry, "id") or "")
+        name = str(_field(entry, "name") or indexer_id)
+        print("\n%s (%s)" % (name, indexer_id))
+        description = _short(_field(entry, "description"), 300)
+        if description:
+            print(description)
+        configured = bool(_field(entry, "configured"))
+        if configured and not args.force:
+            if _confirm("Индекс уже настроен. Изменить настройки?"):
+                code = configure(
+                    client, entry, force=True, overrides=args.set or [],
+                )
+            else:
+                code = 0
+        else:
+            code = configure(
+                client, entry, force=args.force, overrides=args.set or [],
+            )
+        _write_result(args.result, indexer_id, name, code)
+        if not _confirm("Добавить ещё один индекс?"):
+            return code
+        # Refresh statuses so the next pick shows what is already configured.
+        try:
+            entries = client.catalogue()
+        except ToolError:
+            pass
 
 
 def _item_id(item):
@@ -681,6 +838,9 @@ def _write_result(path, indexer_id, name, status):
 
 
 def command_add(client, args, auto=False):
+    if not args.name and not auto:
+        # No name: show the whole catalogue and let the user pick by number.
+        return command_browse(client, args)
     entries = client.find(args.name or "")
     if not entries and args.name:
         raise ToolError(
@@ -738,9 +898,18 @@ def build_parser():
     listing.add_argument("--limit", type=int, default=60, help="сколько строк показать")
 
     add = sub.add_parser("add", help="настроить индекс по названию")
-    add.add_argument("name", nargs="?", default="", help="часть названия; пусто = спросить")
+    add.add_argument("name", nargs="?", default="", help="часть названия; пусто = выбрать из каталога")
     add.add_argument("--force", action="store_true", help="перезаписать уже настроенный индекс")
     add.add_argument(
+        "--set", action="append", default=[], metavar="ID=VALUE",
+        help="задать поле без вопроса (можно несколько раз)",
+    )
+
+    browse = sub.add_parser(
+        "browse", help="выбрать один или несколько индексов из каталога Jackett"
+    )
+    browse.add_argument("--force", action="store_true", help="перезаписать уже настроенный индекс")
+    browse.add_argument(
         "--set", action="append", default=[], metavar="ID=VALUE",
         help="задать поле без вопроса (можно несколько раз)",
     )
@@ -764,14 +933,9 @@ def main(argv=None):
             command_list(client, args)
             return 0
         if args.command == "add":
-            if args.name:
-                return command_add(client, args, args.yes)
-            name = input("Название индекса (часть названия): ").strip()
-            if not name:
-                print("Пустое название.")
-                return 2
-            args.name = name
             return command_add(client, args, args.yes)
+        if args.command == "browse":
+            return command_browse(client, args)
         if args.command == "test":
             if not args.name:
                 args.name = input("Название индекса (часть названия): ").strip()
