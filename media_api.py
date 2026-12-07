@@ -3147,6 +3147,7 @@ _probe_cache_loaded = False
 _warm_running = False
 _warm_lock = threading.Lock()
 _hls_jobs = {}
+_hls_stopped = set()
 _hls_lock = threading.Lock()
 
 
@@ -3790,16 +3791,28 @@ def _watch_hls_job(key, proc, directory, playlist=None):
         if code is not None:
             break
         time.sleep(0.4)
+    stopped = False
+    try:
+        stopped = proc.pid in _hls_stopped
+        _hls_stopped.discard(proc.pid)
+    except Exception:
+        pass
     if vod:
         _mark_ready_segments(directory, playlist)
-        log.info("transcode: %s window finished with code %s", key, code)
+        if stopped:
+            log.info("transcode: %s window stopped", key)
+        else:
+            log.info("transcode: %s window finished with code %s", key, code)
         return
     try:
         if code == 0:
             (Path(directory) / "done").write_text("%.3f" % time.time(), encoding="utf-8")
     except OSError:
         pass
-    log.info("transcode: %s finished with code %s", key, code)
+    if stopped:
+        log.info("transcode: %s stopped", key)
+    else:
+        log.info("transcode: %s finished with code %s", key, code)
 
 
 def _hls_complete(key, text=None, produced=None):
@@ -4252,6 +4265,10 @@ def ensure_vod_segment(key, index):
         time.sleep(0.25)
     if _vod_ready(key, index):
         return _hls_dir(key) / _vod_segment_name(index)
+    log.warning(
+        "transcode: vod %s segment %d unavailable (count=%d, duration=%.3f)",
+        key, index, _vod_index_count(meta), float(meta.get("duration") or 0.0),
+    )
     return None
 
 
@@ -4307,6 +4324,11 @@ def _stop_hls_job(key):
     if not job:
         return
     proc = job.get("proc")
+    if proc:
+        try:
+            _hls_stopped.add(proc.pid)
+        except Exception:
+            pass
     if proc and proc.poll() is None:
         try:
             proc.terminate()
