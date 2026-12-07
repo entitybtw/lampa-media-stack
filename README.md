@@ -1170,6 +1170,34 @@ If the error appears only for torrents, it is TorrServer's manifest, not the
 local HLS path: check `docker logs torrserver` and whether the torrent is
 streamable.
 
+### Local playback fails at the end with `fragLoadError`
+
+A container often runs a little past its last video frame: the audio or a
+subtitle track is longer than the picture. An older playlist used the
+container length and advertised a final fragment that started at EOF; ffmpeg
+produced nothing and `/hls/segment` returned 404, so hls.js raised
+`fragLoadError` or `fragLoadTimeOut` at the end of the episode.
+
+Current versions use the video-stream duration (or the last video packet when
+the stream has no duration), fold a short final segment into the previous one,
+and wait up to 60 seconds for an on-demand VOD fragment. The player also hides
+non-fatal fragment errors while hls.js retries them. Update `media_api.py` and
+`modification.js`, restart `media-api`, and reload Lampa. The `v3` cache key
+means old playlists are not reused.
+
+If it still happens, collect:
+
+```bash
+journalctl -u media-api -n 100 --no-pager | grep -E 'transcode|unavailable'
+ffprobe -v error -show_entries format=duration \
+  -show_entries stream=index,codec_type,duration:stream_tags=DURATION \
+  -of json '/opt/media/content/series/.../S01E21.mkv'
+```
+
+The warning
+`transcode: vod <key> segment <n> unavailable (count=…, duration=…)` shows
+which fragment the server could not produce.
+
 ### Local playback does not start
 
 * Check `journalctl -u media-api` for `transcode:` messages and whether

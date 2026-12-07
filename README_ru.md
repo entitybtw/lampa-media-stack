@@ -1190,6 +1190,34 @@ journalctl -u media-api -n 50 --no-pager
 HLS: проверьте `docker logs torrserver` и доступен ли торрент для
 стриминга.
 
+### Локальное воспроизведение падает в конце с `fragLoadError`
+
+Контейнер часто длиннее последнего видеокадра: аудио- или субтитровая
+дорожка заканчивается позже картинки. Старый плейлист брал длину контейнера
+и объявлял последний фрагмент, начинающийся в самом конце файла; ffmpeg
+ничего не производил, `/hls/segment` отвечал 404, и hls.js в конце серии
+показывал `fragLoadError` или `fragLoadTimeOut`.
+
+Текущие версии считают длительность по видеодорожке (или по последнему
+видеопакету, если у дорожки нет длительности), присоединяют короткий
+последний сегмент к предыдущему и ждут VOD-фрагмент до 60 секунд. Плеер
+также скрывает нефатальные ошибки фрагментов, пока hls.js повторяет запрос.
+Обновите `media_api.py` и `modification.js`, перезапустите `media-api` и
+перезагрузите Lampa. Ключ кэша `v3` не даёт использовать старые плейлисты.
+
+Если ошибка осталась, соберите:
+
+```bash
+journalctl -u media-api -n 100 --no-pager | grep -E 'transcode|unavailable'
+ffprobe -v error -show_entries format=duration \
+  -show_entries stream=index,codec_type,duration:stream_tags=DURATION \
+  -of json '/opt/media/content/series/.../S01E21.mkv'
+```
+
+Предупреждение
+`transcode: vod <key> segment <n> unavailable (count=…, duration=…)`
+показывает, какой фрагмент сервер не смог произвести.
+
 ### Локальное воспроизведение не запускается
 
 * Посмотрите `journalctl -u media-api` на сообщения `transcode:` и проверьте,
