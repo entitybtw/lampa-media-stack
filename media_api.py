@@ -3912,9 +3912,7 @@ def _start_hls_job(path, key, meta):
     ]
 
     try:
-        (directory / "meta.json").write_text(
-            json.dumps(meta, ensure_ascii=False), encoding="utf-8"
-        )
+        _write_hls_meta(directory, meta)
     except OSError:
         pass
 
@@ -4289,9 +4287,7 @@ def ensure_hls_vod_job(path, audio_index=None, width=None):
     directory.mkdir(parents=True, exist_ok=True)
     try:
         if not (directory / "meta.json").is_file():
-            (directory / "meta.json").write_text(
-                json.dumps(meta, ensure_ascii=False), encoding="utf-8"
-            )
+            _write_hls_meta(directory, meta)
     except OSError:
         pass
     with _hls_lock:
@@ -4393,6 +4389,27 @@ def _read_hls_meta(key):
         return json.loads((_hls_dir(key) / "meta.json").read_text(encoding="utf-8"))
     except Exception:
         return {}
+
+
+def _write_hls_meta(directory, meta):
+    """Write meta.json atomically.
+
+    A segment request can arrive while a new window is being started.  Writing
+    in place truncates the file first, so a concurrent reader could parse an
+    empty document, treat the session as unknown and return 404.  os.replace
+    makes readers see either the old or the new complete document.
+    """
+    directory = Path(directory)
+    path = directory / "meta.json"
+    tmp = directory / "meta.json.tmp"
+    try:
+        tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def _hls_produced(key):
