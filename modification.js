@@ -2286,7 +2286,7 @@
   // shared dialogs (select / confirm / text input)
   // ------------------------------------------------------------------
 
-  function showSelect(title, items, onSelect, onBack) {
+  function showSelect(title, items, onSelect, onBack, onDraw) {
     if (!window.Lampa || !Lampa.Select || !Lampa.Select.show) {
       return false;
     }
@@ -2296,7 +2296,8 @@
       onSelect: function (item) {
         if (onSelect) onSelect(item);
       },
-      onBack: onBack || function () {}
+      onBack: onBack || function () {},
+      onDraw: onDraw
     });
     return true;
   }
@@ -5155,12 +5156,20 @@
             meta.push(type === 'tv' ? 'сериал' : 'фильм');
             if (year) meta.push(year);
 
+            var poster = '';
+            try {
+              if (result.poster_path && Lampa.Api && Lampa.Api.img) {
+                poster = Lampa.Api.img(result.poster_path, 'w200');
+              }
+            } catch (e) {}
+
             items.push({
               title: name + (year ? ' (' + year + ')' : ''),
               subtitle: meta.join(' · '),
               name: name,
               year: year,
               tmdb: tmdb,
+              poster: poster,
               targetType: type === 'tv' ? 'series' : 'movies'
             });
           }
@@ -5177,6 +5186,21 @@
           action: 'manual'
         });
         items.push({ title: 'Отмена', action: 'cancel' });
+
+        function drawCatalogueItem(dom, data) {
+          if (!data || !data.poster) return;
+          try {
+            var poster = $('<img alt="">').attr('src', data.poster).css({
+              width: '2.8em',
+              height: '4.2em',
+              objectFit: 'cover',
+              borderRadius: '0.25em',
+              float: 'left',
+              marginRight: '1em'
+            });
+            dom.prepend(poster);
+          } catch (e) {}
+        }
 
         showSelect(
           items.length > 3 ? 'Каталог: ' + searchQuery : 'Ничего не найдено: ' + searchQuery,
@@ -5202,7 +5226,9 @@
               '',
               token
             );
-          }
+          },
+          null,
+          drawCatalogueItem
         );
       });
     });
