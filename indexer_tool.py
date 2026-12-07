@@ -185,6 +185,23 @@ class Jackett:
             return False
         return bool(_field(data, "AdminPassword"))
 
+    def _saved_admin_password(self):
+        """Read the password the installer stored, so manual runs do not ask."""
+        path = self.media_root / "secrets" / "secrets.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        return str(data.get("jackett_admin_password") or "")
+
+    def _saved_admin_mode(self):
+        path = self.media_root / "secrets" / "secrets.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        return str(data.get("jackett_admin_password_mode") or "")
+
     def login(self):
         if self.logged_in:
             return
@@ -197,15 +214,26 @@ class Jackett:
 
         password = self.password
         if password is None:
-            # The installer exports the generated admin password, so a normal
-            # run never asks for it.  Manual runs can still type it.
+            # The installer exports the generated password and also stores it
+            # in secrets.json, so neither the installer nor a manual run needs
+            # an interactive prompt.
             password = os.environ.get("JACKETT_ADMIN_PASSWORD", "")
-            if not password and sys.stdin.isatty() and self._server_password_set():
-                password = getpass.getpass("Пароль администратора Jackett: ")
+        if not password:
+            password = self._saved_admin_password()
+        if not password and sys.stdin.isatty() and self._server_password_set():
+            print("  Jackett защищён паролем администратора.")
+            print("  Он записан в %s/secrets/credentials.txt" % self.media_root)
+            try:
+                password = getpass.getpass(
+                    "  Пароль администратора Jackett (Enter — отмена): "
+                )
+            except (EOFError, OSError):
+                password = ""
         if not password:
             raise ToolError(
-                "Jackett не пустил без пароля. Задайте JACKETT_ADMIN_PASSWORD "
-                "или введите пароль администратора Jackett."
+                "Jackett не пустил без пароля. Пароль администратора записан в "
+                "%s/secrets/credentials.txt; запустите через sudo или передайте "
+                "его в JACKETT_ADMIN_PASSWORD." % self.media_root
             )
         self.request("POST", "/UI/Dashboard", {"password": password}, form=True, allow_json=False)
         if not self._can_list():
@@ -223,6 +251,16 @@ class Jackett:
             allow_json=False,
         )
         self.password = password
+        self.logged_in = True
+
+    def clear_admin_password(self):
+        """Remove Jackett's admin password (empty value means no password)."""
+        self.login()
+        self.request(
+            "POST", "/api/v2.0/server/AdminPassword", data="",
+            allow_json=False,
+        )
+        self.password = None
         self.logged_in = True
 
     def _can_list(self):
@@ -722,21 +760,26 @@ def _web_ui_instructions(client):
     """Explain how to add a private indexer in Jackett's web UI.
 
     Private trackers ask for the account login/password (and often a captcha)
-    that the terminal cannot know.  The installer generates the Jackett admin
-    password, so the operator only needs the URL and that password.
+    that the terminal cannot know.  The installer generates or stores the
+    Jackett admin password, so the operator only needs the URL and that
+    password (or no password when it is disabled).
     """
     url = _jackett_web_url(client)
     password = os.environ.get("JACKETT_ADMIN_PASSWORD", "")
+    if not password:
+        password = client._saved_admin_password()
     lines = [
         "Это приватный трекер: Jackett попросит логин и пароль вашего аккаунта.",
         "Откройте веб-интерфейс Jackett: %s" % url,
     ]
     if password:
         lines.append("Пароль администратора Jackett: %s" % password)
+    elif client._saved_admin_mode() == "none":
+        lines.append("Пароль администратора Jackett не задан — вход без пароля.")
     else:
         lines.append(
             "Пароль администратора Jackett — в файле с паролями "
-            "(если он уже задан)."
+            "(%s/secrets/credentials.txt)." % client.media_root
         )
     lines.append(
         "Нажмите «Add indexer», найдите трекер, заполните его данные и «Save»."
@@ -1258,6 +1301,12 @@ def command_set_admin_password(client, args):
     return 0
 
 
+def command_clear_admin_password(client, args):
+    client.clear_admin_password()
+    print("Пароль администратора Jackett удалён.")
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Добавление и проверка индексов Jackett по названию (живой каталог Cardigann)."
@@ -1312,6 +1361,11 @@ def build_parser():
         help="пароль (лучше не указывать: он останется в истории команд)",
     )
 
+    sub.add_parser(
+        "clear-admin-password",
+        help="убрать пароль администратора Jackett (вход без пароля)",
+    )
+
     return parser
 
 
@@ -1338,6 +1392,8 @@ def main(argv=None):
             return command_show(client, args, args.yes)
         if args.command == "set-admin-password":
             return command_set_admin_password(client, args)
+        if args.command == "clear-admin-password":
+            return command_clear_admin_password(client, args)
     except KeyboardInterrupt:
         print("\nОтменено.")
         return 130

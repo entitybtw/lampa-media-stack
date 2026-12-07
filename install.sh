@@ -53,6 +53,7 @@ QBT_USER_OLD=""
 QBT_PASS_OLD=""
 JACKETT_ADMIN_PASS=""
 JACKETT_ADMIN_PASS_OLD=""
+JACKETT_ADMIN_MODE=""
 QBT_CSRF="${QBT_CSRF:-1}"
 QBT_HOST_HEADER_VALIDATION="${QBT_HOST_HEADER_VALIDATION:-0}"
 QBT_SERVER_DOMAINS="${QBT_SERVER_DOMAINS:-}"
@@ -72,6 +73,8 @@ GATEWAY_USER=""
 GATEWAY_PASS=""
 GATEWAY_TORRSERVER="0"
 GATEWAY_MEDIA_API="0"
+GATEWAY_TIMEOUT="${GATEWAY_TIMEOUT:-20}"
+GATEWAY_BYPASS="${GATEWAY_BYPASS:-}"
 META_SEARCH_BASE=""
 META_SEARCH_NAME="Meta"
 INDEXER_ALLOWLIST=""
@@ -1990,17 +1993,22 @@ EOF
   chmod 600 "$ROOT/.env"
 }
 
+json_escape() {
+  python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.argv[1], ensure_ascii=False)[1:-1])' "$1"
+}
+
 write_secrets() {
   mkdir -p "$ROOT/secrets"
   cat >"$ROOT/secrets/secrets.json" <<EOF
 {
-  "download_pin": "$DOWNLOAD_PIN",
+  "download_pin": "$(json_escape "$DOWNLOAD_PIN")",
   "pin_max_attempts": $PIN_MAX_ATTEMPTS,
   "pin_lockout_seconds": $PIN_LOCKOUT_SECONDS,
   "pin_session_seconds": $PIN_SESSION_SECONDS,
-  "qbittorrent_user": "$QBT_USER",
-  "qbittorrent_password": "$QBT_PASS",
-  "jackett_admin_password": "$JACKETT_ADMIN_PASS"
+  "qbittorrent_user": "$(json_escape "$QBT_USER")",
+  "qbittorrent_password": "$(json_escape "$QBT_PASS")",
+  "jackett_admin_password": "$(json_escape "$JACKETT_ADMIN_PASS")",
+  "jackett_admin_password_mode": "$(json_escape "$JACKETT_ADMIN_MODE")"
 }
 EOF
   chmod 600 "$ROOT/secrets/secrets.json"
@@ -2014,12 +2022,12 @@ save_jackett_admin_password() {
   _sjap_file="$_sjap_root/secrets/secrets.json"
   [ -n "${JACKETT_ADMIN_PASS:-}" ] || return 0
   mkdir -p "$_sjap_root/secrets"
-  python3 - "$_sjap_file" "$JACKETT_ADMIN_PASS" <<'PY' 2>/dev/null || return 1
+  python3 - "$_sjap_file" "$JACKETT_ADMIN_PASS" "${JACKETT_ADMIN_MODE:-generated}" <<'PY' 2>/dev/null || return 1
 import json
 import os
 import sys
 
-path, value = sys.argv[1], sys.argv[2]
+path, value, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 data = {}
 if os.path.exists(path):
     try:
@@ -2028,6 +2036,7 @@ if os.path.exists(path):
     except (OSError, ValueError):
         data = {}
 data["jackett_admin_password"] = value
+data["jackett_admin_password_mode"] = mode
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as handle:
     json.dump(data, handle, ensure_ascii=False, indent=2)
@@ -2042,10 +2051,20 @@ load_jackett_admin_password() {
   _ljap_file="$_ljap_root/secrets/secrets.json"
   [ -f "$_ljap_file" ] || return 0
   _ljap_value=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("jackett_admin_password") or "")' "$_ljap_file" 2>/dev/null || true)
-  [ -n "$_ljap_value" ] || return 0
-  JACKETT_ADMIN_PASS="$_ljap_value"
-  [ -n "${JACKETT_ADMIN_PASS_OLD:-}" ] || JACKETT_ADMIN_PASS_OLD="$_ljap_value"
-  export JACKETT_ADMIN_PASSWORD="$_ljap_value"
+  _ljap_mode=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("jackett_admin_password_mode") or "")' "$_ljap_file" 2>/dev/null || true)
+  if [ -n "$_ljap_mode" ]; then
+    JACKETT_ADMIN_MODE="$_ljap_mode"
+  elif [ -n "$_ljap_value" ]; then
+    JACKETT_ADMIN_MODE="generated"
+  fi
+  if [ -n "$_ljap_value" ]; then
+    JACKETT_ADMIN_PASS="$_ljap_value"
+    [ -n "${JACKETT_ADMIN_PASS_OLD:-}" ] || JACKETT_ADMIN_PASS_OLD="$_ljap_value"
+    export JACKETT_ADMIN_PASSWORD="$_ljap_value"
+  elif [ "$JACKETT_ADMIN_MODE" = "none" ]; then
+    JACKETT_ADMIN_PASS=""
+    export JACKETT_ADMIN_PASSWORD=""
+  fi
 }
 
 # Push the generated password into Jackett through its own API, so Jackett
@@ -2053,8 +2072,12 @@ load_jackett_admin_password() {
 # password Jackett currently has (empty on a fresh install).
 configure_jackett_admin_password() {
   _cjap_root=${1:-${ROOT:-$DEFAULT_ROOT}}
-  [ -n "${JACKETT_ADMIN_PASS:-}" ] || load_jackett_admin_password "$_cjap_root"
-  [ -n "${JACKETT_ADMIN_PASS:-}" ] || return 0
+  if [ -z "${JACKETT_ADMIN_MODE:-}" ] && [ -z "${JACKETT_ADMIN_PASS:-}" ]; then
+    load_jackett_admin_password "$_cjap_root"
+  fi
+  if [ "$JACKETT_ADMIN_MODE" != "none" ] && [ -z "${JACKETT_ADMIN_PASS:-}" ]; then
+    return 0
+  fi
 
   _cjap_tool="$_cjap_root/scripts/indexer_tool.py"
   if [ ! -f "$_cjap_tool" ]; then
@@ -2071,6 +2094,23 @@ configure_jackett_admin_password() {
   else
     unset JACKETT_ADMIN_PASSWORD 2>/dev/null || true
   fi
+
+  if [ "$JACKETT_ADMIN_MODE" = "none" ]; then
+    _cjap_rc=0
+    printf '\n' | python3 "$_cjap_tool" --url "http://127.0.0.1:$_cjap_port" \
+      --media-root "$_cjap_root" clear-admin-password >/dev/null 2>&1 || _cjap_rc=$?
+    export JACKETT_ADMIN_PASSWORD=""
+    if [ "$_cjap_rc" != "0" ]; then
+      warn2 "Не удалось убрать пароль администратора Jackett. Если пароль был задан вручную, сбросьте его в веб-интерфейсе Jackett или в $_cjap_root/jackett/config/Jackett/ServerConfig.json." \
+        "Could not remove the Jackett admin password. If one was set by hand, reset it in the Jackett web UI or in $_cjap_root/jackett/config/Jackett/ServerConfig.json."
+      return 1
+    fi
+    JACKETT_ADMIN_PASS=""
+    JACKETT_ADMIN_PASS_OLD=""
+    ok_line "Пароль администратора Jackett не задан" "Jackett has no admin password"
+    return 0
+  fi
+
   _cjap_rc=0
   printf '%s\n' "$JACKETT_ADMIN_PASS" | \
     python3 "$_cjap_tool" --url "http://127.0.0.1:$_cjap_port" \
@@ -2079,8 +2119,8 @@ configure_jackett_admin_password() {
   # password the operator is told about.
   export JACKETT_ADMIN_PASSWORD="$JACKETT_ADMIN_PASS"
   if [ "$_cjap_rc" != "0" ]; then
-    warn2 "Не удалось задать пароль администратора Jackett. Если пароль уже был задан вручную, сбросьте его в веб-интерфейсе Jackett или в $ROOT/jackett/config/Jackett/ServerConfig.json." \
-      "Could not set the Jackett admin password. If one was already set by hand, reset it in the Jackett web UI or in $ROOT/jackett/config/Jackett/ServerConfig.json."
+    warn2 "Не удалось задать пароль администратора Jackett. Если пароль уже был задан вручную, сбросьте его в веб-интерфейсе Jackett или в $_cjap_root/jackett/config/Jackett/ServerConfig.json." \
+      "Could not set the Jackett admin password. If one was already set by hand, reset it in the Jackett web UI or in $_cjap_root/jackett/config/Jackett/ServerConfig.json."
     return 1
   fi
   JACKETT_ADMIN_PASS_OLD="$JACKETT_ADMIN_PASS"
@@ -2100,7 +2140,13 @@ write_credentials_file() {
     printf 'Install root: %s\n\n' "$_wcf_root"
     printf 'Lampa:        %s\n' "$(host_url "$LAMPA_PORT")"
     printf 'Jackett:      %s\n' "$(host_url "$JACKETT_PORT")"
-    printf '  admin password: %s\n' "${JACKETT_ADMIN_PASS:-—}"
+    if [ -n "${JACKETT_ADMIN_PASS:-}" ]; then
+      printf '  admin password: %s\n' "$JACKETT_ADMIN_PASS"
+    elif [ "${JACKETT_ADMIN_MODE:-}" = "none" ]; then
+      printf '  admin password: not set (login without a password)\n'
+    else
+      printf '  admin password: —\n'
+    fi
     printf 'qBittorrent:  %s\n' "$(host_url "$QBITTORRENT_PORT")"
     printf '  username: %s\n' "$QBT_USER"
     printf '  password: %s\n' "$QBT_PASS"
@@ -2887,6 +2933,10 @@ jackett_web_wait() {
     printf '    %s%s: %s%s\n' "$C_BOLD" \
       "$(pick 'Пароль администратора Jackett' 'Jackett admin password')" \
       "$JACKETT_ADMIN_PASS" "$C_RESET"
+  elif [ "${JACKETT_ADMIN_MODE:-}" = "none" ]; then
+    printf '    %s%s%s\n' "$C_DIM" \
+      "$(pick 'Пароль администратора Jackett не задан — вход без пароля' 'Jackett has no admin password - log in without a password')" \
+      "$C_RESET"
   fi
   printf '\n'
   lprintf '  1. Откройте ссылку в браузере (можно с телефона в той же сети).\n' \
@@ -3574,11 +3624,14 @@ write_gateway_env() {
   fi
   finalize_gateway_hosts
   [ -n "$GATEWAY_UPSTREAM" ] || GATEWAY_UPSTREAM=$(build_upstream_url)
+  GATEWAY_BYPASS=$(printf '%s' "${GATEWAY_BYPASS:-}" | tr -d ' ')
   cat >"$_gfile" <<EOF
 GATEWAY_LISTEN=0.0.0.0:8123
 GATEWAY_MODE=$GATEWAY_MODE
 GATEWAY_HOSTS=$GATEWAY_HOSTS
 GATEWAY_UPSTREAM=$GATEWAY_UPSTREAM
+GATEWAY_CONNECT_TIMEOUT=${GATEWAY_TIMEOUT:-20}
+GATEWAY_BYPASS=$GATEWAY_BYPASS
 EOF
   chmod 600 "$_gfile"
 }
@@ -3744,43 +3797,125 @@ EOF
   log2 "Сессия PIN: $(format_duration "$PIN_SESSION_SECONDS") ($PIN_SESSION_SECONDS сек)" "PIN session: $(format_duration "$PIN_SESSION_SECONDS") ($PIN_SESSION_SECONDS s)"
 }
 
+disable_gateway() {
+  GATEWAY_ENABLED="0"
+  GATEWAY_MODE="selected"
+  GATEWAY_INDEXERS=""
+  GATEWAY_HOSTS=""
+  GATEWAY_UPSTREAM=""
+  GATEWAY_HOST=""
+  GATEWAY_PORT=""
+  GATEWAY_USER=""
+  GATEWAY_PASS=""
+  GATEWAY_TORRSERVER="0"
+  GATEWAY_MEDIA_API="0"
+  TS_PROXYURL=""
+  TS_PROXYMODE="tracker"
+  MEDIA_API_PROXY=""
+}
+
+gateway_summary() {
+  if [ "$GATEWAY_ENABLED" != "1" ]; then
+    kv2 "$(pick 'Gateway:' 'Gateway:')" "$(pick 'Gateway:' 'Gateway:')" \
+      "$(pick 'выключен' 'disabled')"
+    return 0
+  fi
+  [ -n "$GATEWAY_UPSTREAM" ] || GATEWAY_UPSTREAM=$(build_upstream_url)
+  kv2 "Адрес прокси:" "Proxy URL:" "$GATEWAY_UPSTREAM"
+  if [ "$GATEWAY_MODE" = "all" ]; then
+    kv2 "Индексы:" "Indexers:" "$(pick 'все' 'all')"
+  else
+    kv2 "Индексы:" "Indexers:" \
+      "${GATEWAY_INDEXERS:-$(pick 'будут выбраны после запуска Jackett' 'chosen after Jackett starts')}"
+  fi
+  if [ "$GATEWAY_TORRSERVER" = "1" ]; then _gw_ts=$(pick 'да' 'yes'); else _gw_ts=$(pick 'нет' 'no'); fi
+  kv2 "TorrServer:" "TorrServer:" "$_gw_ts"
+  if [ "$GATEWAY_MEDIA_API" = "1" ]; then _gw_api=$(pick 'да' 'yes'); else _gw_api=$(pick 'нет' 'no'); fi
+  kv2 "media-api:" "media-api:" "$_gw_api"
+  kv2 "Таймаут:" "Timeout:" "${GATEWAY_TIMEOUT:-20}s"
+  [ -n "${GATEWAY_BYPASS:-}" ] && \
+    kv2 "Напрямую:" "Direct:" "$GATEWAY_BYPASS"
+  return 0
+}
+
 ask_gateway() {
-  _gw_default="n"
-  [ "$GATEWAY_ENABLED" = "1" ] && _gw_default="y"
-  if ! confirm2 "  Настроить gateway/прокси для доступа к индексерам?" "  Configure a gateway/proxy for indexer access?" "$_gw_default"; then
-    GATEWAY_ENABLED="0"
-    GATEWAY_MODE="selected"
-    GATEWAY_INDEXERS=""
-    GATEWAY_HOSTS=""
-    GATEWAY_UPSTREAM=""
-    GATEWAY_HOST=""
-    GATEWAY_PORT=""
-    GATEWAY_USER=""
-    GATEWAY_PASS=""
-    GATEWAY_TORRSERVER="0"
-    GATEWAY_MEDIA_API="0"
-    TS_PROXYURL=""
-    TS_PROXYMODE="tracker"
-    MEDIA_API_PROXY=""
+  if [ "$NONINTERACTIVE" = "1" ]; then
     return 0
   fi
 
+  if [ "$GATEWAY_ENABLED" = "1" ]; then
+    section "Gateway/прокси" "Gateway/proxy"
+    gateway_summary
+    printf '\n'
+    tui_select "$(pick 'Gateway уже настроен' 'The gateway is already configured')" \
+      "$(pick 'Можно оставить, изменить или полностью отключить.' 'Keep it, change it, or disable it completely.')" "1" <<EOF || true
+1|$(pick 'Оставить как есть' 'Keep as is')|$(pick 'Ничего не менять' 'Do not change anything')|0
+2|$(pick 'Изменить настройки' 'Change the settings')|$(pick 'Тип, адрес, вход, индексы, TorrServer, media-api' 'Type, address, login, indexers, TorrServer, media-api')|0
+3|$(pick 'Отключить gateway' 'Disable the gateway')|$(pick 'Ходить к индексам напрямую' 'Connect to indexers directly')|0
+EOF
+    case "${TUI_RESULT:-1}" in
+      2|c|C|change|изменить|Изменить) ;;
+      3|d|D|disable|off|отключить|Отключить)
+        disable_gateway
+        log2 "Gateway отключён; запросы идут напрямую" "Gateway disabled; requests go directly"
+        return 0
+        ;;
+      *) return 0 ;;
+    esac
+  else
+    lprintf '\n  Gateway/прокси — это необязательный посредник между Jackett и трекерами.\n' \
+      '\n  A gateway/proxy is an optional middleman between Jackett and trackers.\n'
+    lprintf '  Он нужен, если трекеры доступны только через VPN или другой прокси.\n' \
+      '  It is useful when trackers are reachable only through a VPN or another proxy.\n'
+    lprintf '  Без gateway запросы идут напрямую — это обычный режим.\n\n' \
+      '  Without a gateway requests go directly - this is the normal mode.\n\n'
+    tui_select "$(pick 'Использовать gateway/прокси?' 'Use a gateway/proxy?')" \
+      "$(pick 'Можно включить сейчас или позже в меню настроек.' 'You can enable it now or later in the settings menu.')" "1" <<EOF || true
+1|$(pick 'Не использовать gateway' 'Do not use a gateway')|$(pick 'Запросы идут напрямую (рекомендуется по умолчанию)' 'Requests go directly (recommended default)')|0
+2|$(pick 'Настроить gateway' 'Configure a gateway')|$(pick 'Указать тип, адрес и порт прокси' 'Set the proxy type, address and port')|0
+EOF
+    case "${TUI_RESULT:-1}" in
+      2|c|C|configure|настроить|Настроить) ;;
+      *)
+        log2 "Gateway не используется" "Gateway is not used"
+        return 0
+        ;;
+    esac
+  fi
+
   GATEWAY_ENABLED="1"
-  ask2 "  Тип gateway (http/socks5/socks4) [$GATEWAY_TYPE]: " "  Gateway type (http/socks5/socks4) [$GATEWAY_TYPE]: " "$GATEWAY_TYPE"
-  case "$ANSWER" in
-    http|HTTP) GATEWAY_TYPE="http" ;;
-    socks5|SOCKS5|socks5h|SOCKS5H) GATEWAY_TYPE="socks5" ;;
-    socks4|SOCKS4|socks4a|SOCKS4A) GATEWAY_TYPE="socks4" ;;
-    *) warn2 "Неизвестный тип, использую http" "Unknown type, using http"; GATEWAY_TYPE="http" ;;
+
+  section "Тип gateway" "Gateway type"
+  _gw_type_default=1
+  case "$GATEWAY_TYPE" in
+    socks5) _gw_type_default=2 ;;
+    socks4) _gw_type_default=3 ;;
+  esac
+  tui_select "$(pick 'Тип прокси' 'Proxy type')" \
+    "$(pick 'HTTP подходит для большинства VPN-клиентов; SOCKS5 — для Shadowsocks и подобных.' 'HTTP works with most VPN clients; SOCKS5 is for Shadowsocks and similar.')" "$_gw_type_default" <<EOF || true
+1|HTTP/HTTPS|$(pick 'Обычный HTTP-прокси, поддерживает логин и пароль' 'A regular HTTP proxy with optional login')|0
+2|SOCKS5|$(pick 'Shadowsocks, WireGuard-клиенты и подобные' 'Shadowsocks, WireGuard clients and similar')|0
+3|SOCKS4|$(pick 'Старый SOCKS4/SOCKS4a' 'Legacy SOCKS4/SOCKS4a')|0
+EOF
+  case "${TUI_RESULT:-$_gw_type_default}" in
+    2) GATEWAY_TYPE="socks5" ;;
+    3) GATEWAY_TYPE="socks4" ;;
+    *) GATEWAY_TYPE="http" ;;
   esac
 
   section "Куда отправлять трафик выбранных индексов" "Where to send traffic for the selected indexers"
+  _where_default=1
+  if [ -n "$GATEWAY_HOST" ]; then
+    if ! list_local_addresses | grep -qxF "$GATEWAY_HOST"; then
+      _where_default=2
+    fi
+  fi
   tui_select "$(pick 'Куда отправлять трафик?' 'Where should the traffic go?')" \
-    "$(pick 'Стрелки — выбор, Enter — подтвердить' 'Arrow keys move, Enter confirms')" "1" <<EOF || true
+    "$(pick 'Стрелки — выбор, Enter — подтвердить' 'Arrow keys move, Enter confirms')" "$_where_default" <<EOF || true
 1|$(pick 'Локальный адрес этой машины + порт прокси/VPN-клиента' 'A local address of this machine + the proxy/VPN client port')|$(pick 'Например, 192.168.2.91:1080' 'For example, 192.168.2.91:1080')|0
 2|$(pick 'Отдельный (удалённый) gateway host:port' 'A separate (remote) gateway host:port')|$(pick 'Другой сервер или роутер' 'Another server or router')|0
 EOF
-  _where=${TUI_RESULT:-1}
+  _where=${TUI_RESULT:-$_where_default}
 
   if [ "$_where" = "2" ]; then
     while :; do
@@ -3853,7 +3988,9 @@ EOF
     GATEWAY_PASS=""
   fi
 
-  if confirm2 "  Применять gateway ко всем индексерам?" "  Apply the gateway to all indexers?"; then
+  _gw_all_default="n"
+  [ "$GATEWAY_MODE" = "all" ] && _gw_all_default="y"
+  if confirm2 "  Применять gateway ко всем индексерам?" "  Apply the gateway to all indexers?" "$_gw_all_default"; then
     GATEWAY_MODE="all"
     GATEWAY_INDEXERS=""
   else
@@ -3870,7 +4007,9 @@ EOF
   TS_PROXYURL="$GATEWAY_UPSTREAM"
   TS_PROXYMODE="tracker"
 
-  if confirm2 "  Применить gateway к TorrServer (tracker-трафик)?" "  Apply the gateway to TorrServer (tracker traffic)?"; then
+  _gw_ts_default="n"
+  [ "$GATEWAY_TORRSERVER" = "1" ] && _gw_ts_default="y"
+  if confirm2 "  Применить gateway к TorrServer (tracker-трафик)?" "  Apply the gateway to TorrServer (tracker traffic)?" "$_gw_ts_default"; then
     GATEWAY_TORRSERVER="1"
   else
     GATEWAY_TORRSERVER="0"
@@ -3878,16 +4017,50 @@ EOF
     TS_PROXYMODE="tracker"
   fi
 
+  _gw_api_default="n"
+  [ "$GATEWAY_MEDIA_API" = "1" ] && _gw_api_default="y"
   MEDIA_API_PROXY=""
   GATEWAY_MEDIA_API="0"
   if [ "$GATEWAY_TYPE" = "http" ]; then
-    if confirm2 "  Применить gateway к прямым запросам media-api?" "  Apply the gateway to media-api direct requests?"; then
+    if confirm2 "  Применить gateway к прямым запросам media-api?" "  Apply the gateway to media-api direct requests?" "$_gw_api_default"; then
       GATEWAY_MEDIA_API="1"
       MEDIA_API_PROXY="$GATEWAY_UPSTREAM"
     fi
   else
     warn2 "media-api без сторонних библиотек умеет только HTTP-прокси; для SOCKS он не настраивается." "media-api uses only the standard library and supports HTTP proxies only; SOCKS is not configured for it."
   fi
+
+  section "Дополнительно" "Advanced"
+  ask2 "  Таймаут подключения, секунды [${GATEWAY_TIMEOUT:-20}]: " "  Connection timeout, seconds [${GATEWAY_TIMEOUT:-20}]: " "${GATEWAY_TIMEOUT:-20}"
+  case "$ANSWER" in
+    ''|*[!0-9]*) GATEWAY_TIMEOUT="${GATEWAY_TIMEOUT:-20}" ;;
+    *)
+      if [ "$ANSWER" -ge 1 ] && [ "$ANSWER" -le 600 ]; then
+        GATEWAY_TIMEOUT="$ANSWER"
+      else
+        warn2 "Таймаут должен быть от 1 до 600 секунд, оставляю ${GATEWAY_TIMEOUT:-20}" \
+          "The timeout must be between 1 and 600 seconds, keeping ${GATEWAY_TIMEOUT:-20}"
+        GATEWAY_TIMEOUT="${GATEWAY_TIMEOUT:-20}"
+      fi
+      ;;
+  esac
+  lprintf '  Хосты, которые всегда идут напрямую, через запятую.\n' \
+    '  Hosts that always go directly, comma-separated.\n'
+  lprintf '  Пусто — только внутренние сервисы (Jackett, TorrServer, qBittorrent и т.д.).\n' \
+    '  Empty means only internal services (Jackett, TorrServer, qBittorrent, etc.).\n'
+  ask2 "  Напрямую [$GATEWAY_BYPASS]: " "  Direct hosts [$GATEWAY_BYPASS]: " "$GATEWAY_BYPASS"
+  GATEWAY_BYPASS=$ANSWER
+
+  GATEWAY_UPSTREAM=$(build_upstream_url)
+  printf '\n'
+  section "Проверьте настройки gateway" "Check the gateway settings"
+  gateway_summary
+  printf '\n'
+  if ! confirm2 "  Всё верно?" "  Is this correct?" "y"; then
+    lprintf '  Открываю настройки gateway заново.\n' '  Opening the gateway settings again.\n'
+    ask_gateway
+  fi
+  return 0
 }
 
 fresh_questionnaire() {
@@ -3934,9 +4107,7 @@ fresh_questionnaire() {
     log2 "Сгенерирован пароль qBittorrent: $QBT_PASS" "Generated qBittorrent password: $QBT_PASS"
   fi
 
-  JACKETT_ADMIN_PASS=$(rand_hex)
-  log2 "Сгенерирован пароль администратора Jackett: $JACKETT_ADMIN_PASS" \
-    "Generated Jackett admin password: $JACKETT_ADMIN_PASS"
+  ask_jackett_admin_password
 
   lprintf '\n  PIN — это код для подтверждения скачивания и удаления файлов в Lampa.\n' '\n  The PIN confirms downloads and file deletion in Lampa.\n'
   lprintf '  Он должен состоять из 4-12 цифр; храните его отдельно от медиатеки.\n' '  It must contain 4-12 digits; keep it separate from the media library.\n\n'
@@ -4012,10 +4183,22 @@ load_existing_settings() {
     QBT_USER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("qbittorrent_user") or "admin")' "$_secrets" 2>/dev/null || echo admin)
     QBT_PASS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("qbittorrent_password") or "")' "$_secrets" 2>/dev/null || echo "")
     JACKETT_ADMIN_PASS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("jackett_admin_password") or "")' "$_secrets" 2>/dev/null || true)
+    JACKETT_ADMIN_MODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("jackett_admin_password_mode") or "")' "$_secrets" 2>/dev/null || true)
     JACKETT_ADMIN_PASS_OLD="$JACKETT_ADMIN_PASS"
-    if [ -z "$JACKETT_ADMIN_PASS" ]; then
-      # An older install has no Jackett password yet.  Generate one now and
-      # persist it, so even "update only" secures Jackett.
+    if [ -z "$JACKETT_ADMIN_MODE" ]; then
+      if [ -n "$JACKETT_ADMIN_PASS" ]; then
+        JACKETT_ADMIN_MODE="generated"
+      else
+        # An older install has no Jackett password yet.  Generate one now and
+        # persist it, so even "update only" secures Jackett.
+        JACKETT_ADMIN_MODE="generated"
+        JACKETT_ADMIN_PASS=$(rand_hex)
+        save_jackett_admin_password "$ROOT" || true
+        log2 "Сгенерирован пароль администратора Jackett: $JACKETT_ADMIN_PASS" \
+          "Generated Jackett admin password: $JACKETT_ADMIN_PASS"
+      fi
+    elif [ "$JACKETT_ADMIN_MODE" != "none" ] && [ -z "$JACKETT_ADMIN_PASS" ]; then
+      JACKETT_ADMIN_MODE="generated"
       JACKETT_ADMIN_PASS=$(rand_hex)
       save_jackett_admin_password "$ROOT" || true
       log2 "Сгенерирован пароль администратора Jackett: $JACKETT_ADMIN_PASS" \
@@ -4046,6 +4229,8 @@ load_existing_settings() {
   GATEWAY_PASS=""
   GATEWAY_TORRSERVER="0"
   GATEWAY_MEDIA_API="0"
+  GATEWAY_TIMEOUT="${GATEWAY_TIMEOUT:-20}"
+  GATEWAY_BYPASS="${GATEWAY_BYPASS:-}"
   _gfile="$ROOT/secrets/gateway.env"
   if [ -f "$_gfile" ]; then
     _g_upstream=$(env_get "$_gfile" GATEWAY_UPSTREAM)
@@ -4055,6 +4240,9 @@ load_existing_settings() {
       GATEWAY_MODE=$(env_get "$_gfile" GATEWAY_MODE)
       [ -n "$GATEWAY_MODE" ] || GATEWAY_MODE="selected"
       GATEWAY_HOSTS=$(env_get "$_gfile" GATEWAY_HOSTS)
+      _g_timeout=$(env_get "$_gfile" GATEWAY_CONNECT_TIMEOUT)
+      [ -n "$_g_timeout" ] && GATEWAY_TIMEOUT="$_g_timeout"
+      GATEWAY_BYPASS=$(env_get "$_gfile" GATEWAY_BYPASS)
       GATEWAY_TYPE=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).scheme or "http")' "$_g_upstream")
       GATEWAY_HOST=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "$_g_upstream")
       GATEWAY_PORT=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).port or "")' "$_g_upstream")
@@ -4147,6 +4335,113 @@ step_qbt() {
   fi
 }
 
+# Jackett's admin password can be generated, typed by the operator, or turned
+# off.  The choice is an explicit menu: a hidden prompt with a magic word
+# would be unclear, and typing "none" blindly is easy to get wrong.
+ask_jackett_admin_password() {
+  if [ -n "${LAMPA_JACKETT_ADMIN_PASSWORD:-}" ]; then
+    case "$LAMPA_JACKETT_ADMIN_PASSWORD" in
+      none|None|NONE|no|No|off|Off|disable|disabled|без|нет)
+        JACKETT_ADMIN_PASS=""
+        JACKETT_ADMIN_MODE="none"
+        log2 "Jackett без пароля администратора (из окружения)" \
+          "Jackett without an admin password (from the environment)"
+        ;;
+      *)
+        JACKETT_ADMIN_PASS="$LAMPA_JACKETT_ADMIN_PASSWORD"
+        JACKETT_ADMIN_MODE="manual"
+        log2 "Задан свой пароль администратора Jackett (из окружения)" \
+          "Using a manual Jackett admin password (from the environment)"
+        ;;
+    esac
+    return 0
+  fi
+
+  lprintf '\n  Jackett — веб-интерфейс для индексов (трекеров).\n' \
+    '\n  Jackett is the web UI for indexers (trackers).\n'
+  lprintf '  Пароль администратора защищает его настройки и ваши аккаунты трекеров.\n' \
+    '  Its admin password protects the settings and your tracker accounts.\n'
+  lprintf '  По умолчанию пароль генерируется и попадает в файл с паролями.\n' \
+    '  By default a password is generated and written to the credentials file.\n'
+  lprintf '  Можно ввести свой пароль или оставить вход без пароля.\n\n' \
+    '  You can enter your own password or leave the login without a password.\n\n'
+
+  if [ "$NONINTERACTIVE" = "1" ]; then
+    JACKETT_ADMIN_PASS=$(rand_hex)
+    JACKETT_ADMIN_MODE="generated"
+    return 0
+  fi
+
+  tui_select "$(pick 'Пароль администратора Jackett' 'Jackett admin password')" \
+    "$(pick 'Выберите режим. Пароль можно изменить позже в меню настроек.' 'Choose a mode. You can change it later in the settings menu.')" "1" <<EOF || true
+1|$(pick 'Сгенерировать пароль' 'Generate a password')|$(pick 'Рекомендуется: случайный пароль в файле с паролями' 'Recommended: a random password in the credentials file')|0
+2|$(pick 'Ввести свой пароль' 'Enter my own password')|$(pick 'Вы вводите пароль вручную' 'You type the password yourself')|0
+3|$(pick 'Без пароля' 'No password')|$(pick 'Вход в Jackett без пароля (менее безопасно)' 'Jackett login without a password (less secure)')|0
+EOF
+  case "${TUI_RESULT:-1}" in
+    2|m|M|manual|Manual|свой|Свой)
+      while :; do
+        ask_secret2 "Пароль администратора Jackett: " "Jackett admin password: " ""
+        [ -n "$ANSWER" ] && break
+        warn2 "Пароль не может быть пустым. Выберите «Без пароля», чтобы отключить его." "The password cannot be empty. Choose \"No password\" to disable it."
+      done
+      JACKETT_ADMIN_PASS=$ANSWER
+      JACKETT_ADMIN_MODE="manual"
+      ;;
+    3|n|N|none|None|no|No|без|Без)
+      JACKETT_ADMIN_PASS=""
+      JACKETT_ADMIN_MODE="none"
+      log2 "Jackett будет открываться без пароля администратора" \
+        "Jackett will open without an admin password"
+      ;;
+    *)
+      JACKETT_ADMIN_PASS=$(rand_hex)
+      JACKETT_ADMIN_MODE="generated"
+      log2 "Сгенерирован пароль администратора Jackett: $JACKETT_ADMIN_PASS" \
+        "Generated Jackett admin password: $JACKETT_ADMIN_PASS"
+      ;;
+  esac
+}
+
+step_jackett_password() {
+  case "$JACKETT_ADMIN_MODE" in
+    none) log2 "Сейчас: Jackett без пароля администратора" "Current: Jackett without an admin password" ;;
+    manual) log2 "Сейчас: свой пароль администратора Jackett" "Current: a manually set Jackett admin password" ;;
+    *) log2 "Сейчас: сгенерированный пароль администратора Jackett" "Current: a generated Jackett admin password" ;;
+  esac
+  [ "$NONINTERACTIVE" = "1" ] && return 0
+
+  tui_select "$(pick 'Пароль администратора Jackett' 'Jackett admin password')" \
+    "$(pick 'Оставьте как есть или выберите новый режим.' 'Keep the current mode or choose a new one.')" "1" <<EOF || true
+1|$(pick 'Оставить как есть' 'Keep as is')|$(pick 'Ничего не менять' 'Do not change anything')|0
+2|$(pick 'Сгенерировать новый пароль' 'Generate a new password')|$(pick 'Случайный пароль; старый перестанет работать' 'A random password; the old one stops working')|0
+3|$(pick 'Ввести свой пароль' 'Enter my own password')|$(pick 'Вы вводите пароль вручную' 'You type the password yourself')|0
+4|$(pick 'Убрать пароль' 'Remove the password')|$(pick 'Вход в Jackett без пароля' 'Jackett login without a password')|0
+EOF
+  case "${TUI_RESULT:-1}" in
+    2)
+      JACKETT_ADMIN_PASS=$(rand_hex)
+      JACKETT_ADMIN_MODE="generated"
+      log2 "Сгенерирован новый пароль администратора Jackett: $JACKETT_ADMIN_PASS" \
+        "Generated a new Jackett admin password: $JACKETT_ADMIN_PASS"
+      ;;
+    3|m|M|manual|Manual|свой|Свой)
+      while :; do
+        ask_secret2 "Новый пароль администратора Jackett: " "New Jackett admin password: " ""
+        [ -n "$ANSWER" ] && break
+        warn2 "Пароль не может быть пустым" "The password cannot be empty"
+      done
+      JACKETT_ADMIN_PASS=$ANSWER
+      JACKETT_ADMIN_MODE="manual"
+      ;;
+    4|n|N|none|None|no|No|без|Без)
+      JACKETT_ADMIN_PASS=""
+      JACKETT_ADMIN_MODE="none"
+      log2 "Пароль администратора Jackett будет убран" "The Jackett admin password will be removed"
+      ;;
+  esac
+}
+
 step_pin() {
   if valid_pin "$DOWNLOAD_PIN"; then
     while :; do
@@ -4184,11 +4479,9 @@ step_meta() {
 }
 
 step_gateway() {
-  if [ "$GATEWAY_ENABLED" = "1" ]; then
-    log2 "Сейчас включён gateway: $GATEWAY_TYPE $GATEWAY_HOST:$GATEWAY_PORT ($GATEWAY_MODE)" "Gateway is enabled: $GATEWAY_TYPE $GATEWAY_HOST:$GATEWAY_PORT ($GATEWAY_MODE)"
-  else
-    log2 "Gateway сейчас выключен" "Gateway is currently disabled"
-  fi
+  section "Gateway/прокси" "Gateway/proxy"
+  gateway_summary
+  printf '\n'
   ask_gateway
 }
 
@@ -4210,13 +4503,14 @@ existing_advanced_menu() {
 2|$(pick 'Порты' 'Ports')|$(pick 'Порты Lampa, media-api, TorrServer, Jackett, qBittorrent' 'Ports for Lampa, media-api, TorrServer, Jackett, qBittorrent')|0
 3|$(pick 'Папки медиатеки' 'Media directories')|$(pick 'Фильмы, сериалы, музыка, входящие' 'Movies, series, music, incoming')|0
 4|$(pick 'Логин/пароль qBittorrent' 'qBittorrent username/password')|$(pick 'Учётная запись веб-интерфейса' 'Web UI account')|0
-5|$(pick 'PIN для скачивания' 'Download PIN')|$(pick 'Код подтверждения скачивания и удаления' 'Confirmation code for downloads and deletion')|0
-6|$(pick 'Защита PIN' 'PIN protection')|$(pick 'Лимит попыток и блокировка' 'Attempt limit and lockout')|0
-7|$(pick 'Срок сессии PIN' 'PIN session lifetime')|$(pick 'Сколько действует вход по PIN' 'How long a PIN login lasts')|0
-8|$(pick 'Мета-поиск' 'Meta-search')|$(pick 'Дополнительный источник результатов' 'An extra results source')|0
-9|$(pick 'Gateway/прокси' 'Gateway/proxy')|$(pick 'Маршрутизация индексов и TorrServer' 'Routing for indexers and TorrServer')|0
-10|$(pick 'Индексы Jackett' 'Jackett indexers')|$(pick 'Выбрать активные индексы галочками' 'Tick the active indexers')|0
-11|$(pick 'Добавить индекс из каталога Jackett' 'Add an indexer from the Jackett catalogue')|$(pick 'Каталог с поиском' 'Searchable catalogue')|0
+5|$(pick 'Пароль администратора Jackett' 'Jackett admin password')|$(pick 'Сгенерировать, ввести свой или убрать пароль' 'Generate, enter your own or remove the password')|0
+6|$(pick 'PIN для скачивания' 'Download PIN')|$(pick 'Код подтверждения скачивания и удаления' 'Confirmation code for downloads and deletion')|0
+7|$(pick 'Защита PIN' 'PIN protection')|$(pick 'Лимит попыток и блокировка' 'Attempt limit and lockout')|0
+8|$(pick 'Срок сессии PIN' 'PIN session lifetime')|$(pick 'Сколько действует вход по PIN' 'How long a PIN login lasts')|0
+9|$(pick 'Мета-поиск' 'Meta-search')|$(pick 'Дополнительный источник результатов' 'An extra results source')|0
+10|$(pick 'Gateway/прокси' 'Gateway/proxy')|$(pick 'Маршрутизация индексов и TorrServer; можно отключить' 'Routing for indexers and TorrServer; can be disabled')|0
+11|$(pick 'Индексы Jackett' 'Jackett indexers')|$(pick 'Выбрать активные индексы галочками' 'Tick the active indexers')|0
+12|$(pick 'Добавить индекс из каталога Jackett' 'Add an indexer from the Jackett catalogue')|$(pick 'Каталог с поиском' 'Searchable catalogue')|0
 0|$(pick 'Готово, применить' 'Done, apply')||0
 EOF
     case "${TUI_RESULT:-0}" in
@@ -4224,13 +4518,14 @@ EOF
       2) step_ports ;;
       3) step_directories ;;
       4) step_qbt ;;
-      5) step_pin ;;
-      6) step_pin_policy ;;
-      7) step_pin_session ;;
-      8) step_meta ;;
-      9) step_gateway ;;
-      10) step_indexers ;;
-      11) indexer_add_menu ;;
+      5) step_jackett_password ;;
+      6) step_pin ;;
+      7) step_pin_policy ;;
+      8) step_pin_session ;;
+      9) step_meta ;;
+      10) step_gateway ;;
+      11) step_indexers ;;
+      12) indexer_add_menu ;;
       0|q|Q) break ;;
       *) warn2 "Неизвестный шаг: $TUI_RESULT" "Unknown step: $TUI_RESULT" ;;
     esac
@@ -4783,6 +5078,8 @@ print_summary() {
   kv2 "qBittorrent:" "qBittorrent:" "$QBT_USER / $QBT_PASS"
   if [ -n "${JACKETT_ADMIN_PASS:-}" ]; then
     kv2 "Jackett admin:" "Jackett admin:" "$JACKETT_ADMIN_PASS"
+  elif [ "${JACKETT_ADMIN_MODE:-}" = "none" ]; then
+    kv2 "Jackett admin:" "Jackett admin:" "$(pick 'без пароля' 'no password')"
   fi
   if [ "$GATEWAY_ENABLED" = "1" ]; then
     [ -n "$GATEWAY_UPSTREAM" ] || GATEWAY_UPSTREAM=$(build_upstream_url)
@@ -4844,6 +5141,8 @@ Options:
 
 Useful environment variables:
   LAMPA_INDEXERS / LAMPA_INDEXERS_FILE / LAMPA_INDEXERS_URL
+  LAMPA_JACKETT_ADMIN_PASSWORD
+                            Jackett admin password; "none" disables it
   LAMPA_SKIP_PORT_CHECK=1   Skip the preflight port check
   LAMPA_SHA256, TORRSERVER_SHA256, REPO_ARCHIVE_SHA256
                             Verify downloaded files when set

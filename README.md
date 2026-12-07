@@ -359,22 +359,24 @@ The installer offers eight modes:
    configuration and the media-api environment, starts the Docker stack,
    waits for Jackett and then offers to add indexers either in Jackett's web
    UI (recommended for captcha and private trackers) or from a searchable
-   arrow-key catalogue in the terminal, and runs the health check.  A
-   Jackett admin password is generated automatically, and an optional
-   gateway/proxy can be configured in the same questionnaire.  media-api is
-   started even with zero indexers and its `/health` endpoint is checked.
+   arrow-key catalogue in the terminal, and runs the health check.  The
+   Jackett admin password can be generated, typed by you, or turned off
+   entirely, and an optional gateway/proxy can be configured (or disabled) in
+   the same questionnaire.  media-api is started even with zero indexers and
+   its `/health` endpoint is checked.
 2. **Configure an existing instance** — reads the current ports, media
    directories, credentials and gateway settings, then offers full
    configuration, an **Advanced** step menu (server IP, ports, directories,
-   qBittorrent, PIN, PIN protection, PIN session, meta-search, gateway,
-   indexers) or
+   qBittorrent, Jackett admin password, PIN, PIN protection, PIN session,
+   meta-search, gateway, indexers) or
    "apply without changes".  Only the services whose settings changed are
    restarted; the TorrServer image is rebuilt only when its Dockerfile, entry
    script or binary changes, so changing a PIN or a path takes seconds.
 3. **Change settings only** — opens the same Advanced step menu and applies
    the changes without reinstalling files or rebuilding images.  Use it to
    change the server IP address, the PIN, PIN policy or session lifetime,
-   media paths, ports, the gateway or the indexer list.
+   media paths, ports, the gateway (including turning it off) or the indexer
+   list.
 4. **Add an indexer from the Jackett catalogue** — opens the live catalogue
    in a searchable arrow-key list: move with the arrow keys, press `/` and
    type part of a name to filter, then press Enter.  Enter the
@@ -384,12 +386,13 @@ The installer offers eight modes:
    Jackett does not expose the captcha image at all, the tool prints the
    Jackett web UI URL and waits for you to add the indexer there instead of
    asking for a code blindly.  The same action is in the Advanced menu
-   (step 11); select the new indexer afterwards (menu option 3).
+   (step 12); select the new indexer afterwards (menu option 3).
 5. **Configure indexers in the Jackett web UI** — opens the same flow as the
-   fresh install: prints `http://<server-ip>:9117/UI/Dashboard`, the generated
-   Jackett admin password, explains the exact steps, waits for you to add the
-   indexer in the browser and then appends the new indexers to media-api's
-   allowlist.  This is the recommended path for captcha and private trackers.
+   fresh install: prints `http://<server-ip>:9117/UI/Dashboard`, the Jackett
+   admin password (or notes that no password is set), explains the exact
+   steps, waits for you to add the indexer in the browser and then appends the
+   new indexers to media-api's allowlist.  This is the recommended path for
+   captcha and private trackers.
 6. **Update software and plugin** — replaces `media_api.py`, the player,
    `modification.js`, `setup.js`, the scripts and the systemd units with the
    current versions, restarts only what changed and runs the health check.
@@ -422,15 +425,19 @@ The questionnaire asks for:
   FlareSolverr and (optionally) Jellyfin;
 * the media directories;
 * a qBittorrent username/password (a password is generated when left empty);
-* the Jackett admin password is generated automatically; it is printed in the
-  summary, stored in `secrets/secrets.json` and copied to a readable
-  credentials file (see below);
+* the Jackett admin password: generate a random one (default), type your own,
+  or turn it off so the dashboard opens without a password.  It is printed in
+  the summary, stored in `secrets/secrets.json` and copied to a readable
+  credentials file (see below); it can be changed later from the Advanced
+  menu;
 * a numeric download PIN, its protection policy (attempt limit and lockout
   duration) and the PIN session lifetime (seconds, minutes, hours or days);
 * an optional gateway/proxy (type, local or remote address, port, optional
   login) and whether it applies to all indexers, to TorrServer tracker
   traffic or to media-api requests.  For selected indexers the list is chosen
-  after Jackett starts;
+  after Jackett starts.  The gateway can be disabled completely from the same
+  menu, and the Advanced section lets you set the connection timeout and
+  hosts that must always go directly;
 * which indexers from Jackett's catalogue to add and use.  The list is shown
   after Jackett starts; tick the indexers with Space, then enter the login,
   password or key only for public indexers that need one.  Private indexers
@@ -585,9 +592,12 @@ sudoedit /opt/media/secrets/secrets.json
   (default `43200`, i.e. 12 hours). The installer lets you enter the value in
   seconds, minutes, hours or days.
 * `qbittorrent_user` / `qbittorrent_password` — qBittorrent WebUI account.
-* `jackett_admin_password` — the generated Jackett admin password.  The
-  installer sets it through Jackett's own API, so Jackett stores only its
+* `jackett_admin_password` — the Jackett admin password, when one is set.
+  The installer sets it through Jackett's own API, so Jackett stores only its
   hash.  It is also copied to the readable credentials file described above.
+  An empty value with `jackett_admin_password_mode` set to `none` means the
+  dashboard has no password.
+* `jackett_admin_password_mode` — `generated`, `manual` or `none`.
 * Indexer credentials, if needed, are configured **inside Jackett**, not in
   this file.
 
@@ -606,10 +616,18 @@ GATEWAY_LISTEN=0.0.0.0:8123
 GATEWAY_MODE=selected
 GATEWAY_HOSTS=example.org,example.net
 GATEWAY_UPSTREAM=socks5://user:password@192.0.2.10:1080
+GATEWAY_CONNECT_TIMEOUT=20
+GATEWAY_BYPASS=
 ```
 
 * `GATEWAY_MODE=selected` — only `GATEWAY_HOSTS` use the upstream.
 * `GATEWAY_MODE=all` — every Jackett request uses the upstream.
+* `GATEWAY_CONNECT_TIMEOUT` — connection timeout in seconds.
+* `GATEWAY_BYPASS` — extra hosts that always go directly (the internal
+  compose services are always bypassed).
+* Removing `secrets/gateway.env` (or choosing **Disable the gateway** in the
+  installer) points Jackett back at a direct connection and stops the
+  `gateway-proxy` container.
 * A loopback upstream address is rewritten to the configured server IP
   address, because a container cannot reach the host's `127.0.0.1`.
 
@@ -694,13 +712,15 @@ install and does not mean media-api is broken.
    `/api/v2.0/indexers`), so no tracker list is hardcoded here.  After a
    successful add, the installer also appends the indexer to media-api's
    allowlist and restarts media-api, so it appears in search immediately.
-   The installer generates Jackett's admin password and sets it through
-   Jackett's own API; the password is printed in the summary and stored in
-   `secrets/credentials.txt`.  Manual runs can pass it through
-   `JACKETT_ADMIN_PASSWORD`.  Private indexers are never asked for their
-   account password in the terminal: the tool prints
-   `http://YOUR_SERVER_IP:9117/UI/Dashboard` and the admin password, and you add
-   the indexer in the browser.  For indexers with a captcha the tool starts a
+   The installer generates Jackett's admin password (or uses yours, or turns
+   it off) and sets it through Jackett's own API; the password is printed in
+   the summary and stored in `secrets/credentials.txt`.  The tool reads it
+   from `secrets/secrets.json`, so a manual run does not prompt for it.
+   `JACKETT_ADMIN_PASSWORD` can still override it.  Private indexers are never
+   asked for their account password in the terminal: the tool prints
+   `http://YOUR_SERVER_IP:9117/UI/Dashboard` and the admin password (or notes
+   that no password is set), and you add the indexer in the browser.  For
+   indexers with a captcha the tool starts a
    temporary local page with the image and a code box, prints its local URL, and
    continues as soon as you submit the code (the terminal prompt still works
    too).  Some trackers (RuTracker, for example) do not expose the captcha
