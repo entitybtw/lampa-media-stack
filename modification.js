@@ -175,6 +175,25 @@
       // long movie does not keep every played fragment in memory.
       var back = Number(next.backBufferLength);
       next.backBufferLength = isFinite(back) && back > 0 ? Math.max(back, 90) : 90;
+      // A seek starts a fresh ffmpeg window, so the first fragment can take
+      // many seconds to appear.  hls.js defaults to a 10-second
+      // time-to-first-byte and Lampa shows even non-fatal hls.js errors in
+      // its info panel; a slow window therefore looked like fragLoadError.
+      // Wait for the on-demand fragment instead of retrying it while ffmpeg
+      // is still encoding it.
+      var fragPolicy = {
+        default: {
+          maxTimeToFirstByteMs: 62000,
+          maxLoadTimeMs: 120000,
+          timeoutRetry: { maxNumRetry: 2, retryDelayMs: 500, maxRetryDelayMs: 4000 },
+          errorRetry: { maxNumRetry: 6, retryDelayMs: 500, maxRetryDelayMs: 8000 }
+        }
+      };
+      next.fragLoadPolicy = fragPolicy;
+      // Older hls.js builds read the flat keys instead of load policies.
+      next.fragLoadingTimeOut = Math.max(Number(next.fragLoadingTimeOut) || 0, 62000);
+      next.fragLoadingMaxRetry = Math.max(Number(next.fragLoadingMaxRetry) || 0, 6);
+      next.fragLoadingRetryDelay = 500;
       Hls.DefaultConfig = next;
       Hls.__mediaTuned = true;
     } catch (e) {}
@@ -209,15 +228,23 @@
     listener.send = function (name, data) {
       if (name === 'error' && data) {
         var text = String(data.error || '');
+        var local = isLocalPlayerUrl();
         if (/bufferStalledError/i.test(text)) {
           // A transient underrun is not an error for an on-demand stream.
           if (!data.fatal) return;
           // hls.js gave up nudging: move the playhead past the hole and keep
           // watching instead of showing the fatal noise screen.
-          if (isLocalPlayerUrl()) {
+          if (local) {
             recoverBufferStall();
             return;
           }
+        }
+        // hls.js retries non-fatal fragment failures itself.  Lampa shows
+        // every error in its info panel, including these, so an on-demand
+        // fragment that is still being encoded looked like a playback error.
+        if (local && !data.fatal &&
+            /(fragLoadError|fragLoadTimeOut|fragParsingError)/i.test(text)) {
+          return;
         }
       }
       return send.apply(this, arguments);
@@ -4054,6 +4081,10 @@
     item.quality = source.quality || buildLocalQuality(source);
     item.direct = source.direct;
     item._localSource = source;
+    // Playlist rows are played directly by Lampa (next/previous episode), not
+    // through startLocalLampa, so they need the same generous HLS timeouts.
+    item.hls_manifest_timeout = 65000;
+    item.hls_retry_timeout = 120000;
   }
 
   function buildLocalPlaylist(card, season, episodes) {

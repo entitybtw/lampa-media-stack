@@ -946,10 +946,14 @@ legacy-окна copy/encode, описанные ниже; плагин её бо
 
 Фрагменты готовятся по запросу, поэтому hls.js может ненадолго опустеть буфер,
 пока ffmpeg пишет следующий фрагмент. Плагин поднимает `maxBufferLength` до
-60 с (`maxMaxBufferLength` 600 с, back buffer 90 с), не пропускает нефатальные
-события `bufferStalledError` / `bufferSeekOverHole` / `bufferNudgeOnStall` в
-панель ошибок Lampa, а если hls.js всё же сообщает фатальный stall на локальном
-URL — переставляет позицию за дыру вместо экрана ошибки.
+60 с (`maxMaxBufferLength` 600 с, back buffer 90 с) и время до первого байта
+фрагмента до 62 с (`hls_manifest_timeout` 65 с), чтобы перемотка в новое окно
+ffmpeg не считалась сбойным фрагментом. Нефатальные события
+`bufferStalledError` / `bufferSeekOverHole` / `bufferNudgeOnStall` и
+`fragLoadError` / `fragLoadTimeOut` / `fragParsingError` не попадают в панель
+ошибок Lampa, пока hls.js повторяет запрос; если hls.js всё же сообщает
+фатальный stall на локальном URL — переставляет позицию за дыру вместо экрана
+ошибки.
 
 GPU не нужен. На 4-ядерном хосте encode для 4K HEVC идёт примерно на
 0,7–1,2× реального времени в зависимости от сцены; очень высокобитрейтные

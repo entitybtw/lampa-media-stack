@@ -935,10 +935,13 @@ torrent share one resume point.
 
 Because fragments are produced on demand, hls.js can briefly run out of buffer
 while ffmpeg writes the next one. The plugin raises `maxBufferLength` to 60 s
-(`maxMaxBufferLength` 600 s, 90 s back buffer), keeps non-fatal
-`bufferStalledError` / `bufferSeekOverHole` / `bufferNudgeOnStall` events away
-from Lampa's error panel, and if hls.js still reports a fatal stall on a local
-URL it nudges the playhead past the hole instead of showing the error screen.
+(`maxMaxBufferLength` 600 s, 90 s back buffer) and the fragment
+time-to-first-byte to 62 s (`hls_manifest_timeout` 65 s), so a seek into a
+fresh ffmpeg window is not mistaken for a failed fragment. Non-fatal
+`bufferStalledError` / `bufferSeekOverHole` / `bufferNudgeOnStall` and
+`fragLoadError` / `fragLoadTimeOut` / `fragParsingError` events are kept away
+from Lampa's error panel while hls.js retries; a fatal stall on a local URL
+nudges the playhead past the hole instead of showing the error screen.
 
 No GPU is required. On a 4-core box encode runs around 0.7–1.2× realtime for
 4K HEVC depending on the scene; very high-bitrate 4K HDR/Dolby Vision remuxes
