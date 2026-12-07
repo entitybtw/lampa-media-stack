@@ -241,7 +241,9 @@ curl -fsSL https://git.entitybtw.ru/entitybtw/lampa-media-stack/raw/main/install
 ```
 
 * В TorrServer прописан **один** Torznab-адрес:
-  `http://YOUR_LAN_IP:8099/torznab/api`.
+  `http://YOUR_LAN_IP:8099/torznab/api`. Установщик записывает его при
+  установке и обновлении, поэтому поиск в самом TorrServer использует те же
+  индексы, что и Lampa.
 * media-api параллельно опрашивает все включённые индексы Jackett и (опционально) публичный мета-поиск,
   затем объединяет результаты.
 * qBittorrent качает в `content/.incoming`; media-api переносит готовые
@@ -1377,8 +1379,10 @@ docker compose up -d
 Запустите установщик и выберите **«Обновить софт и плагин»** (пункт 6 меню).
 Он заменит `media_api.py`, `player.html`, `modification.js`, `health.sh`,
 остальные скрипты и systemd-юниты, перегенерирует `setup.js` и перезапустит
-только изменившееся. Если обновляете вручную, замените эти файлы, заново
-запустите `prepare-lampa.py`, перезапустите `media-api` и перезагрузите Lampa.
+только изменившееся. Ещё он прописывает TorrServer адрес поиска media-api,
+не трогая остальные настройки TorrServer. Если обновляете вручную, замените
+эти файлы, заново запустите `prepare-lampa.py`, перезапустите `media-api` и
+перезагрузите Lampa.
 
 ### Резервные копии
 

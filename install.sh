@@ -1512,6 +1512,84 @@ rebuild_torrserver() {
   cd "$ROOT" && $COMPOSE build torrserver && $COMPOSE up -d torrserver
 }
 
+# Point TorrServer's own search at media-api's aggregate Torznab feed.  Lampa
+# searches media-api directly, but TorrServer's web UI and its mobile clients
+# use TorrServer's Torznab client.  Keeping both on the same feed means
+# indexers only have to be added in Jackett.  Existing user entries are kept
+# and the settings are only written when something is missing.
+configure_torrserver_torznab() {
+  _ts_base="http://127.0.0.1:${TORRSERVER_PORT:-8090}"
+  _ts_host="http://${LAN_IP}:${MEDIA_API_PORT}/torznab/api"
+  _ts_tries=0
+  while [ "$_ts_tries" -lt 30 ]; do
+    curl -fsS --max-time 2 "$_ts_base/echo" >/dev/null 2>&1 && break
+    _ts_tries=$((_ts_tries + 1))
+    sleep 1
+  done
+  [ "$_ts_tries" -lt 30 ] || return 0
+
+  _ts_out=$(python3 - "$_ts_base" "$_ts_host" "$MEDIA_API_PORT" <<'PY' 2>&1
+import json
+import sys
+import urllib.parse
+import urllib.request
+
+base, host, api_port = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+def post(payload):
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(base + "/settings", data=data, headers={
+        "Content-Type": "application/json",
+    })
+    with urllib.request.urlopen(request, timeout=15) as response:
+        body = response.read().decode("utf-8", "replace")
+    return json.loads(body) if body.strip() else None
+
+
+try:
+    sets = post({"action": "get"})
+except Exception as exc:
+    print("settings are not readable (%s)" % str(exc)[:120])
+    raise SystemExit(0)
+if not isinstance(sets, dict):
+    print("settings are not readable")
+    raise SystemExit(0)
+
+
+def ours(entry):
+    try:
+        parsed = urllib.parse.urlparse(str(entry.get("Host") or ""))
+        port = parsed.port
+    except ValueError:
+        return False
+    return parsed.path.rstrip("/") == "/torznab/api" and str(port or "") == api_port
+
+
+urls = [u for u in (sets.get("TorznabUrls") or []) if isinstance(u, dict)]
+if sets.get("EnableTorznabSearch") and any(ours(u) for u in urls):
+    raise SystemExit(0)
+
+keep = [u for u in urls if not ours(u)]
+keep.append({
+    "Host": host,
+    "Key": "media",
+    "Name": "Media",
+    "Categories": "",
+    "CatType": "default",
+})
+sets["EnableTorznabSearch"] = True
+sets["TorznabUrls"] = keep
+try:
+    post({"action": "set", "sets": sets})
+except Exception as exc:
+    print("settings could not be written (%s)" % str(exc)[:120])
+PY
+) || true
+  [ -n "$_ts_out" ] && warn2 "TorrServer: $_ts_out" "TorrServer: $_ts_out"
+  return 0
+}
+
 # Recreate the dispatcher so it picks up a rewritten gateway.env.
 compose_reload_gateway() {
   [ "$GATEWAY_ENABLED" = "1" ] || return 0
@@ -3224,6 +3302,7 @@ fresh_install() {
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
   start_media_api || true
+  configure_torrserver_torznab
 
   ensure_jackett_ready
   log2 "Проверяю стек..." "Checking the stack..."
@@ -3316,6 +3395,7 @@ existing_install() {
     systemctl restart media-api.service >/dev/null 2>&1 || true
   fi
   start_media_api || true
+  configure_torrserver_torznab
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
   MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
@@ -3390,6 +3470,7 @@ settings_install() {
     systemctl restart media-api.service >/dev/null 2>&1 || true
   fi
   start_media_api || true
+  configure_torrserver_torznab
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
   MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
@@ -3427,8 +3508,8 @@ update_questionnaire() {
 
   lprintf '\n  Обновятся media-api, плеер, плагин Lampa, setup.js, скрипты и systemd-службы.\n' \
     '\n  media-api, the player, the Lampa plugin, setup.js, the scripts and the systemd units will be updated.\n'
-  lprintf '  Настройки, секреты, индексы и медиатека останутся без изменений.\n' \
-    '  Settings, secrets, indexers and the media library will be left unchanged.\n'
+  lprintf '  Настройки, секреты, индексы и медиатека останутся без изменений;\n  TorrServer получит адрес поиска media-api.\n' \
+    '  Settings, secrets, indexers and the media library are left unchanged;\n  TorrServer gets the media-api search address.\n'
 }
 
 update_install() {
@@ -3490,6 +3571,7 @@ update_install() {
     systemctl restart media-api.service >/dev/null 2>&1 || true
   fi
   start_media_api || true
+  configure_torrserver_torznab
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
   if MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \

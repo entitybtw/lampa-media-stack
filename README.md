@@ -231,7 +231,8 @@ to their respective rights holders and are shown for illustration only.*
 ```
 
 * TorrServer is configured with **one** Torznab URL:
-  `http://YOUR_LAN_IP:8099/torznab/api`.
+  `http://YOUR_LAN_IP:8099/torznab/api`. The installer writes it on install
+  and on update, so TorrServer's own search uses the same indexers as Lampa.
 * media-api fans the query out to the selected Jackett indexers in parallel
   and, when configured, to an optional public meta-search, then merges the
   results.
@@ -1359,8 +1360,9 @@ Jackett key changed.
 Run the installer and choose **Update software and plugin** (menu option 6).
 It replaces `media_api.py`, `player.html`, `modification.js`, `health.sh`, the
 other scripts and the systemd units, regenerates `setup.js` and restarts only
-what changed. If you prefer to do it by hand, replace those files, run
-`prepare-lampa.py` again, restart `media-api` and reload Lampa.
+what changed. It also points TorrServer's Torznab search at media-api without
+touching the other TorrServer settings. If you prefer to do it by hand, replace
+those files, run `prepare-lampa.py` again, restart `media-api` and reload Lampa.
 
 ### Backups
 

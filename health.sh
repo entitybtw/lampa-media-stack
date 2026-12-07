@@ -53,10 +53,36 @@ if [ "$JELLYFIN_ENABLED" = "1" ]; then
   check "Jellyfin" "http://127.0.0.1:$JELLYFIN_PORT/health"
 fi
 check "TorrServer" "http://127.0.0.1:$TORRSERVER_PORT/echo"
+
+# TorrServer's built-in Rutor search is optional and off by default, so it must
+# not fail the stack.  Its Torznab client is what the installer points at
+# media-api; when it is enabled it is a useful second end-to-end check.
+ts_settings=$(curl -sS --max-time 10 -X POST -H 'Content-Type: application/json' \
+  -d '{"action":"get"}' "http://127.0.0.1:$TORRSERVER_PORT/settings" 2>/dev/null || true)
+ts_torznab=$(python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("unknown"); sys.exit(0)
+urls = d.get("TorznabUrls") or []
+print("on" if d.get("EnableTorznabSearch") and urls else "off")
+' <<<"$ts_settings" 2>/dev/null || echo unknown)
 if [ "$QUICK" = "1" ]; then
-  echo "skip  TorrServer search (quick mode)"
+  echo "skip  TorrServer Torznab (quick mode)"
+elif [ "$ts_torznab" = "off" ]; then
+  echo "skip  TorrServer Torznab (not configured; Lampa searches through media-api)"
+elif [ "$ts_torznab" = "unknown" ]; then
+  echo "warn  TorrServer Torznab (settings are not readable)"
 else
-  check "TorrServer search" "http://127.0.0.1:$TORRSERVER_PORT/search/?query=%D0%BC%D0%B0%D1%82%D1%80%D0%B8%D1%86%D0%B0" '"Title"'
+  ts_answer=$(curl -sS --max-time 120 \
+    "http://127.0.0.1:$TORRSERVER_PORT/torznab/search/?query=%D0%9A%D1%83%D1%85%D0%BD%D1%8F" 2>/dev/null || true)
+  if python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if isinstance(d,list) and d else 1)' \
+       <<<"$ts_answer" 2>/dev/null; then
+    echo "ok    TorrServer Torznab"
+  else
+    echo "warn  TorrServer Torznab (enabled but returned no releases)"
+  fi
 fi
 
 indexer_dir="$MEDIA_ROOT/jackett/config/Jackett/Indexers"
@@ -89,31 +115,30 @@ else
   check "Jackett" "http://127.0.0.1:$JACKETT_PORT/api/v2.0/indexers/all/results/torznab/api?apikey=${jackett_key}&t=caps" "<caps>"
 fi
 
-# The aggregate feed should answer with at least one release.  A cold indexer
-# can legitimately miss the first query, so try a few titles.
+# The aggregate feed should answer with at least one release.  This is the
+# same path Lampa uses: media-api fans the query out to Jackett.  A cold
+# indexer can legitimately miss the first query, so try a few titles.
 sources=""
 if [ "$indexer_count" -eq 0 ]; then
   echo "skip  Sources (no indexers configured yet)"
 elif [ "$QUICK" = "1" ]; then
   echo "skip  Sources (quick mode)"
 else
-for query in \
-  "%D0%9C%D0%B5%D0%BD%D1%82%D0%B0%D0%BB%D0%B8%D1%81%D1%82" \
-  "%D0%9A%D1%83%D1%85%D0%BD%D1%8F" \
-  "%D0%A8%D0%B5%D1%80%D0%BB%D0%BE%D0%BA"; do
-  part=$(curl -fsS --max-time 120 "http://127.0.0.1:$TORRSERVER_PORT/torznab/search/?query=$query" 2>/dev/null || true)
+for query in "Менталист" "Кухня" "Шерлок"; do
+  part=$(curl -fsS --max-time 120 --get --data-urlencode "q=$query" \
+    "http://127.0.0.1:$MEDIA_API_PORT/torznab/api" 2>/dev/null || true)
   sources="$sources
 $part"
   grep -q "<item>" <<<"$sources" && break
 done
 if [ -z "$sources" ]; then
-  echo "FAIL  Sources  (no answer)"
+  echo "FAIL  Sources  (no answer from media-api)"
   fail=1
 elif ! grep -q "<item>" <<<"$sources"; then
-  echo "FAIL  Sources  (no releases)"
+  echo "FAIL  Sources  (media-api returned no releases)"
   fail=1
 else
-  echo "ok    Sources (aggregate feed returns releases)"
+  echo "ok    Sources (media-api returns releases)"
 fi
 fi
 
@@ -236,7 +261,8 @@ cyrillic=""
 if [ "$QUICK" = "1" ]; then
   echo "skip  Cyrillic search (quick mode)"
 else
-cyrillic=$(curl -fsS --max-time 120 "http://127.0.0.1:$TORRSERVER_PORT/torznab/search/?query=%D0%9C%D0%B5%D0%BD%D1%82%D0%B0%D0%BB%D0%B8%D1%81%D1%82" 2>/dev/null || true)
+cyrillic=$(curl -fsS --max-time 120 --get --data-urlencode "q=Менталист" \
+  "http://127.0.0.1:$MEDIA_API_PORT/torznab/api" 2>/dev/null || true)
 if grep -q "Менталист" <<<"$cyrillic"; then
   echo "ok    Cyrillic search"
 else
