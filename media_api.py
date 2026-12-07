@@ -4262,6 +4262,17 @@ def ensure_vod_segment(key, index):
         if _vod_ready(key, index):
             return _hls_dir(key) / _vod_segment_name(index)
         job = _hls_jobs.get(key)
+        if job:
+            job_meta = job.get("meta") or {}
+            start_index = int(job_meta.get("start_index", 0))
+            window = float(job_meta.get("window", 0))
+            segment = max(1, int(job_meta.get("segment") or TRANSCODE_SEGMENT))
+            end_index = start_index + int(math.ceil(window / segment))
+            if not (start_index <= index < end_index):
+                # Another request moved the window to a different position.
+                # This fragment will not appear here; let the client retry
+                # instead of holding the request for the full timeout.
+                break
         if job and job.get("proc") and job["proc"].poll() is not None:
             # The window ended without this fragment.  One retry is enough;
             # a second request will start a fresh window.
