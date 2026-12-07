@@ -3287,13 +3287,61 @@ def _stream_duration(stream):
     return 0.0
 
 
+def _last_video_end(path, hint):
+    """Return the end timestamp of the last video packet near *hint*.
+
+    Some containers carry no usable per-stream duration.  The container length
+    can then include an audio or subtitle tail with no video, and the final
+    VOD fragment would start after the last frame.  Reading packets does not
+    decode video, so even the wide fallback stays cheap.
+    """
+    if not os.path.exists(FFPROBE):
+        return 0.0
+    try:
+        hint = float(hint or 0.0)
+    except (TypeError, ValueError):
+        hint = 0.0
+    if hint <= 0:
+        return 0.0
+    for span in (30.0, 300.0):
+        start = max(0.0, hint - span)
+        end = hint + 1.0
+        try:
+            proc = subprocess.run(
+                [FFPROBE, "-v", "error", "-select_streams", "v:0",
+                 "-read_intervals", "%.3f%%%.3f" % (start, end),
+                 "-show_entries", "packet=pts_time,duration_time",
+                 "-of", "csv=p=0", str(path)],
+                capture_output=True, text=True, timeout=15,
+            )
+        except Exception:
+            continue
+        latest = 0.0
+        for line in (proc.stdout or "").splitlines():
+            parts = line.strip().split(",")
+            try:
+                pts = float(parts[0])
+            except (ValueError, IndexError):
+                continue
+            duration = 0.0
+            if len(parts) > 1:
+                try:
+                    duration = float(parts[1])
+                except ValueError:
+                    duration = 0.0
+            latest = max(latest, pts + max(0.0, duration))
+        if latest > 0:
+            return latest
+    return 0.0
+
+
 def probe_media(path):
     """Return the streams that matter for browser playback."""
     path = Path(path)
     size, mtime = _file_stamp(path)
-    # ``p2`` invalidates cache entries written before stream durations were
-    # recorded, so installs upgrading to the tail fix probe again.
-    cache_key = "%s|%d|%d|p2" % (str(path), size, mtime)
+    # ``p3`` invalidates cache entries written before the last-video-end
+    # fallback was recorded, so those files are probed once more.
+    cache_key = "%s|%d|%d|p3" % (str(path), size, mtime)
     _load_probe_cache()
     with _probe_lock:
         cached = _probe_cache.get(cache_key)
@@ -3377,6 +3425,11 @@ def probe_media(path):
         info["duration"] = float((data.get("format") or {}).get("duration") or 0)
     except (TypeError, ValueError):
         info["duration"] = 0.0
+    video = info.get("video")
+    if video and float(video.get("duration") or 0) <= 0 and info["duration"] > 0:
+        # Cache the real video end so switching audio or quality does not run
+        # the tail probe again for the same file.
+        video["duration"] = _last_video_end(path, info["duration"])
     info["ok"] = bool(info["video"])
     if info["ok"]:
         # Only remember successful probes.  Caching a transient failure used
@@ -3506,7 +3559,7 @@ def _query_mode(query):
 def hls_key(path, audio_index=None, mode="encode", start=0.0, vod=False, width=None):
     size, mtime = _file_stamp(path)
     profile = _copy_profile() if mode == "copy" else _hls_profile(width)
-    raw = "%s|%d|%d|%s|%s|%s|%.3f|%s|v2" % (
+    raw = "%s|%d|%d|%s|%s|%s|%.3f|%s|v3" % (
         Path(path).resolve(),
         size,
         mtime,
@@ -3885,14 +3938,22 @@ def _hls_vod_meta(path, info=None, audio_index=None, width=None):
         duration = 0.0
     video = info.get("video") or {}
     # Container duration is the longest stream.  A few remuxes carry an audio
-    # track that runs past the video; using the container length then made the
-    # playlist advertise fragments for a part of the file that has no video,
+    # or subtitle track that runs past the video; using the container length
+    # then made the playlist advertise a fragment after the last video frame,
     # so the final fragment 404'd and hls.js raised fragLoadError at the end.
+    # Prefer the video duration even for a small difference: a 0.4 s overshoot
+    # is enough to put the last segment boundary exactly at EOF.
     try:
         video_duration = float(video.get("duration") or 0.0)
     except (TypeError, ValueError):
         video_duration = 0.0
-    if video_duration > 0 and (duration <= 0 or duration - video_duration > 1.0):
+    if video_duration <= 0:
+        # No usable per-stream duration: read the last video packets instead
+        # of trusting a container length that may include a long audio tail.
+        video_duration = _last_video_end(path, duration)
+        if video_duration > 0:
+            video["duration"] = video_duration
+    if video_duration > 0 and (duration <= 0 or duration - video_duration > 0.05):
         duration = video_duration
     if audio_index is None:
         audio_index = _pick_audio_index(info)
@@ -3940,20 +4001,37 @@ def _vod_ready(key, index):
         return False
 
 
-# A fragment shorter than this is folded into the previous one.  ffmpeg can
-# skip an almost empty tail segment, leaving a 404 at the very end of a file.
-VOD_MIN_TAIL = 0.35
+def _refresh_vod_markers(key):
+    """Mark fragments from a finished VOD job before judging it failed.
+
+    ffmpeg can exit between the watcher's ticks.  Without this, a request
+    arriving just after the process exits sees no .ready marker and either
+    starts the same window again or returns 404 for the final fragment.
+    """
+    job = _hls_jobs.get(key)
+    if not job:
+        return
+    proc = job.get("proc")
+    try:
+        if proc and proc.poll() is None:
+            return
+    except Exception:
+        pass
+    playlist = job.get("playlist")
+    if playlist:
+        _mark_ready_segments(_hls_dir(key), playlist)
 
 
+# A fragment shorter than a full segment is the one ffmpeg is most likely to
+# drop when the container runs slightly past the last video frame.  Fold the
+# final partial segment into the previous one instead of advertising a tiny
+# fragment that may never be produced.
 def _vod_index_count(meta):
     duration = float(meta.get("duration") or 0.0)
     segment = max(1, int(meta.get("segment") or TRANSCODE_SEGMENT))
     if duration <= 0:
         return 0
-    count = int(math.ceil(duration / segment))
-    if count > 1 and duration - (count - 1) * segment < VOD_MIN_TAIL:
-        count -= 1
-    return count
+    return max(1, int(duration // segment))
 
 
 def _vod_segment_duration(meta, index):
@@ -4096,6 +4174,7 @@ def _vod_job_last_index(key):
     job = _hls_jobs.get(key)
     if not job:
         return -1
+    _refresh_vod_markers(key)
     directory = _hls_dir(key)
     start_index = int((job.get("meta") or {}).get("start_index", 0))
     window = float((job.get("meta") or {}).get("window", 0))
@@ -4120,6 +4199,9 @@ def ensure_vod_segment(key, index):
         return _hls_dir(key) / _vod_segment_name(index)
 
     with _hls_lock:
+        if _vod_ready(key, index):
+            return _hls_dir(key) / _vod_segment_name(index)
+        _refresh_vod_markers(key)
         if _vod_ready(key, index):
             return _hls_dir(key) / _vod_segment_name(index)
         job = _hls_jobs.get(key)
@@ -4157,6 +4239,9 @@ def ensure_vod_segment(key, index):
 
     deadline = time.time() + 60.0
     while time.time() < deadline:
+        if _vod_ready(key, index):
+            return _hls_dir(key) / _vod_segment_name(index)
+        _refresh_vod_markers(key)
         if _vod_ready(key, index):
             return _hls_dir(key) / _vod_segment_name(index)
         job = _hls_jobs.get(key)
@@ -4450,11 +4535,12 @@ def hls_status(key, meta=None):
         job = _hls_jobs.get(key)
         running = bool(job and job.get("proc") and job["proc"].poll() is None)
         total = float(meta.get("duration") or 0.0)
+        covered = sum(_vod_segment_duration(meta, i) for i in range(ready))
         return {
             "key": key,
             "state": "preparing" if ready < count else "ready",
             "segments": ready,
-            "duration": round(min(total, ready * float(meta.get("segment") or 0)), 1),
+            "duration": round(min(total, covered), 1),
             "total": round(total, 1),
             "start": 0.0,
             "percent": round(ready / count * 100.0, 1) if count else 0.0,

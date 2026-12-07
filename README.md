@@ -910,13 +910,16 @@ torrent share one resume point.
   source width.
 * `GET /hls/index.m3u8?key=&token=` returns a VOD playlist that lists every
   fragment up front with `#EXT-X-ENDLIST`, so hls.js knows the real duration
-  and can seek anywhere immediately.
-* `GET /hls/segment?key=&index=&name=&token=` waits up to 18 seconds for the
-  fragment and supports Range. If it is missing, the server starts ffmpeg at
-  that absolute segment index (`-start_number`), producing
-  `MEDIA_HLS_VOD_JOB_SEGMENTS` segments (30 by default) and prefetching
-  `MEDIA_HLS_VOD_JOB_AHEAD` (8) more. Fragments from earlier windows stay on
-  disk, so seeking back is instant.
+  and can seek anywhere immediately. The session duration follows the video
+  stream, so a longer audio or subtitle track cannot advertise a final
+  fragment past the last frame. A partial last segment is folded into the
+  previous one, which keeps the final request inside the file.
+* `GET /hls/segment?key=&index=&name=&token=` waits up to 60 seconds for a
+  VOD fragment (18 seconds for windowed sessions) and supports Range. If it
+  is missing, the server starts ffmpeg at that absolute segment index
+  (`-start_number`), producing `MEDIA_HLS_VOD_JOB_SEGMENTS` segments (30 by
+  default) and prefetching `MEDIA_HLS_VOD_JOB_AHEAD` (8) more. Fragments from
+  earlier windows stay on disk, so seeking back is instant.
 * `GET /hls/init?key=&token=` serves the fMP4 initialization segment.
 * `GET /hls/status?key=&token=` reports ready fragments, produced duration and
   percent.
