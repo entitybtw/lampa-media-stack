@@ -82,8 +82,16 @@ to their respective rights holders and are shown for illustration only.*
 
 * Replaces Lampa’s torrent parser with one that understands Russian titles,
   original titles, transliteration, seasons and episode packs.
-* Scores releases by title/year match, quality, seeders and Russian audio,
-  and filters out CAM/TS, samples, audiobooks, music and dead torrents.
+* On the first automatic playback it asks which voice-over and quality you
+  want, remembers them, and applies them to every later launch. Both can be
+  changed later in **Автозапуск / Autoplay** in the main menu or from a
+  library item’s action menu.
+* A configurable priority list controls the search variants: exact query,
+  original title, localized title, synonyms, transliteration, Arabic/Roman
+  numerals, articles, season and year. Variants can be disabled or reordered.
+* Scores releases by title/year match, the chosen quality and voice-over,
+  seeders and health, and filters out CAM/TS, samples, audiobooks, music and
+  dead torrents.
 * For series it selects the right file inside a season pack and resumes from
   the last unfinished episode (`Lampa.Timeline`).
 * Automatically enables TorrServer GStreamer transcoding when available.
@@ -1071,8 +1079,10 @@ is instant when the file is already browser-compatible.
 
 Use **Определить заново… / Re-identify** on a folder or file:
 
-1. Choose **Movie** or **Series**.
-2. Enter title (required), year, TMDB ID and IMDB ID (optional).
+1. Search the TMDB catalogue with the current title. Results show the
+   localized title, original title, year and movie/series type.
+2. Pick a result, or choose **Enter manually** to type title (required),
+   year, TMDB ID and IMDB ID (optional).
 3. The server:
    * moves the item to the correct library root if the type changed;
    * renames the folder to `Title (Year) [tmdbid-…]` / `[imdbid-…]`;

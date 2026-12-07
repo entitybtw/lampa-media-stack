@@ -2314,6 +2314,27 @@
     );
   }
 
+  // Lampa defaults to its own on-screen keyboard, which also swallows real
+  // keystrokes in the desktop/electron builds.  Use the integrated (native)
+  // input there and keep the on-screen keyboard for TV remotes.
+  function inputKeyboardMode() {
+    var mode = 'lampa';
+    try {
+      var platform = window.Lampa && Lampa.Platform;
+      if (platform) {
+        var desktop = false;
+        if (platform.desktop) desktop = platform.desktop();
+        if (!desktop && platform.is) {
+          desktop = platform.is('browser') || platform.is('electron');
+        }
+        if (!desktop && platform.macOS) desktop = platform.macOS();
+        if (!desktop && platform.screen) desktop = platform.screen('mobile');
+        if (desktop) mode = 'integrate';
+      }
+    } catch (e) {}
+    return mode;
+  }
+
   function promptText(title, value, callback) {
     var before = controllerName();
     if (window.Lampa && Lampa.Input && Lampa.Input.edit) {
@@ -2322,7 +2343,7 @@
           title: title,
           value: value || '',
           nosave: true,
-          keyboard: 'lampa'
+          keyboard: inputKeyboardMode()
         },
         function (result) {
           restoreController(before);
@@ -2346,7 +2367,7 @@
           title: title,
           value: value || '',
           nosave: true,
-          keyboard: 'lampa'
+          keyboard: inputKeyboardMode()
         },
         function (result) {
           restoreController(before);
@@ -2357,6 +2378,347 @@
       var answer = window.prompt(title, value || '');
       callback(answer === null ? '' : String(answer).trim());
     }
+  }
+
+  // ------------------------------------------------------------------
+  // autoplay preferences and search priority
+  // ------------------------------------------------------------------
+
+  var AUTOPLAY_PREFS_KEY = 'media_autoplay_prefs_v1';
+  var QUERY_VARIANTS_KEY = 'media_query_variants_v1';
+  var prefsAsking = false;
+  var prefsWaiters = [];
+
+  var AUDIO_PREFS = [
+    { value: 'ru', title: 'Русская озвучка', subtitle: 'Дубляж, многоголосая или одноголосая' },
+    { value: 'original', title: 'Оригинальная дорожка', subtitle: 'Без русской озвучки' },
+    { value: 'any', title: 'Любая', subtitle: 'Главное — совпадение названия' }
+  ];
+
+  var QUALITY_PREFS = [
+    { value: '1080p', title: '1080p', subtitle: 'Баланс качества и скорости' },
+    { value: '2160p', title: '4K / 2160p', subtitle: 'Максимальное качество' },
+    { value: '720p', title: '720p', subtitle: 'Меньше размер, быстрее старт' },
+    { value: 'best', title: 'Наилучшее доступное', subtitle: '4K, затем 1080p, затем 720p' }
+  ];
+
+  var QUERY_VARIANT_DEFS = [
+    { key: 'base', title: 'Точный запрос', subtitle: 'Название, с которым открыта карточка', locked: true },
+    { key: 'original', title: 'Оригинальное название', subtitle: 'Английское или исходное имя релиза' },
+    { key: 'localized', title: 'Локализованное название', subtitle: 'Русское название' },
+    { key: 'synonyms', title: 'Синонимы', subtitle: 'Альтернативные названия и часть до двоеточия' },
+    { key: 'translit', title: 'Транслитерация', subtitle: 'Русское название латиницей' },
+    { key: 'numerals', title: 'Цифры и римские числа', subtitle: 'Season IV ↔ Season 4, Часть II ↔ Часть 2' },
+    { key: 'articles', title: 'Артикли', subtitle: 'The Kitchen ↔ Kitchen' },
+    { key: 'season', title: 'Сезон', subtitle: 'S01, season 1, 1 сезон' },
+    { key: 'year', title: 'Год', subtitle: 'Название + год выхода' }
+  ];
+
+  function defaultAutoplayPrefs() {
+    return { audio: 'ru', quality: '1080p' };
+  }
+
+  function loadAutoplayPrefs() {
+    var prefs = null;
+    try {
+      var raw = localStorage.getItem(AUTOPLAY_PREFS_KEY);
+      if (raw) prefs = JSON.parse(raw);
+    } catch (e) {}
+    if (!prefs || typeof prefs !== 'object') return null;
+
+    var audio = String(prefs.audio || '');
+    var quality = String(prefs.quality || '');
+    var okAudio = false;
+    var okQuality = false;
+    for (var i = 0; i < AUDIO_PREFS.length; i++) {
+      if (AUDIO_PREFS[i].value === audio) okAudio = true;
+    }
+    for (var j = 0; j < QUALITY_PREFS.length; j++) {
+      if (QUALITY_PREFS[j].value === quality) okQuality = true;
+    }
+    if (!okAudio || !okQuality) return null;
+    return { audio: audio, quality: quality };
+  }
+
+  function saveAutoplayPrefs(prefs) {
+    try {
+      localStorage.setItem(AUTOPLAY_PREFS_KEY, JSON.stringify({
+        audio: prefs.audio,
+        quality: prefs.quality
+      }));
+    } catch (e) {}
+  }
+
+  function autoplayPrefs() {
+    return loadAutoplayPrefs() || defaultAutoplayPrefs();
+  }
+
+  function audioPrefTitle(value) {
+    for (var i = 0; i < AUDIO_PREFS.length; i++) {
+      if (AUDIO_PREFS[i].value === value) return AUDIO_PREFS[i].title;
+    }
+    return 'Русская озвучка';
+  }
+
+  function qualityPrefTitle(value) {
+    for (var i = 0; i < QUALITY_PREFS.length; i++) {
+      if (QUALITY_PREFS[i].value === value) return QUALITY_PREFS[i].title;
+    }
+    return '1080p';
+  }
+
+  function chooseAutoplayPref(kind, prefs, done) {
+    var source = kind === 'audio' ? AUDIO_PREFS : QUALITY_PREFS;
+    var items = [];
+    for (var i = 0; i < source.length; i++) {
+      items.push({
+        title: source[i].title,
+        subtitle: source[i].subtitle,
+        value: source[i].value,
+        selected: prefs[kind] === source[i].value
+      });
+    }
+    showSelect(
+      kind === 'audio' ? 'Озвучка для автозапуска' : 'Качество для автозапуска',
+      items,
+      function (choice) {
+        if (!choice || !choice.value) return;
+        prefs[kind] = choice.value;
+        done(true);
+      },
+      function () { done(false); }
+    );
+  }
+
+  function openAutoplayWizard(done) {
+    var prefs = loadAutoplayPrefs() || defaultAutoplayPrefs();
+    chooseAutoplayPref('audio', prefs, function (ok) {
+      if (!ok) { done(null); return; }
+      chooseAutoplayPref('quality', prefs, function (ok2) {
+        if (!ok2) { done(null); return; }
+        saveAutoplayPrefs(prefs);
+        toast(
+          'Автозапуск: ' + audioPrefTitle(prefs.audio) + ' · ' + qualityPrefTitle(prefs.quality),
+          4500
+        );
+        done(prefs);
+      });
+    });
+  }
+
+  function ensureAutoplayPrefs(callback) {
+    var prefs = loadAutoplayPrefs();
+    if (prefs) {
+      callback(prefs);
+      return;
+    }
+    if (prefsAsking) {
+      prefsWaiters.push(callback);
+      return;
+    }
+    prefsAsking = true;
+    prefsWaiters.push(callback);
+    openAutoplayWizard(function (chosen) {
+      prefsAsking = false;
+      var waiters = prefsWaiters.slice();
+      prefsWaiters = [];
+      var value = chosen || autoplayPrefs();
+      for (var i = 0; i < waiters.length; i++) {
+        try { waiters[i](value); } catch (e) {}
+      }
+    });
+  }
+
+  function openAutoplaySettings() {
+    var prefs = autoplayPrefs();
+    showSelect(
+      'Автозапуск',
+      [
+        {
+          title: 'Озвучка: ' + audioPrefTitle(prefs.audio),
+          subtitle: 'Приоритет при выборе раздачи',
+          action: 'audio'
+        },
+        {
+          title: 'Качество: ' + qualityPrefTitle(prefs.quality),
+          subtitle: 'Приоритет разрешения',
+          action: 'quality'
+        },
+        {
+          title: 'Приоритет поиска…',
+          subtitle: 'Синонимы, транслитерация и порядок запросов',
+          action: 'queries'
+        },
+        {
+          title: 'Сбросить настройки',
+          subtitle: 'Спросить заново при следующем запуске',
+          action: 'reset'
+        },
+        { title: 'Закрыть', action: 'close' }
+      ],
+      function (choice) {
+        if (!choice) return;
+        if (choice.action === 'audio') {
+          chooseAutoplayPref('audio', prefs, function (ok) {
+            if (ok) {
+              saveAutoplayPrefs(prefs);
+              toast('Озвучка: ' + audioPrefTitle(prefs.audio), 3000);
+            }
+            openAutoplaySettings();
+          });
+        } else if (choice.action === 'quality') {
+          chooseAutoplayPref('quality', prefs, function (ok) {
+            if (ok) {
+              saveAutoplayPrefs(prefs);
+              toast('Качество: ' + qualityPrefTitle(prefs.quality), 3000);
+            }
+            openAutoplaySettings();
+          });
+        } else if (choice.action === 'queries') {
+          openQuerySettings();
+        } else if (choice.action === 'reset') {
+          try { localStorage.removeItem(AUTOPLAY_PREFS_KEY); } catch (e) {}
+          toast('Настройки сброшены — спрошу при следующем запуске', 4000);
+          openAutoplaySettings();
+        }
+      }
+    );
+  }
+
+  function defaultQueryVariants() {
+    var out = [];
+    for (var i = 0; i < QUERY_VARIANT_DEFS.length; i++) out.push(QUERY_VARIANT_DEFS[i].key);
+    return out;
+  }
+
+  function queryVariantDef(key) {
+    for (var i = 0; i < QUERY_VARIANT_DEFS.length; i++) {
+      if (QUERY_VARIANT_DEFS[i].key === key) return QUERY_VARIANT_DEFS[i];
+    }
+    return null;
+  }
+
+  function loadQueryConfig() {
+    var saved = null;
+    try {
+      saved = JSON.parse(localStorage.getItem(QUERY_VARIANTS_KEY) || 'null');
+    } catch (e) {}
+
+    var known = {};
+    var i;
+    for (i = 0; i < QUERY_VARIANT_DEFS.length; i++) {
+      known[QUERY_VARIANT_DEFS[i].key] = true;
+    }
+
+    var savedOrder = [];
+    var enabledList = null;
+    if (saved && Object.prototype.toString.call(saved) === '[object Array]') {
+      savedOrder = saved;
+    } else if (saved && Object.prototype.toString.call(saved.order) === '[object Array]') {
+      savedOrder = saved.order;
+      if (Object.prototype.toString.call(saved.enabled) === '[object Array]') {
+        enabledList = saved.enabled;
+      }
+    }
+
+    var order = [];
+    for (i = 0; i < savedOrder.length; i++) {
+      var key = String(savedOrder[i] || '');
+      if (known[key] && order.indexOf(key) < 0) order.push(key);
+    }
+    var defaults = defaultQueryVariants();
+    for (i = 0; i < defaults.length; i++) {
+      if (order.indexOf(defaults[i]) < 0) order.push(defaults[i]);
+    }
+    var baseIndex = order.indexOf('base');
+    if (baseIndex > 0) {
+      order.splice(baseIndex, 1);
+      order.unshift('base');
+    }
+
+    var enabled = {};
+    for (i = 0; i < QUERY_VARIANT_DEFS.length; i++) {
+      var defKey = QUERY_VARIANT_DEFS[i].key;
+      enabled[defKey] = enabledList ? enabledList.indexOf(defKey) >= 0 : true;
+    }
+    enabled.base = true;
+
+    return { order: order, enabled: enabled };
+  }
+
+  function saveQueryConfig(cfg) {
+    var enabled = [];
+    for (var i = 0; i < cfg.order.length; i++) {
+      if (cfg.enabled[cfg.order[i]]) enabled.push(cfg.order[i]);
+    }
+    try {
+      localStorage.setItem(QUERY_VARIANTS_KEY, JSON.stringify({
+        order: cfg.order,
+        enabled: enabled
+      }));
+    } catch (e) {}
+  }
+
+  function openQuerySettings() {
+    var cfg = loadQueryConfig();
+    var items = [];
+    for (var i = 0; i < cfg.order.length; i++) {
+      var key = cfg.order[i];
+      var def = queryVariantDef(key);
+      if (!def) continue;
+      items.push({
+        title: (i + 1) + '. ' + def.title,
+        subtitle: (cfg.enabled[key] ? 'включено' : 'выключено') + ' · ' + def.subtitle,
+        key: key,
+        action: 'item'
+      });
+    }
+    items.push({ title: 'Готово', action: 'close' });
+
+    showSelect('Приоритет поиска', items, function (choice) {
+      if (!choice || choice.action === 'close') return;
+      openQueryVariantActions(choice.key);
+    });
+  }
+
+  function openQueryVariantActions(key) {
+    var cfg = loadQueryConfig();
+    var def = queryVariantDef(key);
+    if (!def) return;
+    var index = cfg.order.indexOf(key);
+    var items = [];
+
+    if (key !== 'base') {
+      items.push({
+        title: cfg.enabled[key] ? 'Выключить вариант' : 'Включить вариант',
+        action: 'toggle'
+      });
+    }
+    if (key !== 'base' && index > 1) {
+      items.push({ title: 'Поднять приоритет', action: 'up' });
+    }
+    if (key !== 'base' && index < cfg.order.length - 1) {
+      items.push({ title: 'Опустить приоритет', action: 'down' });
+    }
+    items.push({ title: 'Назад', action: 'back' });
+
+    showSelect(def.title, items, function (choice) {
+      if (!choice || choice.action === 'back') {
+        openQuerySettings();
+        return;
+      }
+      if (choice.action === 'toggle') cfg.enabled[key] = !cfg.enabled[key];
+      if (choice.action === 'up' && index > 1) {
+        cfg.order[index] = cfg.order[index - 1];
+        cfg.order[index - 1] = key;
+      }
+      if (choice.action === 'down' && index < cfg.order.length - 1 && index > 0) {
+        cfg.order[index] = cfg.order[index + 1];
+        cfg.order[index + 1] = key;
+      }
+      saveQueryConfig(cfg);
+      openQuerySettings();
+    });
   }
 
   function libraryRootName(kind) {
@@ -4708,19 +5070,39 @@
     );
   }
 
-  function startIdentifyFlow(kind, item) {
-    var token = getToken();
-    if (!token) {
-      ensureAuth(function () { startIdentifyFlow(kind, item); });
-      return;
+  /**
+   * Search TMDB and hand back its grouped results.  Lampa's source already
+   * handles the API key, language and caching, so the catalogue is exactly
+   * the one the rest of the app uses.
+   */
+  function tmdbSearch(query, callback) {
+    var finished = false;
+    var timer = null;
+
+    function finish(groups) {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      callback(groups || []);
     }
-    var parts = libraryNameParts(item.title || item.name);
+
+    try {
+      var tmdb = window.Lampa && Lampa.Api && Lampa.Api.sources && Lampa.Api.sources.tmdb;
+      if (!tmdb || !tmdb.search) return finish([]);
+      tmdb.search({ query: String(query || '') }, finish);
+      timer = setTimeout(function () { finish([]); }, 15000);
+    } catch (e) {
+      finish([]);
+    }
+  }
+
+  function manualIdentifyFlow(kind, item, parts, token) {
     var options = [
       { title: 'Фильм', subtitle: 'Один фильм в папке', value: 'movies' },
       { title: 'Сериал', subtitle: 'Сезоны и серии', value: 'series' },
-      { title: 'Отмена', value: '' }
+      { title: 'Назад', value: '' }
     ];
-    showSelect('Это другое видео?', options, function (choice) {
+    showSelect('Тип видео', options, function (choice) {
       if (!choice || !choice.value) return;
       var targetType = choice.value;
       promptText('Название', parts.title || item.name, function (title) {
@@ -4733,6 +5115,101 @@
         });
       });
     });
+  }
+
+  function openIdentifyCatalogue(kind, item, parts, query, token) {
+    promptText('Поиск фильма или сериала', query, function (searchQuery) {
+      searchQuery = String(searchQuery || '').trim();
+      if (!searchQuery) return;
+
+      toast('Ищу в каталоге…', 3000);
+      tmdbSearch(searchQuery, function (groups) {
+        var items = [];
+        var seen = {};
+
+        for (var g = 0; g < groups.length; g++) {
+          var group = groups[g] || {};
+          var type = String(group.type || '');
+          if (type !== 'movie' && type !== 'tv') continue;
+          var results = group.results || [];
+          for (var i = 0; i < results.length; i++) {
+            var result = results[i] || {};
+            var name = result.title || result.name || '';
+            if (!name) continue;
+            var tmdb = String(result.id || '');
+            var key = type + ':' + tmdb;
+            if (!tmdb || seen[key]) continue;
+            seen[key] = true;
+
+            var original = result.original_title || result.original_name || '';
+            var date = String(result.release_date || result.first_air_date || '');
+            var year = date.slice(0, 4);
+            var meta = [];
+            if (original && original !== name) meta.push(original);
+            meta.push(type === 'tv' ? 'сериал' : 'фильм');
+            if (year) meta.push(year);
+
+            items.push({
+              title: name + (year ? ' (' + year + ')' : ''),
+              subtitle: meta.join(' · '),
+              name: name,
+              year: year,
+              tmdb: tmdb,
+              targetType: type === 'tv' ? 'series' : 'movies'
+            });
+          }
+        }
+
+        items.push({
+          title: 'Искать снова…',
+          subtitle: 'Другое название или оригинальное имя',
+          action: 'again'
+        });
+        items.push({
+          title: 'Ввести вручную…',
+          subtitle: 'Название, год и идентификаторы',
+          action: 'manual'
+        });
+        items.push({ title: 'Отмена', action: 'cancel' });
+
+        showSelect(
+          items.length > 3 ? 'Каталог: ' + searchQuery : 'Ничего не найдено: ' + searchQuery,
+          items,
+          function (choice) {
+            if (!choice || choice.action === 'cancel') return;
+            if (choice.action === 'again') {
+              openIdentifyCatalogue(kind, item, parts, searchQuery, token);
+              return;
+            }
+            if (choice.action === 'manual') {
+              manualIdentifyFlow(kind, item, parts, token);
+              return;
+            }
+            if (!choice.tmdb) return;
+            identifyLibraryItem(
+              kind,
+              item,
+              choice.targetType,
+              choice.name,
+              choice.year,
+              choice.tmdb,
+              '',
+              token
+            );
+          }
+        );
+      });
+    });
+  }
+
+  function startIdentifyFlow(kind, item) {
+    var token = getToken();
+    if (!token) {
+      ensureAuth(function () { startIdentifyFlow(kind, item); });
+      return;
+    }
+    var parts = libraryNameParts(item.title || item.name);
+    openIdentifyCatalogue(kind, item, parts, parts.title || item.name, token);
   }
 
   function attachLibrarySubtitle(kind, item) {
@@ -4864,6 +5341,11 @@
       action: 'retype'
     });
     actions.push({
+      title: 'Настройки автозапуска…',
+      subtitle: 'Озвучка, качество и приоритет поиска',
+      action: 'autoplay'
+    });
+    actions.push({
       title: 'Удалить',
       subtitle: 'Файлы будут удалены с диска',
       action: 'delete'
@@ -4898,6 +5380,10 @@
         }
         if (choice.action === 'identify') {
           startIdentifyFlow(kind, item);
+          return;
+        }
+        if (choice.action === 'autoplay') {
+          openAutoplaySettings();
           return;
         }
         if (choice.action === 'subtitle') {
@@ -7253,6 +7739,18 @@
         page: 1
       });
     });
+
+    var autoplayIcon =
+      '<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+        '<path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z" ' +
+        'stroke="currentColor" stroke-width="1.7"/>' +
+        '<path d="M19.4 13.5a7.7 7.7 0 0 0 0-3l1.7-1.3-1.8-3.1-2 .8a7.6 7.6 0 0 0-2.6-1.5L14.4 3h-3.6l-.3 2.4a7.6 7.6 0 0 0-2.6 1.5l-2-.8-1.8 3.1 1.7 1.3a7.7 7.7 0 0 0 0 3l-1.7 1.3 1.8 3.1 2-.8a7.6 7.6 0 0 0 2.6 1.5l.3 2.4h3.6l.3-2.4a7.6 7.6 0 0 0 2.6-1.5l2 .8 1.8-3.1-1.7-1.3Z" ' +
+        'stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>' +
+      '</svg>';
+    Lampa.Menu.addButton(autoplayIcon, 'Автозапуск', function () {
+      try { Lampa.Menu.close(); } catch (e) {}
+      openAutoplaySettings();
+    });
   }
 
   function installDownloads() {
@@ -7423,6 +7921,61 @@
     return null;
   }
 
+  function romanToArabic(text) {
+    var map = { I: 1, V: 5, X: 10, L: 50, C: 100 };
+    return String(text || '').replace(/\b[IVXLC]{1,6}\b/g, function (token) {
+      var total = 0;
+      for (var i = 0; i < token.length; i++) {
+        var cur = map[token[i]] || 0;
+        var next = map[token[i + 1]] || 0;
+        total += cur < next ? -cur : cur;
+      }
+      return total > 0 && total <= 100 ? String(total) : token;
+    });
+  }
+
+  function arabicToRoman(text) {
+    var table = [
+      [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']
+    ];
+    return String(text || '').replace(/\b(\d{1,2})\b/g, function (match, digits) {
+      var number = parseInt(digits, 10);
+      if (!number || number > 20) return match;
+      var out = '';
+      for (var i = 0; i < table.length; i++) {
+        while (number >= table[i][0]) {
+          out += table[i][1];
+          number -= table[i][0];
+        }
+      }
+      return out || match;
+    });
+  }
+
+  function articleVariants(text) {
+    var value = String(text || '').replace(/\s+/g, ' ').trim();
+    var out = [];
+    if (!value) return out;
+    var stripped = value.replace(/^(the|a|an)\s+/i, '');
+    if (stripped !== value) out.push(stripped);
+    else if (/^[A-Za-z]/.test(value)) out.push('the ' + value);
+    return out;
+  }
+
+  function synonymVariants(text) {
+    var value = String(text || '').replace(/\s+/g, ' ').trim();
+    var out = [];
+    if (!value) return out;
+    var parts = value.split(/\s*[:\-–—]\s+/);
+    if (parts.length > 1 && parts[0].length >= 2) out.push(parts[0]);
+    var clean = value
+      .replace(/\s*[\(\[\{][^\)\]\}]*[\)\]\}]\s*/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (clean && clean !== value) out.push(clean);
+    return out;
+  }
+
   function searchQueries(params) {
     var card = params.movie || {};
     var season = currentSearchSeason(params);
@@ -7431,6 +7984,94 @@
     var year = String(card.release_date || card.first_air_date || '').slice(0, 4);
     var originals = [card.original_name, card.original_title];
     var localized = [card.title, card.name];
+    var titles = [];
+    var buckets = {
+      base: [], original: [], localized: [], synonyms: [],
+      translit: [], numerals: [], articles: [], season: [], year: []
+    };
+
+    function addTitle(value) {
+      value = String(value || '').replace(/\s+/g, ' ').trim();
+      if (!value) return;
+      var key = value.toLowerCase();
+      for (var i = 0; i < titles.length; i++) {
+        if (titles[i].toLowerCase() === key) return;
+      }
+      titles.push(value);
+    }
+
+    function push(bucket, value) {
+      value = String(value || '').replace(/\s+/g, ' ').trim();
+      if (!value) return;
+      var key = value.toLowerCase();
+      var list = buckets[bucket] || [];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].toLowerCase() === key) return;
+      }
+      list.push(value);
+      buckets[bucket] = list;
+    }
+
+    addTitle(base);
+    for (var o = 0; o < originals.length; o++) addTitle(originals[o]);
+    for (var l = 0; l < localized.length; l++) addTitle(localized[l]);
+
+    push('base', base);
+
+    // Foreign indexers index the original (usually English) title, while
+    // other indexers may use the Russian one.  Search both early so a great
+    // release on either side is not missed just because the first query was
+    // "good enough".
+    for (var oi = 0; oi < originals.length; oi++) {
+      var original = originals[oi];
+      if (!original) continue;
+      push('original', original);
+      push('original', original + suffix);
+      if (season) {
+        push('season', original + ' season ' + Number(season));
+        push('season', original + ' S' + pad(season));
+      }
+      if (year) push('year', original + ' ' + year);
+    }
+
+    for (var li = 0; li < localized.length; li++) {
+      var title = localized[li];
+      if (!title) continue;
+      push('localized', title);
+      push('localized', title + suffix);
+      if (season) {
+        push('season', title + ' ' + Number(season) + ' сезон');
+        push('season', title + ' season ' + Number(season));
+      }
+      if (year) push('year', title + ' ' + year);
+    }
+
+    for (var ti = 0; ti < titles.length; ti++) {
+      var value = titles[ti];
+
+      var synonyms = synonymVariants(value);
+      for (var si = 0; si < synonyms.length; si++) push('synonyms', synonyms[si]);
+
+      var latin = translit(value);
+      if (latin && latin !== value) {
+        push('translit', latin);
+        if (season) push('translit', latin + suffix);
+      }
+
+      var roman = romanToArabic(value);
+      if (roman && roman !== value) push('numerals', roman);
+      var arabic = arabicToRoman(value);
+      if (arabic && arabic !== value) push('numerals', arabic);
+      var romanLatin = romanToArabic(latin);
+      if (romanLatin && romanLatin !== latin) push('numerals', romanLatin);
+      var arabicLatin = arabicToRoman(latin);
+      if (arabicLatin && arabicLatin !== latin) push('numerals', arabicLatin);
+
+      var articles = articleVariants(value);
+      for (var ai = 0; ai < articles.length; ai++) push('articles', articles[ai]);
+    }
+
+    var cfg = loadQueryConfig();
     var queries = [];
 
     function add(value) {
@@ -7443,50 +8084,57 @@
       queries.push(value);
     }
 
-    add(base);
-
-    // Foreign indexers index the original (usually English) title, while
-    // other indexers may use the Russian one.  Search both early so a great
-    // release on either side is not missed just because the first query was
-    // "good enough".
-    for (var o = 0; o < originals.length; o++) {
-      var original = originals[o];
-      if (!original) continue;
-      add(original);
-      add(original + suffix);
-      if (year) add(original + ' ' + year);
+    for (var ki = 0; ki < cfg.order.length; ki++) {
+      var bucketKey = cfg.order[ki];
+      if (!cfg.enabled[bucketKey]) continue;
+      var list = buckets[bucketKey] || [];
+      for (var qi = 0; qi < list.length; qi++) add(list[qi]);
     }
 
-    for (var i = 0; i < localized.length; i++) {
-      var title = localized[i];
-      if (!title) continue;
-      add(title);
-      add(title + suffix);
-      if (season) {
-        add(title + ' ' + Number(season) + ' сезон');
-        add(title + ' season ' + Number(season));
-      }
-      if (year) add(title + ' ' + year);
-    }
-
-    add(translit(base));
-    add(translit(base) + suffix);
-
-    return queries.slice(0, 10);
+    if (!queries.length) add(base);
+    return queries.slice(0, 14);
   }
 
   /**
    * Decide whether the first (title-only) query already produced enough
-   * usable releases.  If so we skip the 8 extra queries, which keeps common
-   * titles fast and stops hammering 15+ trackers for every card.
+   * usable releases.  If so we skip the extra priority-list queries, which
+   * keeps common titles fast and stops hammering 15+ trackers for every card.
    */
   function resultsGoodEnough(results, params) {
     if (!results || !results.length) return false;
     var card = params.movie || {};
     var context = state.episodeContext;
+    var prefs = autoplayPrefs();
     var strong = 0;
     var russianStrong = 0;
+    var foreignStrong = 0;
     var qualityStrong = 0;
+    var seedStrong = 0;
+    var audioTagged = false;
+    var seedReported = false;
+
+    function qualityMatches(text) {
+      var value = normalizeText(text);
+      if (prefs.quality === '2160p') return /2160p|\b4k\b|uhd/.test(value);
+      if (prefs.quality === '720p') return /720p/.test(value);
+      if (prefs.quality === 'best') return /2160p|\b4k\b|1080p|720p/.test(value);
+      return /1080p/.test(value);
+    }
+
+    function countHealth(element) {
+      var raw = String(element.Title || '');
+      var seeds = parseInt(element.Seeders, 10);
+      if (!isNaN(seeds)) {
+        seedReported = true;
+        if (seeds >= 5) seedStrong++;
+      }
+      var rus = RUS_AUDIO_RE.test(raw);
+      var foreign = FOREIGN_AUDIO_RE.test(raw);
+      if (rus || foreign) audioTagged = true;
+      if (rus) russianStrong++;
+      if (foreign && !rus) foreignStrong++;
+      if (qualityMatches(raw)) qualityStrong++;
+    }
 
     for (var i = 0; i < results.length; i++) {
       var element = results[i] || {};
@@ -7511,25 +8159,31 @@
 
         if (!covered) continue;
         strong++;
-        var titleText = String(element.Title || '');
-        if (RUS_AUDIO_RE.test(titleText)) russianStrong++;
-        if (/1080p|2160p|\b4k\b|bluray|bdremux|web-?dl/i.test(titleText)) qualityStrong++;
+        countHealth(element);
       } else {
         strong++;
+        countHealth(element);
       }
     }
 
+    // Keep searching the other title variants until we have a handful of
+    // real matches, at least one release that fits the saved voice-over and
+    // quality, and at least one healthy (seeded) release.  Without this the
+    // first query can look "good enough" and hide the better release.
+    if (seedReported && seedStrong < 1) return false;
+
+    if (prefs.audio === 'ru' && !isRussianOrigin(card) && russianStrong < 1) return false;
+    if (prefs.audio === 'original' && !isRussianOrigin(card) && audioTagged && foreignStrong < 1) return false;
+
     if (context && context.season) {
-      // Keep searching the other title variants until we have a handful of
-      // real matches, at least one Russian-voiceover release for a foreign
-      // show, and at least one decent-quality release.  Without this the
-      // first query can look "good enough" and hide the better release.
       if (strong < 4) return false;
-      if (!isRussianOrigin(card) && russianStrong < 1) return false;
       if (qualityStrong < 1) return false;
       return true;
     }
-    return strong >= 6;
+
+    if (strong < 6) return false;
+    if (qualityStrong < 1) return false;
+    return true;
   }
 
   function cloneParams(params, query) {
@@ -7608,7 +8262,7 @@
         merged.sort(function (a, b) {
           var diff = relevanceScore(b, card) - relevanceScore(a, card);
           if (Math.abs(diff) > 0.001) return diff;
-          return (parseInt(b.Seeders || 0, 10) || 0) - (parseInt(a.Seeders || 0, 10) || 0);
+          return seederScore(b) - seederScore(a);
         });
 
         // Lampa re-sorts series results "last season first" and only renders
@@ -7771,6 +8425,68 @@
   // automatic torrent selection
   // ------------------------------------------------------------------
 
+  function qualityPreferenceScore(title, pref) {
+    var has2160 = /2160p|\b4k\b|uhd/.test(title);
+    var has1080 = /1080p/.test(title);
+    var has720 = /720p/.test(title);
+
+    if (pref === '2160p') {
+      if (has2160) return 65;
+      if (has1080) return 18;
+      if (has720) return -10;
+      return -22;
+    }
+    if (pref === '720p') {
+      if (has720) return 55;
+      if (has1080) return 10;
+      if (has2160) return -8;
+      return -18;
+    }
+    if (pref === 'best') {
+      if (has2160) return 55;
+      if (has1080) return 40;
+      if (has720) return 18;
+      return -12;
+    }
+    // 1080p
+    if (has1080) return 55;
+    if (has2160) return 15;
+    if (has720) return 6;
+    return -20;
+  }
+
+  function audioPreferenceScore(raw, card, pref) {
+    var rusAudio = RUS_AUDIO_RE.test(raw);
+    var foreignAudio = FOREIGN_AUDIO_RE.test(raw);
+    var russianOrigin = isRussianOrigin(card);
+
+    if (pref === 'original') {
+      if (russianOrigin) return rusAudio ? 20 : 8;
+      if (rusAudio && foreignAudio) return 5;
+      if (rusAudio) return -30;
+      if (foreignAudio) return 25;
+      return 0;
+    }
+    if (pref === 'any') return 0;
+
+    // Russian voice-over (default).
+    if (rusAudio) return 45;
+    if (foreignAudio) return -35;
+    return 0;
+  }
+
+  function seederScore(element) {
+    var seeds = parseInt(element && element.Seeders, 10);
+    if (isNaN(seeds) || seeds < 0) seeds = 0;
+    var score = Math.min(seeds, 150);
+    if (seeds >= 10) score += 8;
+    if (seeds >= 30) score += 12;
+    if (seeds >= 75) score += 15;
+    if (seeds >= 150) score += 15;
+    if (seeds === 0) score -= 70;
+    return score;
+  }
+
   function scoreTorrent(item) {
     var element = item.element || {};
     var raw = String(element.Title || '');
@@ -7782,9 +8498,8 @@
     // important signal: without it a popular but unrelated rip can win.
     score += relevanceScore(element, card) * 140;
 
-    if (/2160p|\b4k\b|uhd/.test(title)) score += 18;
-    if (/1080p/.test(title)) score += 45;
-    if (/720p/.test(title)) score += 12;
+    var prefs = autoplayPrefs();
+    score += qualityPreferenceScore(title, prefs.quality);
     if (/bdremux|bluray|webdl|webrip|bdrip|hdtv|dvdrip/.test(title)) score += 8;
 
     // Fake / unusable releases.
@@ -7804,16 +8519,9 @@
     var context = state.episodeContext;
     if (pack && !(context && context.season)) score -= 90;
 
-    // The whole stack is Russian-oriented, so a release with a Russian
-    // voiceover should win over a foreign-only one of similar quality.
-    var preferRussian = true;
-    try { preferRussian = localStorage.getItem('media_prefer_russian') !== 'false'; } catch (e) {}
-    if (preferRussian) {
-      var rusAudio = RUS_AUDIO_RE.test(raw);
-      var foreignAudio = FOREIGN_AUDIO_RE.test(raw);
-      if (rusAudio) score += 40;
-      else if (foreignAudio) score -= 30;
-    }
+    // The voice-over chosen during the first-run wizard wins over the
+    // default Russian preference.
+    score += audioPreferenceScore(raw, card, prefs.audio);
 
     // Prefer audio that every WebView can decode.  AC3/EAC3/DTS/TrueHD are
     // converted by TorrServer's GStreamer build, but a native AAC track is
@@ -7821,7 +8529,7 @@
     if (/\baac\b/.test(title)) score += 10;
     if (/ac3|eac3|dts|truehd|atmos/.test(title)) score -= 4;
 
-    score += Math.min(parseInt(element.Seeders || 0, 10) || 0, 100);
+    score += seederScore(element);
 
     var size = (parseInt(element.Size || 0, 10) || 0) / 1073741824;
     if (size >= 0.5 && size <= 25) score += 8;
@@ -7902,10 +8610,9 @@
       return;
     }
 
-    var withSeeds = items.filter(function (item) {
-      return (parseInt(item.element && item.element.Seeders || 0, 10) || 0) > 0;
-    });
-    if (withSeeds.length) items = withSeeds;
+    function seedsOf(item) {
+      return parseInt(item && item.element && item.element.Seeders, 10) || 0;
+    }
 
     // For a series, never let a same-named movie win.  Only apply the cut when
     // at least one genuine episodic release is present.
@@ -7932,25 +8639,48 @@
       if (strong.length) items = strong;
     }
 
-    // When a relevant Russian-voiceover release exists, prefer it over an
-    // English-only one.  Junk (CAM/audiobooks) is excluded so a bad "Russian"
-    // result cannot win just because of its language tag.  For a Russian-made
-    // show the original audio is already Russian, so requiring a "RUS"/"MVO"
-    // tag would throw away the correct release.
-    var preferRussian = true;
-    try { preferRussian = localStorage.getItem('media_prefer_russian') !== 'false'; } catch (e) {}
-    if (preferRussian && !isRussianOrigin(state.card)) {
-      var russian = items.filter(function (item) {
-        var element = item.element || {};
-        var text = normalizeText(element.Title);
-        if (/\b(cam|hdcam|camrip|hdts|telesync|telecine|scr|screener)\b/.test(text)) return false;
-        if (/\b(mp3|flac|lossless|audiobook|fb2|pdf|epub|soundtrack)\b/.test(text)) return false;
-        return RUS_AUDIO_RE.test(String(element.Title || '')) && relevanceScore(element, state.card) >= 0.5;
-      });
-      if (russian.length) items = russian;
+    // Apply the voice-over chosen in the autoplay settings.  Junk
+    // (CAM/audiobooks) is excluded so a bad "Russian" result cannot win just
+    // because of its language tag.  For a Russian-made show the original
+    // audio is already Russian, so requiring a "RUS"/"MVO" tag would throw
+    // away the correct release.
+    var prefs = autoplayPrefs();
+    function usableAudio(item) {
+      var text = normalizeText(item.element && item.element.Title);
+      if (/\b(cam|hdcam|camrip|hdts|telesync|telecine|scr|screener)\b/.test(text)) return false;
+      if (/\b(mp3|flac|lossless|audiobook|fb2|pdf|epub|soundtrack)\b/.test(text)) return false;
+      return relevanceScore(item.element, state.card) >= 0.5;
     }
 
-    items.sort(function (a, b) { return scoreTorrent(b) - scoreTorrent(a); });
+    if (prefs.audio === 'ru' && !isRussianOrigin(state.card)) {
+      var russian = items.filter(function (item) {
+        return usableAudio(item) && RUS_AUDIO_RE.test(String(item.element && item.element.Title || ''));
+      });
+      if (russian.length) items = russian;
+    } else if (prefs.audio === 'original' && !isRussianOrigin(state.card)) {
+      var originalAudio = items.filter(function (item) {
+        var raw = String(item.element && item.element.Title || '');
+        return usableAudio(item) && FOREIGN_AUDIO_RE.test(raw) && !RUS_AUDIO_RE.test(raw);
+      });
+      if (originalAudio.length) items = originalAudio;
+    }
+
+    // Now that only relevant releases are left, prefer ones that are actually
+    // alive.  A well-seeded 1080p release starts in seconds, while a dead 4K
+    // one only opens a stalled torrent.
+    var healthy = items.filter(function (item) { return seedsOf(item) >= 5; });
+    if (healthy.length) {
+      items = healthy;
+    } else {
+      var alive = items.filter(function (item) { return seedsOf(item) >= 1; });
+      if (alive.length) items = alive;
+    }
+
+    items.sort(function (a, b) {
+      var diff = scoreTorrent(b) - scoreTorrent(a);
+      if (diff) return diff;
+      return seedsOf(b) - seedsOf(a);
+    });
     var best = items[0];
     if (!best || !best.item) {
       clearStage();
@@ -7964,7 +8694,12 @@
     state.card = state.card || best.element.card || null;
     state.fileItems = [];
     setStage('files', 30000);
-    toast('Автозапуск: ' + shortText(best.element.Title, 56), 3500);
+    var bestSeeds = parseInt(best.element.Seeders, 10) || 0;
+    toast(
+      'Автозапуск: ' + shortText(best.element.Title, 48) +
+        (bestSeeds ? ' · ' + bestSeeds + ' сидов' : ''),
+      3500
+    );
     state.autoPickAt = Date.now();
     state.autoPickElement = best.element;
     best.item.trigger('hover:enter');
@@ -8374,13 +9109,15 @@
         // A local copy is offered as a separate button; keep the card open
         // instead of immediately running the torrent source menu.
         if (found) return;
-        if (isSeries(card)) {
-          var seriesAuto = true;
-          try { seriesAuto = localStorage.getItem('media_autoseries') !== 'false'; } catch (e) {}
-          if (seriesAuto) startSeries(body, card);
-        } else {
-          startMovie(body);
-        }
+        ensureAutoplayPrefs(function () {
+          if (isSeries(card)) {
+            var seriesAuto = true;
+            try { seriesAuto = localStorage.getItem('media_autoseries') !== 'false'; } catch (e) {}
+            if (seriesAuto) startSeries(body, card);
+          } else {
+            startMovie(body);
+          }
+        });
       });
     });
 
