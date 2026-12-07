@@ -626,29 +626,31 @@ install_pkgs() {
   fi
 }
 
-# Install the Compose plugin when Docker itself is already present but the
-# plugin is missing (common with distro-packaged Docker).  Try the distro
-# packages first and fall back to Docker's official CLI plugin binary.
-ensure_compose() {
+# Pick an available Compose v2 command.  A v1 docker-compose binary is
+# rejected because the stack uses profiles.
+compose_set() {
   if docker compose version >/dev/null 2>&1; then
     COMPOSE="docker compose"
     return 0
   fi
   if command -v docker-compose >/dev/null 2>&1; then
-    COMPOSE="docker-compose"
-    return 0
+    _cv=$(docker-compose version --short 2>/dev/null | head -n 1 | sed 's/^v//')
+    case "$_cv" in
+      2.*) COMPOSE="docker-compose"; return 0 ;;
+    esac
   fi
+  return 1
+}
+
+# Install the Compose plugin when Docker itself is already present but the
+# plugin is missing (common with distro-packaged Docker).  Try the distro
+# packages first and fall back to Docker's official CLI plugin binary.
+ensure_compose() {
+  compose_set && return 0
 
   for _pkg in docker-compose-plugin docker-compose-v2 docker-compose; do
     install_pkgs "$_pkg" >/dev/null 2>&1 || true
-    if docker compose version >/dev/null 2>&1; then
-      COMPOSE="docker compose"
-      return 0
-    fi
-    if command -v docker-compose >/dev/null 2>&1; then
-      COMPOSE="docker-compose"
-      return 0
-    fi
+    compose_set && return 0
   done
 
   _arch=$(uname -m 2>/dev/null || echo x86_64)
@@ -665,10 +667,7 @@ ensure_compose() {
       "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$_arch" \
       -o "$_tmp" 2>/dev/null; then
     chmod +x "$_tmp" && mv "$_tmp" "$_dir/docker-compose"
-    if docker compose version >/dev/null 2>&1; then
-      COMPOSE="docker compose"
-      return 0
-    fi
+    compose_set && return 0
   fi
   rm -f "$_tmp" 2>/dev/null || true
   return 1
@@ -701,10 +700,8 @@ check_prerequisites() {
 
   check_python_version
 
-  if docker compose version >/dev/null 2>&1; then
-    COMPOSE="docker compose"
-  elif command -v docker-compose >/dev/null 2>&1; then
-    COMPOSE="docker-compose"
+  if compose_set; then
+    :
   else
     if [ "$ASSUME_YES" = "1" ] || confirm2 "Docker Compose не найден. Установить Docker Compose?" "Docker Compose was not found. Install Docker Compose?"; then
       ensure_compose || die2 "Не удалось установить Docker Compose. Установите пакет docker-compose-plugin (или docker-compose) и повторите." "Could not install Docker Compose. Install the docker-compose-plugin (or docker-compose) package and try again."
