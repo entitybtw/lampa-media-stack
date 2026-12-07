@@ -15,7 +15,9 @@
 set -eu
 
 REPO_URL="${REPO_URL:-https://git.entitybtw.ru/entitybtw/lampa-media-stack.git}"
-REPO_ARCHIVE="${REPO_ARCHIVE:-${REPO_URL%.git}/archive/main.tar.gz}"
+# Leave empty to derive archive URLs from REPO_URL.  Some Gitea instances
+# return 404 on the web /archive path and only serve the API endpoint.
+REPO_ARCHIVE="${REPO_ARCHIVE:-}"
 REPO_ARCHIVE_SHA256="${REPO_ARCHIVE_SHA256:-}"
 LAMPA_URL="${LAMPA_URL:-https://github.com/yumata/lampa/archive/refs/heads/main.tar.gz}"
 LAMPA_SHA256="${LAMPA_SHA256:-}"
@@ -668,6 +670,32 @@ check_prerequisites() {
 # Source files
 # --------------------------------------------------------------------------
 
+# Print candidate archive URLs, most likely first.  Gitea and Forgejo serve
+# repository archives under /api/v1/repos/<owner>/<repo>/archive/<ref>; the
+# web /archive path is disabled on some instances and returns 404.  GitHub and
+# GitLab keep their own layout.
+repo_archive_urls() {
+  case "$REPO_URL" in
+    http://*|https://*) ;;
+    *) return 0 ;;
+  esac
+  _ra_repo=${REPO_URL%.git}
+  _ra_scheme=${_ra_repo%%://*}
+  _ra_rest=${_ra_repo#*://}
+  _ra_host=${_ra_rest%%/*}
+  _ra_path=${_ra_rest#*/}
+  case "$_ra_host" in
+    github.com|gitlab.com)
+      printf '%s\n' "$_ra_repo/archive/refs/heads/main.tar.gz"
+      ;;
+    *)
+      printf '%s\n' "$_ra_scheme://$_ra_host/api/v1/repos/$_ra_path/archive/main.tar.gz"
+      printf '%s\n' "$_ra_repo/archive/refs/heads/main.tar.gz"
+      printf '%s\n' "$_ra_repo/archive/main.tar.gz"
+      ;;
+  esac
+}
+
 prepare_source() {
   _dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || pwd)
   if [ -f "$_dir/media_api.py" ] && [ -f "$_dir/modification.js" ]; then
@@ -681,16 +709,25 @@ prepare_source() {
       return 0
     fi
   fi
-  for _url in "$REPO_ARCHIVE" "${REPO_URL%.git}/archive/refs/heads/main.tar.gz"; do
+  _urls="${WORKDIR:-${TMPDIR:-/tmp}}/archive-urls.$$"
+  : > "$_urls"
+  if [ -n "$REPO_ARCHIVE" ]; then
+    printf '%s\n' "$REPO_ARCHIVE" >> "$_urls"
+  fi
+  repo_archive_urls >> "$_urls"
+  while IFS= read -r _url; do
+    [ -n "$_url" ] || continue
     if spin "$(pick 'Скачиваю архив проекта...' 'Downloading the project archive...')" \
          curl -fsSL "$_url" -o "$WORKDIR/repo.tar.gz"; then
       verify_sha256 "$WORKDIR/repo.tar.gz" "$REPO_ARCHIVE_SHA256" "$(pick 'архив проекта' 'project archive')"
       mkdir -p "$WORKDIR/repo"
       tar -xzf "$WORKDIR/repo.tar.gz" -C "$WORKDIR/repo" --strip-components=1 2>/dev/null || continue
+      rm -f "$_urls"
       SRC="$WORKDIR/repo"
       return 0
     fi
-  done
+  done < "$_urls"
+  rm -f "$_urls"
   die2 "Не удалось скачать файлы проекта" "Could not download the project files"
 }
 
