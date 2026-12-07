@@ -1387,6 +1387,46 @@ write_systemd_units() {
   systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
+# Start media-api and wait for /health.  A fresh install must leave the API
+# answering even with zero indexers.  When the unit does not come up, print
+# the systemd state and the recent journal instead of failing silently.
+start_media_api() {
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ ! -f /etc/systemd/system/media-api.service ]; then
+    return 0
+  fi
+
+  _sa_port=${MEDIA_API_PORT:-8099}
+  systemctl enable media-api.service >/dev/null 2>&1 || true
+  systemctl start media-api.service >/dev/null 2>&1 || true
+
+  _sa_try=0
+  while [ "$_sa_try" -lt 20 ]; do
+    if curl -fsS --max-time 2 "http://127.0.0.1:$_sa_port/health" >/dev/null 2>&1; then
+      systemctl enable --now media-indexer-warm.timer >/dev/null 2>&1 || true
+      return 0
+    fi
+    # The first start can race with docker or a stale port.  Retry twice
+    # before giving up and printing the diagnostics.
+    if [ "$_sa_try" -eq 5 ] || [ "$_sa_try" -eq 12 ]; then
+      systemctl restart media-api.service >/dev/null 2>&1 || true
+    fi
+    _sa_try=$((_sa_try + 1))
+    sleep 1
+  done
+
+  warn2 "media-api не отвечает на /health. Диагностика:" \
+    "media-api does not answer /health. Diagnostics:"
+  systemctl --no-pager --full status media-api.service 2>&1 | sed 's/^/    /' || true
+  journalctl -u media-api.service -n 30 --no-pager 2>&1 | sed 's/^/    /' || true
+  lprintf '    Проверьте вручную: systemctl status media-api; journalctl -u media-api -n 50; curl -s http://127.0.0.1:%s/health\n' \
+    '    Check manually: systemctl status media-api; journalctl -u media-api -n 50; curl -s http://127.0.0.1:%s/health\n' \
+    "$_sa_port"
+  return 1
+}
+
 write_jackett_config() {
   _conf="$ROOT/jackett/config/Jackett/ServerConfig.json"
   [ -f "$_conf" ] || return 1
@@ -1611,11 +1651,11 @@ jackett_ensure_running() {
 # --------------------------------------------------------------------------
 
 indexer_dir() {
-  printf '%s/jackett/config/Jackett/Indexers\n' "$ROOT"
+  printf '%s/jackett/config/Jackett/Indexers\n' "${1:-$ROOT}"
 }
 
 list_indexers() {
-  _dir=$(indexer_dir)
+  _dir=$(indexer_dir "${1:-$ROOT}")
   [ -d "$_dir" ] || return 0
   for _file in "$_dir"/*.json; do
     [ -f "$_file" ] || continue
@@ -1766,6 +1806,62 @@ browse_indexers_now() {
   fi
 }
 
+# Public Jackett dashboard URL for the operator's phone or laptop.
+jackett_web_url() {
+  _jwu_root=${1:-${ROOT:-$DEFAULT_ROOT}}
+  _jwu_port=${JACKETT_PORT:-9117}
+  if [ -f "$_jwu_root/.env" ]; then
+    _jwu_env_port=$(env_get "$_jwu_root/.env" JACKETT_PORT 2>/dev/null || true)
+    [ -n "$_jwu_env_port" ] && _jwu_port=$_jwu_env_port
+  fi
+  _jwu_ip=${LAN_IP:-}
+  [ -n "$_jwu_ip" ] || _jwu_ip=$(detect_ip)
+  if [ "$_jwu_port" = "80" ]; then
+    printf 'http://%s/UI/Dashboard\n' "$_jwu_ip"
+  else
+    printf 'http://%s:%s/UI/Dashboard\n' "$_jwu_ip" "$_jwu_port"
+  fi
+}
+
+# Print the Jackett dashboard URL and the exact steps, wait for the operator
+# to add an indexer in the browser, then report what is configured now.
+jackett_web_wait() {
+  _jww_root=${1:-${ROOT:-$DEFAULT_ROOT}}
+  _jww_url=$(jackett_web_url "$_jww_root")
+  _jww_before=$(list_indexers "$_jww_root")
+
+  printf '\n'
+  lprintf '  Добавьте индекс в веб-интерфейсе Jackett:\n' \
+    '  Add an indexer in the Jackett web UI:\n'
+  printf '    %s%s%s\n\n' "$C_BOLD$C_BCYAN" "$_jww_url" "$C_RESET"
+  lprintf '  1. Откройте ссылку в браузере (можно с телефона в той же сети).\n' \
+    '  1. Open the link in a browser (a phone on the same network works).\n'
+  lprintf '  2. Нажмите «Add indexer», найдите нужный трекер и выберите его.\n' \
+    '  2. Click "Add indexer", find the tracker and select it.\n'
+  lprintf '  3. Заполните логин/пароль и капчу, если Jackett их попросит, затем нажмите «Save».\n' \
+    '  3. Fill in the login/password and captcha if Jackett asks, then press Save.\n'
+  printf '\n'
+  ask2 "  Нажмите Enter, когда индекс добавлен (q — пропустить): " \
+    "  Press Enter when the indexer is added (q to skip): " ""
+  case "$ANSWER" in
+    q|Q|skip|Skip|пропустить|Пропустить) return 1 ;;
+  esac
+
+  _jww_after=$(list_indexers "$_jww_root")
+  if [ -z "$_jww_after" ]; then
+    warn2 "Пока не видно ни одного индекса. Проверьте, что нажали «Save»." \
+      "No indexers are visible yet. Check that you pressed Save."
+    return 1
+  fi
+  if [ "$_jww_after" != "$_jww_before" ]; then
+    ok_line "В Jackett появились новые индексы" "New indexers appeared in Jackett"
+  else
+    ok_line "В Jackett настроено индексов: $(printf '%s\n' "$_jww_after" | wc -l | tr -d ' ')" \
+      "Indexers configured in Jackett: $(printf '%s\n' "$_jww_after" | wc -l | tr -d ' ')"
+  fi
+  return 0
+}
+
 select_indexers() {
   _current=${1-}
 
@@ -1781,18 +1877,55 @@ select_indexers() {
   if [ -z "$_list" ]; then
     lprintf '\n  В Jackett пока нет добавленных индексов.\n' '\n  No indexers have been added to Jackett yet.\n'
     lprintf '  Индекс — это трекер, через который ищутся раздачи.\n' '  An indexer is a tracker that provides search results.\n'
-    lprintf '  Jackett уже содержит каталог: выберите нужные индексы из списка,\n' '  Jackett already ships a catalogue: pick the indexers you need from the list,\n'
-    lprintf '  затем введите логин, пароль или ключ, если он требуется.\n' '  then enter a login, password or key only if it is required.\n'
+    printf '\n'
+    lprintf '  Как добавить индексы:\n' '  How to add indexers:\n'
+    lprintf '    1) В веб-интерфейсе Jackett — рекомендуется, особенно для приватных\n' \
+      '    1) In the Jackett web UI - recommended, especially for private\n'
+    lprintf '       трекеров и трекеров с капчей: открываете ссылку, добавляете сами.\n' \
+      '       trackers and captcha: open the link and add them yourself.\n'
+    lprintf '    2) В терминале — для простых публичных индексов без капчи.\n' \
+      '    2) In the terminal - for simple public indexers without a captcha.\n'
+    lprintf '    3) Пропустить и добавить позже (пункт 4 или 5 главного меню).\n' \
+      '    3) Skip and add later (menu option 4 or 5).\n'
+    printf '\n'
     if [ "$NONINTERACTIVE" != "1" ]; then
-      if confirm2 "  Показать каталог Jackett и добавить индексы?" "  Show the Jackett catalogue and add indexers?" "y"; then
-        browse_indexers_now || warn2 "Не удалось открыть каталог Jackett. Его можно открыть позже: пункт 4 главного меню." "Could not open the Jackett catalogue. You can do it later with menu option 4."
-        _browsed=1
-        sleep 1
-        _list=$(list_indexers)
-      fi
+      ask2 "  Вариант [1]: " "  Option [1]: " "1"
+      case "$ANSWER" in
+        2|t|T|terminal|Терминал|терминал)
+          _browse_rc=0
+          browse_indexers_now || _browse_rc=$?
+          if [ "$_browse_rc" = "3" ]; then
+            lprintf '\n  Этот индекс требует браузера (капча или приватный вход).\n' \
+              '\n  This indexer needs a browser (captcha or a private login).\n'
+            if jackett_web_wait "$ROOT"; then
+              _list=$(list_indexers)
+              INDEXER_ALLOWLIST=""
+              INDEXER_PRIORITY=""
+              return 0
+            fi
+          elif [ "$_browse_rc" != "0" ]; then
+            warn2 "Не удалось открыть каталог Jackett. Его можно открыть позже: пункт 4 главного меню." "Could not open the Jackett catalogue. You can do it later with menu option 4."
+          fi
+          _browsed=1
+          sleep 1
+          _list=$(list_indexers)
+          ;;
+        3|s|S|skip|Skip|пропустить|Пропустить)
+          _list=""
+          ;;
+        *)
+          if jackett_web_wait "$ROOT"; then
+            _list=$(list_indexers)
+            INDEXER_ALLOWLIST=""
+            INDEXER_PRIORITY=""
+            return 0
+          fi
+          _list=""
+          ;;
+      esac
     fi
     if [ -z "$_list" ]; then
-      lprintf '  Индексы можно добавить позже: пункт 4 главного меню.\n' '  You can add indexers later: menu option 4.\n'
+      lprintf '  Индексы можно добавить позже: пункт 4 или 5 главного меню.\n' '  You can add indexers later: menu option 4 or 5.\n'
       INDEXER_ALLOWLIST=""
       INDEXER_PRIORITY=""
       return 0
@@ -1807,12 +1940,25 @@ select_indexers() {
     fi
   fi
 
-  show_indexers "$_list"
-  if [ -n "$_current" ]; then
-    log2 "Сейчас используются: $_current" "Currently used: $_current"
-  fi
-  ask2 "  Выберите номера через запятую, 'all' или оставьте пустым для всех: " "  Choose numbers separated by commas, 'all', or leave empty for all: " ""
-  _choice=$ANSWER
+  while :; do
+    show_indexers "$_list"
+    if [ -n "$_current" ]; then
+      log2 "Сейчас используются: $_current" "Currently used: $_current"
+    fi
+    lprintf '  Добавить ещё индексы в веб-интерфейсе: %s\n' \
+      '  Add more indexers in the Jackett web UI: %s\n' "$(jackett_web_url "$ROOT")"
+    ask2 "  Выберите номера через запятую, 'all', 'w' (веб-интерфейс) или оставьте пустым для всех: " \
+      "  Choose numbers separated by commas, 'all', 'w' (web UI), or leave empty for all: " ""
+    _choice=$ANSWER
+    case "$_choice" in
+      w|W|web|Web|веб|Веб)
+        jackett_web_wait "$ROOT" || true
+        _list=$(list_indexers)
+        continue
+        ;;
+    esac
+    break
+  done
 
   if [ -z "$_choice" ] || [ "$_choice" = "all" ] || [ "$_choice" = "ALL" ] || [ "$_choice" = "все" ]; then
     INDEXER_ALLOWLIST=$(printf '%s\n' "$_list" | paste -sd, -)
@@ -1919,6 +2065,7 @@ indexer_add_menu() {
   ask2 "Корень установки [$_root]: " "Install root [$_root]: " "$_root"
   _root=$ANSWER
   [ -d "$_root" ] || { warn2 "Каталог не найден: $_root" "Directory not found: $_root"; return 0; }
+  ROOT=$_root
   _tool="$_root/scripts/indexer_tool.py"
   if [ ! -f "$_tool" ]; then
     if [ -z "${SRC:-}" ]; then
@@ -1940,16 +2087,70 @@ indexer_add_menu() {
   if ! jackett_ensure_running "$_root"; then
     return 0
   fi
+
+  printf '\n'
+  lprintf '  Как добавить индекс?\n' '  How would you like to add an indexer?\n'
+  lprintf '    1) В веб-интерфейсе Jackett — рекомендуется для капчи и приватных трекеров.\n' \
+    '    1) In the Jackett web UI - recommended for captcha and private trackers.\n'
+  lprintf '    2) В терминале — для простых публичных индексов.\n' \
+    '    2) In the terminal - for simple public indexers.\n'
+  lprintf '    3) Назад.\n' '    3) Back.\n'
+  printf '\n'
+  ask2 "  Вариант [1]: " "  Option [1]: " "1"
+  case "$ANSWER" in
+    2|t|T|terminal|Терминал|терминал) ;;
+    3|b|B|back|назад|Назад) return 0 ;;
+    *)
+      _before=$(list_indexers)
+      if jackett_web_wait "$_root"; then
+        _after=$(list_indexers)
+        _added=""
+        for _id in $_after; do
+          if ! printf '%s\n' "$_before" | grep -qxF "$_id"; then
+            _added="$_added $_id"
+          fi
+        done
+        for _id in $_added; do
+          indexer_allowlist_add "$_id"
+        done
+        if [ -z "$_added" ]; then
+          lprintf '  Новых индексов не появилось. Уже настроенные остаются в работе.\n' \
+            '  No new indexers appeared. Existing ones stay enabled.\n'
+        fi
+      fi
+      printf '\n'
+      return 0
+      ;;
+  esac
+
   printf '\n  %s%s%s\n' "$C_DIM" \
     "$(pick 'Выберите индекс из каталога Jackett: номер, поиск или q.' 'Pick an indexer from the Jackett catalogue: number, search or q.')" "$C_RESET"
   _result="${WORKDIR:-${TMPDIR:-/tmp}}/indexer-result.json"
   rm -f "$_result"
+  _tool_rc=0
   if [ -n "$TTY" ]; then
     MEDIA_ROOT="$_root" python3 "$_tool" --url "http://127.0.0.1:$_port" \
-      --media-root "$_root" --result "$_result" add <"$TTY" >"$TTY" 2>&1 || true
+      --media-root "$_root" --result "$_result" add <"$TTY" >"$TTY" 2>&1 || _tool_rc=$?
   else
     MEDIA_ROOT="$_root" python3 "$_tool" --url "http://127.0.0.1:$_port" \
-      --media-root "$_root" --result "$_result" add || true
+      --media-root "$_root" --result "$_result" add || _tool_rc=$?
+  fi
+  if [ "$_tool_rc" = "3" ]; then
+    lprintf '\n  Этот индекс требует браузера (капча или приватный вход).\n' \
+      '\n  This indexer needs a browser (captcha or a private login).\n'
+    _before=$(list_indexers)
+    if jackett_web_wait "$_root"; then
+      _after=$(list_indexers)
+      _added=""
+      for _id in $_after; do
+        if ! printf '%s\n' "$_before" | grep -qxF "$_id"; then
+          _added="$_added $_id"
+        fi
+      done
+      for _id in $_added; do
+        indexer_allowlist_add "$_id"
+      done
+    fi
   fi
   _newid=""
   if [ -f "$_result" ]; then
@@ -1961,6 +2162,35 @@ indexer_add_menu() {
   fi
   printf '\n  %s%s%s\n' "$C_DIM" \
     "$(pick 'Если индекс не появился в поиске, выберите его в настройках (пункт 3 меню).' 'If the indexer is missing from search, select it in settings (menu option 3).')" "$C_RESET"
+  printf '\n'
+}
+
+# Open the Jackett dashboard and wait for the operator to add indexers there.
+indexer_web_menu() {
+  _root=${ROOT:-$DEFAULT_ROOT}
+  ask2 "Корень установки [$_root]: " "Install root [$_root]: " "$_root"
+  _root=$ANSWER
+  [ -d "$_root" ] || { warn2 "Каталог не найден: $_root" "Directory not found: $_root"; return 0; }
+  _port=$(env_get "$_root/.env" JACKETT_PORT 2>/dev/null || true)
+  [ -n "$_port" ] || _port="$JACKETT_PORT"
+  JACKETT_PORT=$_port
+  ROOT=$_root
+  if ! jackett_ensure_running "$_root"; then
+    return 0
+  fi
+  _before=$(list_indexers)
+  if jackett_web_wait "$_root"; then
+    _after=$(list_indexers)
+    _added=""
+    for _id in $_after; do
+      if ! printf '%s\n' "$_before" | grep -qxF "$_id"; then
+        _added="$_added $_id"
+      fi
+    done
+    for _id in $_added; do
+      indexer_allowlist_add "$_id"
+    done
+  fi
   printf '\n'
 }
 
@@ -2881,10 +3111,7 @@ fresh_install() {
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable --now media-api.service >/dev/null 2>&1 || warn2 "Не удалось запустить media-api" "Could not start media-api"
-    systemctl enable --now media-indexer-warm.timer >/dev/null 2>&1 || true
-  fi
+  start_media_api || true
 
   log2 "Проверяю стек..." "Checking the stack..."
   MEDIA_ROOT="$ROOT" MEDIA_API_PORT="$MEDIA_API_PORT" LAN_HOST="$LAN_IP" \
@@ -2970,11 +3197,9 @@ existing_install() {
   fi
   [ -n "$_restart" ] && compose_restart $_restart
   if [ "$_media_restart" = "1" ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl restart media-api.service >/dev/null 2>&1 || warn2 "Не удалось перезапустить media-api" "Could not restart media-api"
+    systemctl restart media-api.service >/dev/null 2>&1 || true
   fi
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable --now media-indexer-warm.timer >/dev/null 2>&1 || true
-  fi
+  start_media_api || true
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
   MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
@@ -3042,11 +3267,9 @@ settings_install() {
   compose_apply || warn2 "docker compose завершился с ошибкой" "docker compose failed"
   [ -n "$_restart" ] && compose_restart $_restart
   if [ "$_h_api" != "$(file_hash "/etc/default/media-api")" ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl restart media-api.service >/dev/null 2>&1 || warn2 "Не удалось перезапустить media-api" "Could not restart media-api"
+    systemctl restart media-api.service >/dev/null 2>&1 || true
   fi
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable --now media-indexer-warm.timer >/dev/null 2>&1 || true
-  fi
+  start_media_api || true
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
   MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
@@ -3071,10 +3294,12 @@ host_url() {
 }
 
 service_state() {
-  if [ "$1" = "80" ]; then
-    _probe="http://127.0.0.1/"
+  _port=$1
+  _path=${2:-/}
+  if [ "$_port" = "80" ]; then
+    _probe="http://127.0.0.1$_path"
   else
-    _probe="http://127.0.0.1:$1/"
+    _probe="http://127.0.0.1:$_port$_path"
   fi
   _code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$_probe" 2>/dev/null || true)
   case "$_code" in
@@ -3097,7 +3322,7 @@ print_summary() {
   _ts_url=$(host_url "$TORRSERVER_PORT")
   _qbt_url=$(host_url "$QBITTORRENT_PORT")
   _lampa_state=$(service_state "$LAMPA_PORT")
-  _api_state=$(service_state "$MEDIA_API_PORT")
+  _api_state=$(service_state "$MEDIA_API_PORT" "/health")
   _jackett_state=$(service_state "$JACKETT_PORT")
   _ts_state=$(service_state "$TORRSERVER_PORT")
   _qbt_state=$(service_state "$QBITTORRENT_PORT")
@@ -3153,8 +3378,11 @@ print_summary() {
   if [ -n "$INDEXER_ALLOWLIST" ]; then
     kv2 "Индексы:" "Indexers:" "$INDEXER_ALLOWLIST"
   fi
+  kv2 "Индексы в Jackett:" "Indexers in Jackett:" "$(jackett_web_url "$ROOT")"
   printf '  %s%s%s\n' "$C_DIM" \
-    "$(pick "Добавить индекс из каталога: sudo python3 $ROOT/scripts/indexer_tool.py browse" "Add an indexer from the catalogue: sudo python3 $ROOT/scripts/indexer_tool.py browse")" "$C_RESET"
+    "$(pick "Добавить индексы в браузере (капча, приватные): пункт 5 меню или ссылка выше" "Add indexers in the browser (captcha, private): menu option 5 or the link above")" "$C_RESET"
+  printf '  %s%s%s\n' "$C_DIM" \
+    "$(pick "Добавить простой индекс в терминале: sudo python3 $ROOT/scripts/indexer_tool.py browse" "Add a simple indexer in the terminal: sudo python3 $ROOT/scripts/indexer_tool.py browse")" "$C_RESET"
 
   printf '\n  %s%s%s\n' "$C_DIM" \
     "$(pick "Секреты: $ROOT/secrets/secrets.json и /etc/default/media-api" "Secrets: $ROOT/secrets/secrets.json and /etc/default/media-api")" "$C_RESET"
@@ -3270,9 +3498,10 @@ main() {
     menu_opt 2 "Настроить уже установленный экземпляр (полная / advanced)" "Configure an existing instance (full / advanced)"
     menu_opt 3 "Изменить только настройки (PIN, пути, порты, gateway, индексы)" "Change settings only (PIN, paths, ports, gateway, indexers)"
     menu_opt 4 "Добавить индекс из каталога Jackett" "Add an indexer from the Jackett catalogue"
-    menu_opt 5 "Удалить Lampa (веб-интерфейс)" "Remove Lampa (web UI)"
-    menu_opt 6 "Удалить стек (выбрать папки и данные)" "Remove the stack (choose folders and data)"
-    menu_opt 7 "Выход" "Exit"
+    menu_opt 5 "Настроить индексы в веб-интерфейсе Jackett" "Configure indexers in the Jackett web UI"
+    menu_opt 6 "Удалить Lampa (веб-интерфейс)" "Remove Lampa (web UI)"
+    menu_opt 7 "Удалить стек (выбрать папки и данные)" "Remove the stack (choose folders and data)"
+    menu_opt 8 "Выход" "Exit"
     printf '\n'
     ask2 "Выберите пункт [1]: " "Choose an option [1]: " "1"
     case "$ANSWER" in
@@ -3280,9 +3509,10 @@ main() {
       2) MODE="existing" ;;
       3) MODE="settings" ;;
       4) indexer_add_menu; exit 0 ;;
-      5) uninstall_lampa; exit 0 ;;
-      6) uninstall_stack; exit 0 ;;
-      7|q|Q) exit 0 ;;
+      5) indexer_web_menu; exit 0 ;;
+      6) uninstall_lampa; exit 0 ;;
+      7) uninstall_stack; exit 0 ;;
+      8|q|Q) exit 0 ;;
       *) die2 "Неизвестный пункт: $ANSWER" "Unknown option: $ANSWER" ;;
     esac
   fi

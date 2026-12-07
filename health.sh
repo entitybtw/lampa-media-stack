@@ -57,8 +57,7 @@ indexer_count=$(printf '%s\n' "$indexers" | sed '/^$/d' | wc -l | tr -d ' ')
 if [ "$indexer_count" -gt 0 ]; then
   echo "ok    Jackett indexers ($indexer_count configured)"
 else
-  echo "FAIL  Jackett indexers (none configured)"
-  fail=1
+  echo "warn  Jackett indexers (none configured yet)"
 fi
 
 jackett_key=$(python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["MEDIA_ROOT"], "jackett/config/Jackett/ServerConfig.json")))["APIKey"])' 2>/dev/null || true)
@@ -72,7 +71,9 @@ fi
 # The aggregate feed should answer with at least one release.  A cold indexer
 # can legitimately miss the first query, so try a few titles.
 sources=""
-if [ "$QUICK" = "1" ]; then
+if [ "$indexer_count" -eq 0 ]; then
+  echo "skip  Sources (no indexers configured yet)"
+elif [ "$QUICK" = "1" ]; then
   echo "skip  Sources (quick mode)"
 else
 for query in \
@@ -113,24 +114,27 @@ fi
 api_timeout=30
 [ "$QUICK" = "1" ] && api_timeout=5
 api_health=$(curl -fsS --max-time "$api_timeout" "http://127.0.0.1:$MEDIA_API_PORT/health" 2>/dev/null || true)
-if printf '%s' "$api_health" | python3 -c '
+api_state=$(printf '%s' "$api_health" | python3 -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
 except Exception:
-    sys.exit(1)
-ok = (
-    d.get("qbt") is True
-    and int(d.get("torznab_indexers") or 0) > 0
-    and bool(d.get("jackett_public"))
-)
-sys.exit(0 if ok else 1)
-' 2>/dev/null; then
-  echo "ok    Aggregator (Jackett)"
-else
-  echo "FAIL  Aggregator (bad /health answer)"
-  fail=1
-fi
+    print("bad"); sys.exit(0)
+if d.get("qbt") is not True or not d.get("jackett_public"):
+    print("bad"); sys.exit(0)
+if int(d.get("torznab_indexers") or 0) <= 0:
+    print("noindexers"); sys.exit(0)
+print("ok")
+' 2>/dev/null || true)
+case "$api_state" in
+  ok)
+    echo "ok    Aggregator (Jackett)" ;;
+  noindexers)
+    echo "skip  Aggregator (media-api is up; add indexers to enable search)" ;;
+  *)
+    echo "FAIL  Aggregator (bad /health answer)"
+    fail=1 ;;
+esac
 
 # The local player and its hls.js are served by media-api itself.  A missing
 # player.html or hls.js silently breaks every local file, so check both.

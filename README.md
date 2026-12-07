@@ -338,13 +338,15 @@ cd lampa-media-stack
 sudo sh install.sh
 ```
 
-The installer offers six modes:
+The installer offers seven modes:
 
 1. **Fresh install** — creates the directory tree, downloads Lampa and a
    GStreamer-enabled TorrServer build, writes `.env`, the qBittorrent
    configuration and the media-api environment, starts the Docker stack,
-   waits for Jackett and then shows its live catalogue so you can pick
-   indexers from a numbered list, and runs the health check.
+   waits for Jackett and then offers to add indexers either in Jackett's web
+   UI (recommended for captcha and private trackers) or from a numbered
+   catalogue in the terminal, and runs the health check.  media-api is
+   started even with zero indexers and its `/health` endpoint is checked.
 2. **Configure an existing instance** — reads the current ports, media
    directories, credentials and gateway settings, then offers full
    configuration, an **Advanced** step menu (ports, directories, qBittorrent,
@@ -360,15 +362,22 @@ The installer offers six modes:
    pages: pick an indexer by number or search for part of its name, enter the
    login/password/key if needed, then add another one right away.  If the
    tracker shows a captcha, the tool prints a short local URL with the image
-   and a code box, so you can enter the code from a phone or browser.  The
-   same action is in the Advanced menu (step 10); select the new indexer
-   afterwards (menu option 3).
-5. **Remove Lampa** — stops and removes the Lampa container without touching
+   and a code box, so you can enter the code from a phone or browser.  If
+   Jackett does not expose the captcha image at all, the tool prints the
+   Jackett web UI URL and waits for you to add the indexer there instead of
+   asking for a code blindly.  The same action is in the Advanced menu
+   (step 10); select the new indexer afterwards (menu option 3).
+5. **Configure indexers in the Jackett web UI** — opens the same flow as the
+   fresh install: prints `http://<LAN>:9117/UI/Dashboard`, explains the exact
+   steps, waits for you to add the indexer in the browser and then appends the
+   new indexers to media-api's allowlist.  This is the recommended path for
+   captcha and private trackers.
+6. **Remove Lampa** — stops and removes the Lampa container without touching
    movies, series, music or downloads.  It also writes a Compose override so a
    later `docker compose up -d` does not recreate Lampa.  The Lampa files are
    kept unless you confirm their deletion; a fresh install into the same root
    brings Lampa back.
-6. **Remove the stack** — shows a checklist and deletes only what you tick:
+7. **Remove the stack** — shows a checklist and deletes only what you tick:
    this stack's containers and Docker network (other containers on the server
    are not touched), application files, Lampa, secrets and `.env`, the
    media-api systemd units, Jackett/qBittorrent/Jellyfin settings, the media
@@ -618,8 +627,9 @@ sudo systemctl status media-api.service
 curl -s http://127.0.0.1:8099/health | python3 -m json.tool
 ```
 
-Expected: `"ok": true`, `"qbt": true`, a non-zero `torznab_indexers` and your
-`jackett_public` address.
+Expected: `"ok": true`, `"qbt": true` and your `jackett_public` address.
+`torznab_indexers` is `0` until you add an indexer; that is normal on a fresh
+install and does not mean media-api is broken.
 
 ### 6. Jackett
 
@@ -646,8 +656,12 @@ Expected: `"ok": true`, `"qbt": true`, a non-zero `torznab_indexers` and your
    through `JACKETT_ADMIN_PASSWORD`.  For indexers with a captcha the tool
    starts a temporary local page with the image and a code box, prints its LAN
    URL, and continues as soon as you submit the code (the terminal prompt still
-   works too).  The script never writes passwords or keys anywhere; they go
-   only into Jackett's own configuration.
+   works too).  Some trackers (RuTracker, for example) do not expose the
+   captcha image through the API at all; for those the tool does not ask for a
+   code, prints `http://YOUR_LAN_IP:9117/UI/Dashboard` and waits for you to add
+   the indexer in the browser.  Menu option 5 does the same directly.
+   The script never writes passwords or keys anywhere; they go only into
+   Jackett's own configuration.
 3. Set the FlareSolverr URL to `http://YOUR_LAN_IP:8191` (or
    `http://flaresolverr:8191` from inside the Docker network).
 4. For indexers behind Cloudflare:

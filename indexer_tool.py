@@ -72,6 +72,10 @@ class AuthRequired(ToolError):
     pass
 
 
+class WebUIRequired(ToolError):
+    """The indexer needs a browser (captcha or a login the API cannot solve)."""
+
+
 def _field(item, *names):
     """Read a field from a Jackett DTO regardless of its casing."""
     if not isinstance(item, dict):
@@ -600,6 +604,21 @@ def _lan_ip():
         return ""
 
 
+def _jackett_web_url(client):
+    """Return the Jackett dashboard URL reachable from a phone or laptop."""
+    parsed = urllib.parse.urlsplit(client.base)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    lan = _lan_ip()
+    host = lan or parsed.hostname or "127.0.0.1"
+    if (parsed.scheme or "http") == "https":
+        netloc = host if port == 443 else "%s:%d" % (host, port)
+    else:
+        netloc = host if port == 80 else "%s:%d" % (host, port)
+    return urllib.parse.urlunsplit(
+        (parsed.scheme or "http", netloc, "/UI/Dashboard", "", "")
+    )
+
+
 class _CaptchaServer:
     """Serve the captcha image and accept the code from a phone or browser."""
 
@@ -787,8 +806,13 @@ def _captcha_prompt(client, items):
     if shown_url:
         print("  Или откройте картинку в браузере: %s" % shown_url)
     if not path and not shown_url:
-        print("  Картинка капчи не пришла. Откройте Jackett в браузере:")
-        print("    %s/UI/Dashboard" % client.base)
+        # Jackett did not expose the captcha image at all (RuTracker does
+        # this).  Typing a code blindly cannot work, so hand over to the web
+        # UI instead of asking for one.
+        raise WebUIRequired(
+            "Jackett не отдал картинку капчи через API. Откройте веб-интерфейс "
+            "Jackett, добавьте индекс там и вернитесь: %s" % _jackett_web_url(client)
+        )
 
     code = ""
     if server is not None:
@@ -1160,6 +1184,11 @@ def main(argv=None):
     except EOFError:
         print("Ошибка: нужен интерактивный ввод (или передайте --set id=value).")
         return 2
+    except WebUIRequired as exc:
+        print("  Нужен веб-интерфейс Jackett.")
+        print("  %s" % exc)
+        print("  Откройте ссылку в браузере, добавьте индекс и нажмите Enter.")
+        return 3
     except ToolError as exc:
         print("Ошибка: %s" % exc)
         return 1
