@@ -140,12 +140,21 @@ to their respective rights holders and are shown for illustration only.*
 * Browse folders recursively, play a video directly, or run actions on a
   folder/file with a long press (or right click).
 * Create, rename, move and delete folders and files, including cross-type
-  moves (movie ↔ series).
+  moves (movie ↔ series). Folders are visible as poster tiles; on desktop
+  drag a tile or a file row onto a folder to move it (the same move is in
+  the long-press menu).
+* Create nested folders inside a series, make `Season NN` folders, and
+  **organize episodes into season folders** in one action. This is useful
+  when two seasons were downloaded separately into one title folder.
+* The library remembers playback on the server (`/library/progress`), so a
+  **Continue** action and a progress bar appear on the tile even after a
+  cache clear or on another device. Finished episodes advance to the next
+  one instead of replaying the credits.
 * Rename files to Jellyfin/Radarr/Sonarr-style presets, with a preview and
   conflict protection; subtitles move together with their episode.
-* **Re-identify** an item: “this is another movie” or “this is a series”,
-  with title, year, TMDB ID and IMDB ID. The folder and files are renamed and
-  download-job metadata is updated.
+* **Re-identify** an item by pasting a TMDB/IMDB ID or a TMDB/IMDB link
+  (one prompt), by searching the TMDB catalogue, or manually. The folder
+  and files are renamed and download-job metadata is updated.
 * Attach an existing subtitle file to a video with one action.
 * **Download whole season** from the library, alongside whole-series and
   current-episode downloads.
@@ -176,6 +185,11 @@ to their respective rights holders and are shown for illustration only.*
   card in Continue Watching remembers the last season/episode and opens it.
   Position is shared with torrent playback through `Lampa.Timeline`, keyed by
   the cached TMDB original title.
+* A server-side copy of the position (`/library/progress`) is written every
+  few seconds and on pause/close. It survives a cleared browser cache and is
+  shared by the TV, phone and desktop app. Opening a series tile resumes the
+  last unfinished episode directly; a finished episode continues with the
+  next one. There is no mandatory season/episode picker every time.
 * The player-panel PiP button uses the system picture-in-picture window when
   available, otherwise an in-page mini window. Closing the system PiP
   (`Esc`, the OS button or the end of the video) moves playback into that
@@ -185,15 +199,19 @@ to their respective rights holders and are shown for illustration only.*
   title, season/episode and a **Продолжить / Resume** action that restores
   the full player.
 * The plugin probes the file and chooses:
-  * **direct** — raw `/stream` for MP4/M4V/WebM with one browser-decodable
-    audio track; HTTP Range makes seeking instant;
+  * **direct** — raw `/stream` for MP4/M4V/WebM with browser-decodable
+    video and audio; HTTP Range makes seeking instant. Resolution is not a
+    reason to transcode: a 4K H.264/AV1 MP4 plays at its native 2160p.
   * **VOD HLS** — full-duration fMP4 HLS for MKV/HEVC/other codecs or several
     audio tracks. The playlist lists every fragment up front and ffmpeg
     produces short windows on demand, so a seek starts a job at the target
     instead of waiting for a linear encoder.
 * The quality menu shows the real source resolution (a 704×400 AVI is
-  `400p`, not `720p`) and offers lower encode widths for weak hardware.
-  Switching quality keeps the current position and the selected subtitle.
+  `400p`, not `720p`). For a large source it also offers an explicit
+  full-resolution entry (for example `2160p · полный`), which transcodes at
+  the file's real width instead of silently capping it at 1080p. Lower
+  entries (1080p, 720p, 480p) are available for weak hardware. Switching
+  quality keeps the current position and the selected subtitle.
   Low-resolution sources use a slower x264 preset and a lower CRF so the
   re-encode does not look softer than the file.
 * Audio tracks are exposed as Lampa voiceovers; switching recreates the video
@@ -668,7 +686,7 @@ Optional local-playback settings (defaults shown):
 
 ```bash
 MEDIA_TRANSCODE_DIR=/opt/media/cache/transcode
-MEDIA_TRANSCODE_WIDTH=1280
+MEDIA_TRANSCODE_WIDTH=1920
 MEDIA_TRANSCODE_CRF=24
 MEDIA_TRANSCODE_SEGMENT=4
 MEDIA_TRANSCODE_CACHE_GB=12
@@ -953,18 +971,31 @@ The main menu contains **Медиатека / Library**:
 * the header shows disk total/used/free, a usage bar, and the summed size of
   Movies, Series and the whole library;
 * `Enter` on a folder opens it; `Enter` on a video plays it;
+* folders are visible poster tiles and can be nested; `Season NN` folders
+  can be created from the series actions;
 * long press (or right click) opens actions;
+* drag a tile/file row onto a folder to move it (desktop/Electron; the
+  long-press menu has the same move action);
 * create, rename, move, delete, cross-type move;
 * rename to Jellyfin/Radarr/Sonarr-style templates with preview;
-* re-identify;
+* “organize episodes into season folders” moves every episode into
+  `Season 01`, `Season 02`, … inside the series folder;
+* re-identify by TMDB/IMDB ID, link, catalogue search or manual form;
 * attach subtitles;
-* download a whole season.
+* download a whole season;
+* tiles show a progress bar and a **Continue** action from server-side watch
+  progress.
 
 ### Folder browsing
 
 * `Enter` on a folder navigates into it.
 * The first rows are **Folder actions** and **Up**.
 * `Back` goes to the parent folder; at the root it leaves the screen.
+* Folders are visible tiles and can be nested; inside a series you can make a
+  new folder or `Season NN`, and **organize episodes into season folders**
+  moves `SxxExx` files into `Season 01`, `Season 02`, ….
+* On desktop, drag a tile or file row onto a folder to move it; the same move
+  is in the long-press menu.
 * Subtitle files are hidden from the list but are offered when playing.
 
 ### Local playback
@@ -975,19 +1006,22 @@ row starts that episode directly (no source picker) and the whole season is
 loaded as a Lampa playlist for the next/previous panel buttons. The plugin
 probes the file with `/probe`:
 
-* **direct** — `GET /stream?type=…&name=…&token=…` for MP4/M4V/WebM with one
-  AAC/MP3/Opus track the browser can decode. Range requests make seeking
-  instant.
+* **direct** — `GET /stream?type=…&name=…&token=…` for MP4/M4V/WebM with
+  audio and video the browser can decode. Range requests make seeking
+  instant; a 4K H.264/AV1 MP4 plays natively at 2160p.
 * **VOD HLS** — for MKV/HEVC/other codecs or several audio tracks. The plugin
   calls `/hls/prepare?vod=1`, then hands the full-duration playlist to
   Lampa's hls.js. A seek only asks for another fragment; the server starts a
   new ffmpeg window at that position.
 
 The quality menu is built from the file's real size. The original file is the
-top entry (`1080p`, `720p`, `400p`, …), followed by narrower encodes (960,
-640 and 480 px wide). Selecting a quality opens a VOD session at that width,
-restores the position and re-applies the selected subtitle. A 704×400 AVI is
-shown as `400p`; there is no hidden 720p source behind it.
+top entry (`1080p`, `720p`, `400p`, …). For a 4K/1440p source that cannot be
+direct-played, a full-resolution entry such as `2160p · полный` is added, so
+the transcode is not capped at 1080p; narrower encodes (1280, 960, 640 and
+480 px wide) remain available for weak hardware. Selecting a quality opens a
+VOD session at that width, restores the position and re-applies the selected
+subtitle. A 704×400 AVI is shown as `400p`; there is no hidden 720p source
+behind it.
 
 The first fragments are prepared before the player opens (“Готовлю видео…”).
 Audio tracks are Lampa voiceovers: selecting one destroys the video element,
@@ -1026,7 +1060,10 @@ restores the full player when activated.
 Local history lives in `localStorage` under `media_dl_local_history_v1` and
 supplements `Favorite.add('history', …)`. Position is written to
 `Lampa.Timeline` by the TMDB original title, so a local episode and its
-torrent share one resume point.
+torrent share one resume point. In parallel the plugin posts the real video
+time to `/library/progress` every 10 seconds and on pause/close; the server
+copy is what powers the tile progress bar and the **Continue** action after a
+cache clear or on another device.
 
 ### VOD HLS transcoding
 
@@ -1053,9 +1090,10 @@ torrent share one resume point.
 * `GET /hls/subtitle?key=&index=&token=` extracts an embedded track from the
   session's source file; `/subtitle?type=&name=&index=&token=` does the same
   for a file path. Both accept the token in the query string.
-* Output is fMP4 HLS (`init.mp4` + `seg_*.m4s`): H.264 1280-wide (or the
-  source width), `ultrafast` CRF 24, AAC 160k, 4-second segments. The Russian
-  audio track is preferred, then an untagged track, then the first one.
+* Output is fMP4 HLS (`init.mp4` + `seg_*.m4s`): H.264 1920-wide (or the
+  source width, or an explicit full-resolution 4K entry), `ultrafast` CRF 24,
+  AAC 160k, 4-second segments. The Russian audio track is preferred, then an
+  untagged track, then the first one.
 * Cached jobs live in `MEDIA_TRANSCODE_DIR` and the oldest are removed when the
   cache passes `MEDIA_TRANSCODE_CACHE_GB` or free space drops below
   `MEDIA_TRANSCODE_MIN_FREE_GB`.
@@ -1072,17 +1110,22 @@ nudges the playhead past the hole instead of showing the error screen.
 
 No GPU is required. On a 4-core box encode runs around 0.7–1.2× realtime for
 4K HEVC depending on the scene; very high-bitrate 4K HDR/Dolby Vision remuxes
-can be slower than realtime. A 1080p source is smoother, and direct playback
-is instant when the file is already browser-compatible.
+can be slower than realtime. A 4K H.264/AV1 MP4 the browser can decode plays
+directly at 2160p; otherwise the `2160p · полный` HLS entry encodes at the
+real width, and the 1080p entry is smoother on weak hardware.
 
 ### Re-identification
 
 Use **Определить заново… / Re-identify** on a folder or file:
 
-1. Search the TMDB catalogue with the current title. Results show the
-   localized title, original title, year and movie/series type.
-2. Pick a result, or choose **Enter manually** to type title (required),
-   year, TMDB ID and IMDB ID (optional).
+1. The first screen offers **Enter TMDB/IMDB ID or link**, **Search by
+   title**, **Enter manually** and **Cancel**. Pasting `12345`,
+   `tt1234567`, a `themoviedb.org/movie/…` / `tv/…` URL or an IMDb URL is
+   enough: the plugin resolves the title, year and type through TMDB and
+   renames the item in one step.
+2. Catalogue search shows the localized title, original title, year,
+   poster and movie/series type. The manual form asks for an ID first and
+   only falls back to title/year when no ID was given.
 3. The server:
    * moves the item to the correct library root if the type changed;
    * renames the folder to `Title (Year) [tmdbid-…]` / `[imdbid-…]`;
@@ -1228,9 +1271,9 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 * **direct** needs a browser-supported container and codec. MKV is not a
   direct-play container here even with H.264/AAC; it goes through VOD HLS.
 * **VOD HLS** is software H.264. Very high-bitrate 4K HEVC can encode slower
-  than realtime on a 4-core host, so playback may buffer and the first
-  fragment after a far seek may wait a few seconds. A 1080p source is
-  smoother.
+  than realtime on a 4-core host, so the `2160p · полный` entry may buffer
+  while the 1080p entry stays smoother. Direct playback is instant when the
+  MP4 is browser-compatible.
 * One audio track per HLS session. Switching audio starts a new session and
   keeps the current position; it cannot switch without a short re-buffer.
 * Embedded PGS/DVD image subtitles are skipped. Embedded SRT/ASS/WebVTT and
@@ -1340,8 +1383,8 @@ which fragment the server could not produce.
 * A `Cannot redefine property: enabled` error would come from an old Lampa
   build; the plugin avoids the code path that triggers it. Update Lampa or
   report the version.
-* VOD HLS encode can be slower than realtime for high-bitrate 4K HEVC; a
-  1080p source is smoother.
+* VOD HLS encode can be slower than realtime for high-bitrate 4K HEVC;
+  choose the 1080p entry rather than `2160p · полный` on a weak host.
 * Confirm the file is reachable:
   `curl -I 'http://127.0.0.1:8099/stream?...'`.
 * For subtitles, check that `/subtitle?...&index=…` returns 200. PGS/DVD

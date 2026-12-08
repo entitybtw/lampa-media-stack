@@ -1985,6 +1985,14 @@ def library_move(kind, name, target_kind, target_folder="", new_name=""):
         ensure_dir(dst.parent)
         shutil.move(str(src), str(dst))
         _update_dest_prefix(src, dst)
+        try:
+            watch_progress_rekey(
+                canonical,
+                str(name).strip("/"),
+                _rel_to_root(dst, target_root),
+            )
+        except Exception:
+            pass
         return {"path": str(dst)}
 
     videos = _video_files(src)
@@ -2011,6 +2019,15 @@ def library_move(kind, name, target_kind, target_folder="", new_name=""):
         if src.is_dir():
             _cleanup_empty(src, source_root)
         _set_dest_under(src, dst_dir)
+        try:
+            watch_progress_rekey(
+                canonical,
+                _rel_to_root(videos[0], source_root),
+                _rel_to_root(dst, target_root),
+                target_canonical,
+            )
+        except Exception:
+            pass
         return {"path": str(dst_dir)}
 
     dst_dir = ensure_dir(dest_parent / folder / "Season 01")
@@ -2022,6 +2039,15 @@ def library_move(kind, name, target_kind, target_folder="", new_name=""):
     if src.is_dir():
         _cleanup_empty(src, source_root)
     _set_dest_under(src, dst_dir)
+    try:
+        watch_progress_rekey(
+            canonical,
+            _rel_to_root(videos[0], source_root),
+            _rel_to_root(dst, target_root),
+            target_canonical,
+        )
+    except Exception:
+        pass
     return {"path": str(dest_parent / folder)}
 
 
@@ -2037,6 +2063,15 @@ def library_rename(kind, name, new_name):
         raise ValueError("«%s» уже существует" % final_name)
     shutil.move(str(src), str(dst))
     _update_dest_prefix(src, dst)
+    try:
+        root, _root_canonical = library_root(kind)
+        watch_progress_rekey(
+            _canonical,
+            str(name).strip("/"),
+            _rel_to_root(dst, root),
+        )
+    except Exception:
+        pass
     return {"path": str(dst)}
 
 
@@ -2061,6 +2096,245 @@ def library_delete(kind, name):
     else:
         src.unlink()
     return {"deleted": True}
+
+
+# --------------------------------------------------------------------------
+# watch progress
+#
+# Lampa keeps its own timeline in the browser, but local playback is also
+# opened from several cards/devices.  A tiny server-side map makes "continue"
+# survive a cleared cache, a second browser and the local library screen.
+# --------------------------------------------------------------------------
+
+WATCH_PROGRESS_PATH = BASE / "api" / "watch-progress.json"
+_watch_progress = {}
+_watch_progress_loaded = False
+_watch_progress_lock = threading.Lock()
+
+
+def _watch_progress_load():
+    global _watch_progress_loaded
+    if _watch_progress_loaded:
+        return
+    with _watch_progress_lock:
+        if _watch_progress_loaded:
+            return
+        _watch_progress_loaded = True
+        try:
+            raw = json.loads(WATCH_PROGRESS_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(raw, dict):
+            for key, entry in raw.items():
+                if isinstance(entry, dict) and entry.get("rel"):
+                    _watch_progress[key] = entry
+
+
+def _watch_progress_save_locked():
+    try:
+        WATCH_PROGRESS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = WATCH_PROGRESS_PATH.parent / (WATCH_PROGRESS_PATH.name + ".tmp")
+        tmp.write_text(json.dumps(_watch_progress, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, WATCH_PROGRESS_PATH)
+    except OSError as exc:
+        log.debug("watch progress save failed: %s", exc)
+
+
+def _watch_progress_key(kind, rel):
+    return "%s|%s" % (kind, str(rel or "").strip("/"))
+
+
+def _watch_progress_entry(kind, rel):
+    entry = dict(_watch_progress.get(_watch_progress_key(kind, rel)) or {})
+    if not entry:
+        return {}
+    entry["resume"] = bool(
+        float(entry.get("time") or 0) > 5
+        and float(entry.get("percent") or 0) < 90
+    )
+    return entry
+
+
+def watch_progress_get(kind, rel):
+    _watch_progress_load()
+    rel = str(rel or "").strip("/")
+    if not rel:
+        return {}
+    with _watch_progress_lock:
+        exact = _watch_progress_entry(kind, rel)
+        if exact:
+            return exact
+        # A series folder is not a file: return the most recently watched
+        # episode below it.  The same prefix rule covers a movie folder.
+        best = None
+        for entry in _watch_progress.values():
+            if str(entry.get("kind") or "") != kind:
+                continue
+            candidate = str(entry.get("series_rel") or "")
+            file_rel = str(entry.get("rel") or "")
+            if not (
+                candidate == rel
+                or file_rel == rel
+                or file_rel.startswith(rel + "/")
+            ):
+                continue
+            if best is None or float(entry.get("updated") or 0) > float(best.get("updated") or 0):
+                best = entry
+        if not best:
+            return {}
+        result = dict(best)
+        result["resume"] = bool(
+            float(result.get("time") or 0) > 5
+            and float(result.get("percent") or 0) < 90
+        )
+        return result
+
+
+def watch_progress_set(kind, rel, series="", season=0, episode=0, position=0.0, duration=0.0):
+    _watch_progress_load()
+    kind = "series" if kind == "series" else "movies"
+    rel = str(rel or "").strip("/")
+    if not rel:
+        raise ValueError("name is required")
+    try:
+        position = max(0.0, float(position or 0))
+        duration = max(0.0, float(duration or 0))
+    except (TypeError, ValueError):
+        position = duration = 0.0
+    if duration > 0 and position > duration:
+        position = duration
+    percent = round(position / duration * 100, 1) if duration > 0 else 0.0
+    entry = {
+        "kind": kind,
+        "rel": rel,
+        "series_rel": str(series or "").strip("/"),
+        "season": int(season or 0),
+        "episode": int(episode or 0),
+        "time": round(position, 2),
+        "duration": round(duration, 2),
+        "percent": percent,
+        "updated": time.time(),
+    }
+    with _watch_progress_lock:
+        _watch_progress[_watch_progress_key(kind, rel)] = entry
+        if len(_watch_progress) > 4000:
+            stale = sorted(
+                _watch_progress,
+                key=lambda key: float((_watch_progress.get(key) or {}).get("updated") or 0),
+            )[: len(_watch_progress) - 3000]
+            for key in stale:
+                _watch_progress.pop(key, None)
+        _watch_progress_save_locked()
+    return entry
+
+
+def watch_progress_rekey(kind, old_rel, new_rel, new_kind=""):
+    """Keep resume points attached to a file/folder after a move or rename."""
+    _watch_progress_load()
+    old_rel = str(old_rel or "").strip("/")
+    new_rel = str(new_rel or "").strip("/")
+    if not old_rel or not new_rel or old_rel == new_rel:
+        return
+    new_kind = str(new_kind or "").strip()
+    changed = False
+    with _watch_progress_lock:
+        for entry in _watch_progress.values():
+            if str(entry.get("kind") or "") != kind:
+                continue
+            for field in ("rel", "series_rel"):
+                value = str(entry.get(field) or "")
+                if value == old_rel or value.startswith(old_rel + "/"):
+                    entry[field] = new_rel + value[len(old_rel):]
+                    changed = True
+            if new_kind and new_kind != kind:
+                entry["kind"] = new_kind
+                changed = True
+        if changed:
+            _watch_progress_save_locked()
+
+
+def watch_progress_for_item(kind, rel):
+    _watch_progress_load()
+    rel = str(rel or "").strip("/")
+    if not rel:
+        return {}
+    with _watch_progress_lock:
+        best = None
+        for entry in _watch_progress.values():
+            if str(entry.get("kind") or "") != kind:
+                continue
+            series_rel = str(entry.get("series_rel") or "")
+            file_rel = str(entry.get("rel") or "")
+            if not (
+                series_rel == rel
+                or file_rel == rel
+                or file_rel.startswith(rel + "/")
+            ):
+                continue
+            if best is None or float(entry.get("updated") or 0) > float(best.get("updated") or 0):
+                best = entry
+        return dict(best or {})
+
+
+def watch_progress_sections(sections):
+    _watch_progress_load()
+    result = {}
+    for kind, items in (sections or {}).items():
+        bucket = {}
+        for item in items or []:
+            entry = watch_progress_for_item(kind, item.get("rel") or "")
+            if entry:
+                bucket[item.get("rel") or ""] = entry
+        result[kind] = bucket
+    return result
+
+
+def library_organize_seasons(kind, name):
+    """Move episode files into ``Season NN`` folders inside a series folder."""
+    src, canonical = resolve_library_item(kind, name)
+    if canonical != "series":
+        raise ValueError("это не сериал")
+    if not src.is_dir():
+        raise ValueError("выберите папку сериала")
+    root, _canonical = library_root("series")
+    videos = [video for video in _video_files(src) if not _is_junk_video(video)]
+    moved = 0
+    skipped = 0
+    for video in videos:
+        rel = _rel_to_root(video, root)
+        season, episode = parse_episode_path(rel)
+        if not season or season <= 0:
+            parent_match = re.search(
+                r"(?i)^(?:season|сезон|s)\s*(\d{1,2})\b", video.parent.name
+            )
+            season = int(parent_match.group(1)) if parent_match else 1
+        season_dir = ensure_dir(src / ("Season %02d" % season))
+        target = season_dir / video.name
+        try:
+            same = target.resolve() == video.resolve()
+        except OSError:
+            same = False
+        if same:
+            skipped += 1
+            continue
+        if target.exists():
+            skipped += 1
+            continue
+        old_rel = rel
+        move_file(video, target)
+        _move_sidecars(video, target)
+        try:
+            watch_progress_rekey(
+                "series",
+                old_rel,
+                _rel_to_root(target, root),
+            )
+        except Exception:
+            pass
+        moved += 1
+    _cleanup_empty(src, root)
+    return {"moved": moved, "skipped": skipped, "path": _rel_to_root(src, root)}
+
 
 
 # --------------------------------------------------------------------------
@@ -3110,7 +3384,7 @@ STREAM_TYPES = {
 # --------------------------------------------------------------------------
 
 TRANSCODE_DIR = Path(os.environ.get("MEDIA_TRANSCODE_DIR", str(BASE / "cache" / "transcode")))
-TRANSCODE_WIDTH = int(os.environ.get("MEDIA_TRANSCODE_WIDTH", "1280"))
+TRANSCODE_WIDTH = int(os.environ.get("MEDIA_TRANSCODE_WIDTH", "1920"))
 TRANSCODE_CRF = int(os.environ.get("MEDIA_TRANSCODE_CRF", "24"))
 TRANSCODE_SEGMENT = int(os.environ.get("MEDIA_TRANSCODE_SEGMENT", "4"))
 TRANSCODE_CACHE_GB = float(os.environ.get("MEDIA_TRANSCODE_CACHE_GB", "12"))
@@ -3475,8 +3749,10 @@ def media_compatibility(path):
         reasons.append("video-codec")
     if video["pix_fmt"] not in ("yuv420p", "yuvj420p"):
         reasons.append("pixel-format")
-    if video["width"] > 1920 or video["height"] > 1080:
-        reasons.append("resolution")
+    # Large 4K/8K files are not rejected here on purpose.  If the container,
+    # codec and pixel format are browser-friendly, the client can decode the
+    # original file and the TV/monitor gets the full resolution.  Forcing a
+    # transcode only because width > 1920 used to cap every 4K film at 720p.
     if video["color_transfer"] in HDR_TRANSFERS or video["color_primaries"] == "bt2020":
         reasons.append("hdr")
     for audio in info.get("audio") or []:
@@ -5844,6 +6120,19 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return
+        if path == "/library/progress":
+            if not self.require_auth():
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            kind = (query.get("type") or ["movies"])[0]
+            rel = (query.get("name") or [""])[0]
+            try:
+                result = watch_progress_get(kind, rel)
+            except Exception as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)[:300]})
+                return
+            self.send_json(200, {"ok": True, "progress": result})
+            return
         if path == "/library/find":
             if not self.require_auth():
                 return
@@ -5941,7 +6230,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"ok": False, "error": str(exc)[:300]})
                 return
             disk, usage = library_disk_usage(sections)
-            self.send_json(200, {"ok": True, "sections": sections, "disk": disk, "usage": usage})
+            self.send_json(200, {
+                "ok": True,
+                "sections": sections,
+                "disk": disk,
+                "usage": usage,
+                "watch": watch_progress_sections(sections),
+            })
             return
         if path == "/library/formats":
             if not self.require_auth():
@@ -6047,6 +6342,31 @@ class Handler(BaseHTTPRequestHandler):
                     str(payload.get("type") or ""),
                     str(payload.get("name") or ""),
                     str(payload.get("parent") or ""),
+                )
+                self.send_json(200, {"ok": True, "result": result})
+                return
+            if path == "/library/progress":
+                if not self.require_auth():
+                    return
+                payload = json.loads(self.body() or b"{}")
+                result = watch_progress_set(
+                    str(payload.get("type") or ""),
+                    str(payload.get("name") or ""),
+                    str(payload.get("series") or ""),
+                    int(payload.get("season") or 0),
+                    int(payload.get("episode") or 0),
+                    payload.get("time") or 0,
+                    payload.get("duration") or 0,
+                )
+                self.send_json(200, {"ok": True, "progress": result})
+                return
+            if path == "/library/organize_seasons":
+                if not self.require_auth():
+                    return
+                payload = json.loads(self.body() or b"{}")
+                result = library_organize_seasons(
+                    str(payload.get("type") or "series"),
+                    str(payload.get("name") or ""),
                 )
                 self.send_json(200, {"ok": True, "result": result})
                 return
