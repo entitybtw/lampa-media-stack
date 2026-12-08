@@ -2828,7 +2828,10 @@
 
   function mergeFolderBase(name) {
     return String(name || '')
-      .replace(/\s*[-_.]?\s*(?:s\d{1,2}|season\s*\d{1,2}|сезон\s*\d{1,2})\s*$/i, '')
+      .replace(
+        /\s*[-_.]?\s*(?:s\d{1,2}(?:[\s._-]*e\d{1,4})?|e\d{1,4}|season\s*\d{1,2}|сезон\s*\d{1,2})\s*$/i,
+        ''
+      )
       .trim();
   }
 
@@ -2839,7 +2842,14 @@
   function mergeLibraryFolders(kind, item, token) {
     if (!item || !item.rel) return;
     if (!item.is_dir && item.kind !== 'video') return;
-    var parent = String(item.parent || '').replace(/^\/+|\/+$/g, '');
+    var parent;
+    if (item.parent === undefined || item.parent === null) {
+      var parts = String(item.rel).replace(/^\/+|\/+$/g, '').split('/');
+      parts.pop();
+      parent = parts.join('/');
+    } else {
+      parent = String(item.parent).replace(/^\/+|\/+$/g, '');
+    }
     getApi(
       '/library/browse?type=' + encodeURIComponent(kind) +
         '&path=' + encodeURIComponent(parent),
@@ -2903,6 +2913,11 @@
             rel: entries[j].rel
           });
         }
+        options.push({
+          title: 'Объединить выбранные',
+          subtitle: 'Готово',
+          action: 'done'
+        });
 
         function closePicker() {
           try { if (window.Lampa && Lampa.Select && Lampa.Select.close) Lampa.Select.close(); } catch (e) {}
@@ -8474,6 +8489,7 @@
       return {
         name: name,
         rel: path,
+        parent: String(data.parent || ''),
         is_dir: true,
         kind: 'folder',
         collection: Boolean(data.collection),
