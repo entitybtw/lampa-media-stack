@@ -149,10 +149,12 @@ to their respective rights holders and are shown for illustration only.*
 * Create nested folders inside a series, make `Season NN` folders, and
   **organize episodes into season folders** in one action. This is useful
   when two seasons were downloaded separately into one title folder.
-* Merge two sibling folders into one common folder from the folder action
-  **Merge into one folder…**. This is handy when two seasons were downloaded
-  as separate top-level folders: pick the second folder, name the common
-  folder, and both move inside it without flattening episodes.
+* Merge several folders or episodes into one common folder from the folder
+  action **Merge into one folder…**. Tick two or more seasons/folders (or
+  individual episodes), name the common folder, and everything selected moves
+  inside it; folders keep their names and episodes are not flattened.
+* The move-to-folder picker lists the real library tree, so plain and nested
+  folders are valid targets too, not only recognized media sections.
 * The library remembers playback on the server (`/library/progress`), so a
   **Continue** action and a progress bar appear on the tile even after a
   cache clear or on another device. Finished episodes advance to the next
@@ -988,8 +990,11 @@ The main menu contains **Медиатека / Library**:
 * rename to Jellyfin/Radarr/Sonarr-style templates with preview;
 * “organize episodes into season folders” moves every episode into
   `Season 01`, `Season 02`, … inside the series folder;
-* “merge into one folder” puts two sibling folders (for example two
-  separately downloaded seasons) inside one new common folder;
+* “merge into one folder” lets you tick several folders or episodes (for
+  example separately downloaded seasons) and move them together into one new
+  common folder;
+* the move picker lists the real library tree, including plain and nested
+  folders;
 * re-identify by TMDB/IMDB ID, link, catalogue search or manual form;
 * attach subtitles;
 * download a whole season;
@@ -1224,6 +1229,7 @@ Authorization: Bearer <token>
 |---|---|---|
 | `GET` | `/library?type=all|movies|series` | — |
 | `GET` | `/library/browse?type=&path=` | — |
+| `GET` | `/library/folders?type=&path=` | every real folder under the library |
 | `GET` | `/library/subtitles?type=&name=` | — |
 | `GET` | `/library/seasons?type=&path=` | season/episode metadata for a local series |
 | `GET` | `/library/find?type=&title=&original_title=&year=&tmdbid=` | — |

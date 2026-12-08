@@ -2999,6 +2999,60 @@ def library_browse(kind, rel=""):
     }
 
 
+def library_folders(kind, rel="", max_depth=8, limit=1200):
+    """List every real directory under the library root.
+
+    The move picker used to derive its targets from the media sections, which
+    hides plain nested folders.  Walking the tree (without stat-ing videos for
+    speed) gives the picker the actual folder structure the user sees.
+    """
+    root, canonical = library_root(kind)
+    rel = str(rel or "").strip("/")
+    base = root
+    if rel:
+        base = root.joinpath(*_rel_parts(rel))
+        try:
+            resolved = base.resolve()
+            root_resolved = root.resolve()
+            if resolved != root_resolved and root_resolved not in resolved.parents:
+                raise ValueError("path outside library")
+        except OSError:
+            pass
+        if not base.is_dir():
+            raise ValueError("not a directory")
+
+    folders = []
+    queue = [(base, rel, 0)]
+    while queue and len(folders) < limit:
+        path, prefix, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            children = sorted(
+                (
+                    child for child in path.iterdir()
+                    if child.is_dir()
+                    and not child.is_symlink()
+                    and not child.name.startswith(".")
+                ),
+                key=lambda item: item.name.lower(),
+            )
+        except OSError:
+            children = []
+        for child in children:
+            child_rel = ((prefix + "/" + child.name).strip("/")) if prefix else child.name
+            folders.append({"name": child.name, "rel": child_rel, "parent": prefix})
+            queue.append((child, child_rel, depth + 1))
+
+    folders.sort(key=lambda item: item["rel"].lower())
+    return {
+        "type": canonical,
+        "path": rel,
+        "folders": folders,
+        "truncated": len(folders) >= limit,
+    }
+
+
 def _identify_target_name(title, year, tmdb_id="", imdb_id=""):
     title = str(title or "").strip()
     title = re.sub(r"(?i)\s*\[(?:tmdb|imdb)id-[^\]]*\]", " ", title)
@@ -6141,6 +6195,19 @@ class Handler(BaseHTTPRequestHandler):
             rel = (query.get("path") or [""])[0]
             try:
                 result = library_browse(kind, rel)
+            except Exception as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)[:300]})
+                return
+            self.send_json(200, {"ok": True, **result})
+            return
+        if path == "/library/folders":
+            if not self.require_auth():
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            kind = (query.get("type") or ["movies"])[0]
+            rel = (query.get("path") or [""])[0]
+            try:
+                result = library_folders(kind, rel)
             except Exception as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)[:300]})
                 return

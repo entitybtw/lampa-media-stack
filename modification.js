@@ -2775,41 +2775,31 @@
     return parts.join('/');
   }
 
-  function collectLibraryFolders(items, excludeRel) {
-    var seen = {};
-    function add(rel) {
-      rel = String(rel || '').replace(/^\/+|\/+$/g, '');
-      if (!rel) return;
-      if (excludeRel && (rel === excludeRel || rel.indexOf(excludeRel + '/') === 0)) return;
-      seen[rel] = true;
-    }
-    for (var i = 0; i < items.length; i++) {
-      add(items[i].parent);
-      if (items[i].is_dir) add(items[i].rel);
-    }
-    return Object.keys(seen).sort(function (a, b) {
-      return a.localeCompare(b, 'ru');
-    });
-  }
-
   /**
-   * Folder picker.  Lists every existing folder under the target library and
-   * lets the user create a new one on the spot.
+   * Folder picker.  Uses the real directory tree (not just the media
+   * sections) so plain/ordinary folders, including nested ones, can be a
+   * move target.  Also lets the user create a new folder on the spot.
    */
   function chooseLibraryFolder(kind, excludeRel, callback) {
     var token = getToken();
     if (!token) return;
-    getApi('/library?type=' + encodeURIComponent(kind), token, function (err, data) {
+    var excluded = String(excludeRel || '').replace(/^\/+|\/+$/g, '');
+    getApi('/library/folders?type=' + encodeURIComponent(kind), token, function (err, data) {
       if (err) {
         toast('Не удалось получить папки: ' + (err.message || 'сеть'), 5000);
         return;
       }
-      var sections = (data && data.sections) || {};
-      var items = sections[kind === 'series' ? 'series' : 'movies'] || [];
-      var folders = collectLibraryFolders(items, excludeRel);
+      var folders = (data && data.folders) || [];
       var options = [{ title: 'Корень медиатеки', subtitle: 'без вложенной папки', folder: '' }];
       for (var i = 0; i < folders.length; i++) {
-        options.push({ title: folders[i], folder: folders[i] });
+        var rel = String(folders[i].rel || '').replace(/^\/+|\/+$/g, '');
+        if (!rel) continue;
+        if (excluded && (rel === excluded || rel.indexOf(excluded + '/') === 0)) continue;
+        options.push({
+          title: folders[i].name || rel,
+          subtitle: rel,
+          folder: rel
+        });
       }
       options.push({ title: '＋ Новая папка…', action: 'new' });
 
@@ -2842,11 +2832,13 @@
       .trim();
   }
 
-  // Put two sibling folders (for example Season 01 and Season 02) inside one
-  // new common folder.  The folders keep their names, so nothing is flattened
-  // and episodes never overwrite each other.
+  // Merge any number of sibling folders/files into one new common folder.
+  // The picker offers checkboxes, so several seasons (or loose episodes) can
+  // be grouped in a single pass.  Folders keep their names and are moved as
+  // folders; nothing gets flattened or overwritten.
   function mergeLibraryFolders(kind, item, token) {
-    if (!item || !item.is_dir || !item.rel) return;
+    if (!item || !item.rel) return;
+    if (!item.is_dir && item.kind !== 'video') return;
     var parent = String(item.parent || '').replace(/^\/+|\/+$/g, '');
     getApi(
       '/library/browse?type=' + encodeURIComponent(kind) +
@@ -2858,80 +2850,194 @@
           return;
         }
         var items = (data && data.items) || [];
-        var options = [];
+        var entries = [];
+        var currentFound = false;
         for (var i = 0; i < items.length; i++) {
           var other = items[i];
-          if (!other.is_dir || other.rel === item.rel) continue;
-          options.push({
-            title: other.name,
-            subtitle: (other.videos ? other.videos + ' видео' : 'папка'),
-            folder: other
+          if (!other || !other.rel) continue;
+          if (!other.is_dir && other.kind !== 'video') continue;
+          if (other.rel === item.rel) currentFound = true;
+          entries.push({
+            rel: other.rel,
+            name: other.name || other.rel,
+            is_dir: Boolean(other.is_dir),
+            videos: Number(other.videos) || 0,
+            checked: other.rel === item.rel
           });
         }
-        if (!options.length) {
-          toast('Рядом нет второй папки для объединения', 5000);
+        if (!currentFound) {
+          entries.unshift({
+            rel: item.rel,
+            name: item.name || item.rel,
+            is_dir: Boolean(item.is_dir),
+            videos: Number(item.videos) || 0,
+            checked: true
+          });
+        }
+        if (entries.length < 2) {
+          toast('Рядом нет других папок для объединения', 5000);
           return;
         }
-        showSelect(
-          'С какой папкой объединить «' + (item.name || item.rel) + '»',
-          options,
-          function (choice) {
-            if (!choice || !choice.folder) return;
-            var other = choice.folder;
-            var baseA = mergeFolderBase(item.name || item.rel);
-            var baseB = mergeFolderBase(other.name || other.rel);
-            var suggested = baseA.length >= baseB.length ? baseA : baseB;
-            promptText('Название общей папки', suggested || 'Объединено', function (name) {
-              name = String(name || '').trim();
-              if (!name) return;
-              api(
-                '/library/mkdir',
-                { type: kind, name: name, parent: parent },
-                token,
-                function (err2) {
-                  if (err2) {
-                    toast('Не удалось создать папку: ' + (err2.message || 'ошибка'), 6000);
-                    return;
-                  }
-                  var target = (parent ? parent + '/' : '') + name;
-                  var sources = [item.rel, other.rel];
-                  function moveNext(index) {
-                    if (index >= sources.length) {
-                      toast('Объединено в «' + name + '»', 4000);
-                      refreshAfterLibraryChange({ action: 'merge', kind: kind, rel: parent });
-                      return;
-                    }
-                    api(
-                      '/library/move',
-                      {
-                        type: kind,
-                        name: sources[index],
-                        target_type: kind,
-                        target_folder: target
-                      },
-                      token,
-                      function (err3) {
-                        if (err3) {
-                          toast(
-                            'Не удалось перенести «' + sources[index] + '»: ' +
-                              (err3.message || 'ошибка'),
-                            6000
-                          );
-                          refreshAfterLibraryChange({ action: 'merge', kind: kind, rel: parent });
-                          return;
-                        }
-                        moveNext(index + 1);
-                      }
-                    );
-                  }
-                  moveNext(0);
-                }
-              );
+
+        var checked = {};
+        for (var e = 0; e < entries.length; e++) {
+          if (entries[e].checked) checked[entries[e].rel] = true;
+        }
+
+        var options = [
+          {
+            title: 'Объединить выбранные',
+            subtitle: 'Отметьте папки или серии галочками',
+            action: 'done'
+          },
+          { title: 'Отмена', action: 'cancel' }
+        ];
+        for (var j = 0; j < entries.length; j++) {
+          options.push({
+            title: entries[j].name,
+            subtitle: entries[j].is_dir
+              ? (entries[j].videos ? entries[j].videos + ' видео' : 'папка')
+              : 'видеофайл',
+            checkbox: true,
+            checked: Boolean(checked[entries[j].rel]),
+            rel: entries[j].rel
+          });
+        }
+
+        function closePicker() {
+          try { if (window.Lampa && Lampa.Select && Lampa.Select.close) Lampa.Select.close(); } catch (e) {}
+        }
+
+        if (!window.Lampa || !Lampa.Select || !Lampa.Select.show) {
+          // Fallback for a stripped-down Lampa: keep the old two-item flow.
+          var simple = [];
+          for (var s = 0; s < entries.length; s++) {
+            if (entries[s].rel === item.rel) continue;
+            simple.push({
+              title: entries[s].name,
+              subtitle: entries[s].is_dir ? 'папка' : 'видеофайл',
+              rel: entries[s].rel
             });
           }
-        );
+          if (!simple.length) {
+            toast('Рядом нет других папок для объединения', 5000);
+            return;
+          }
+          showSelect('С чем объединить «' + (item.name || item.rel) + '»', simple, function (choice) {
+            if (!choice) return;
+            finishLibraryMerge(kind, parent, [item.rel, choice.rel], entries, token);
+          });
+          return;
+        }
+
+        Lampa.Select.show({
+          title: 'Объединить «' + (item.name || item.rel) + '»',
+          items: options,
+          nohide: true,
+          onCheck: function (element) {
+            var rel = element && element.rel;
+            if (!rel) return;
+            if (element.checked) checked[rel] = true;
+            else delete checked[rel];
+          },
+          onSelect: function (choice) {
+            if (!choice || !choice.action) return;
+            if (choice.action === 'cancel') {
+              closePicker();
+              return;
+            }
+            if (choice.action !== 'done') return;
+            var selected = [];
+            for (var k = 0; k < entries.length; k++) {
+              if (checked[entries[k].rel]) selected.push(entries[k].rel);
+            }
+            if (selected.length < 2) {
+              toast('Отметьте хотя бы две папки или серии', 4000);
+              return;
+            }
+            closePicker();
+            setTimeout(function () {
+              finishLibraryMerge(kind, parent, selected, entries, token);
+            }, 80);
+          },
+          onBack: function () {}
+        });
       }
     );
+  }
+
+  function finishLibraryMerge(kind, parent, sources, entries, token) {
+    if (!sources || sources.length < 2) return;
+    var names = {};
+    for (var n = 0; n < entries.length; n++) names[entries[n].rel] = entries[n];
+    var suggested = '';
+    var bestLen = -1;
+    for (var i = 0; i < sources.length; i++) {
+      var entry = names[sources[i]] || {};
+      var raw = entry.is_dir
+        ? String(entry.name || sources[i])
+        : String(entry.name || sources[i]).replace(/\.[^.]+$/, '');
+      var base = mergeFolderBase(raw);
+      if (base.length > bestLen) {
+        bestLen = base.length;
+        suggested = base;
+      }
+    }
+    var fallback = kind === 'series' ? 'Все сезоны' : 'Объединено';
+    promptText('Название общей папки', suggested || fallback, function (name) {
+      name = String(name || '').trim();
+      if (!name) return;
+      var target = (parent ? parent + '/' : '') + name;
+      for (var j = 0; j < sources.length; j++) {
+        if (sources[j] === target) {
+          toast('Это имя уже занято одной из выбранных папок', 5000);
+          return;
+        }
+      }
+      api(
+        '/library/mkdir',
+        { type: kind, name: name, parent: parent },
+        token,
+        function (err2) {
+          if (err2) {
+            toast('Не удалось создать папку: ' + (err2.message || 'ошибка'), 6000);
+            return;
+          }
+          var index = 0;
+          function moveNext() {
+            if (index >= sources.length) {
+              toast('Объединено в «' + name + '»', 4000);
+              refreshAfterLibraryChange({ action: 'merge', kind: kind, rel: parent });
+              return;
+            }
+            var source = sources[index++];
+            api(
+              '/library/move',
+              {
+                type: kind,
+                name: source,
+                target_type: kind,
+                target_folder: target
+              },
+              token,
+              function (err3) {
+                if (err3) {
+                  toast(
+                    'Не удалось перенести «' + source + '»: ' +
+                      (err3.message || 'ошибка'),
+                    6000
+                  );
+                  refreshAfterLibraryChange({ action: 'merge', kind: kind, rel: parent });
+                  return;
+                }
+                moveNext();
+              }
+            );
+          }
+          moveNext();
+        }
+      );
+    });
   }
 
   // ------------------------------------------------------------------
@@ -6074,10 +6180,10 @@
         action: 'rename_media'
       });
     }
-    if (item.is_dir) {
+    if (item.is_dir || item.kind === 'video') {
       actions.push({
         title: 'Объединить в одну папку…',
-        subtitle: 'Выбрать вторую папку рядом',
+        subtitle: 'Отметить несколько папок или серий',
         action: 'merge'
       });
     }
