@@ -2836,6 +2836,104 @@
     });
   }
 
+  function mergeFolderBase(name) {
+    return String(name || '')
+      .replace(/\s*[-_.]?\s*(?:s\d{1,2}|season\s*\d{1,2}|сезон\s*\d{1,2})\s*$/i, '')
+      .trim();
+  }
+
+  // Put two sibling folders (for example Season 01 and Season 02) inside one
+  // new common folder.  The folders keep their names, so nothing is flattened
+  // and episodes never overwrite each other.
+  function mergeLibraryFolders(kind, item, token) {
+    if (!item || !item.is_dir || !item.rel) return;
+    var parent = String(item.parent || '').replace(/^\/+|\/+$/g, '');
+    getApi(
+      '/library/browse?type=' + encodeURIComponent(kind) +
+        '&path=' + encodeURIComponent(parent),
+      token,
+      function (err, data) {
+        if (err) {
+          toast('Не удалось прочитать папки: ' + (err.message || 'сеть'), 5000);
+          return;
+        }
+        var items = (data && data.items) || [];
+        var options = [];
+        for (var i = 0; i < items.length; i++) {
+          var other = items[i];
+          if (!other.is_dir || other.rel === item.rel) continue;
+          options.push({
+            title: other.name,
+            subtitle: (other.videos ? other.videos + ' видео' : 'папка'),
+            folder: other
+          });
+        }
+        if (!options.length) {
+          toast('Рядом нет второй папки для объединения', 5000);
+          return;
+        }
+        showSelect(
+          'С какой папкой объединить «' + (item.name || item.rel) + '»',
+          options,
+          function (choice) {
+            if (!choice || !choice.folder) return;
+            var other = choice.folder;
+            var baseA = mergeFolderBase(item.name || item.rel);
+            var baseB = mergeFolderBase(other.name || other.rel);
+            var suggested = baseA.length >= baseB.length ? baseA : baseB;
+            promptText('Название общей папки', suggested || 'Объединено', function (name) {
+              name = String(name || '').trim();
+              if (!name) return;
+              api(
+                '/library/mkdir',
+                { type: kind, name: name, parent: parent },
+                token,
+                function (err2) {
+                  if (err2) {
+                    toast('Не удалось создать папку: ' + (err2.message || 'ошибка'), 6000);
+                    return;
+                  }
+                  var target = (parent ? parent + '/' : '') + name;
+                  var sources = [item.rel, other.rel];
+                  function moveNext(index) {
+                    if (index >= sources.length) {
+                      toast('Объединено в «' + name + '»', 4000);
+                      refreshAfterLibraryChange({ action: 'merge', kind: kind, rel: parent });
+                      return;
+                    }
+                    api(
+                      '/library/move',
+                      {
+                        type: kind,
+                        name: sources[index],
+                        target_type: kind,
+                        target_folder: target
+                      },
+                      token,
+                      function (err3) {
+                        if (err3) {
+                          toast(
+                            'Не удалось перенести «' + sources[index] + '»: ' +
+                              (err3.message || 'ошибка'),
+                            6000
+                          );
+                          refreshAfterLibraryChange({ action: 'merge', kind: kind, rel: parent });
+                          return;
+                        }
+                        moveNext(index + 1);
+                      }
+                    );
+                  }
+                  moveNext(0);
+                }
+              );
+            });
+          }
+        );
+      }
+    );
+  }
+
   // ------------------------------------------------------------------
   // job action menu
   // ------------------------------------------------------------------
@@ -5976,6 +6074,13 @@
         action: 'rename_media'
       });
     }
+    if (item.is_dir) {
+      actions.push({
+        title: 'Объединить в одну папку…',
+        subtitle: 'Выбрать вторую папку рядом',
+        action: 'merge'
+      });
+    }
     actions.push({ title: 'Переместить в папку…', action: 'move' });
     actions.push({
       title: item.is_dir ? 'Переименовать папку…' : 'Переименовать файл…',
@@ -6079,6 +6184,10 @@
           startRenameFlow(kind, item);
           return;
         }
+        if (choice.action === 'merge') {
+          mergeLibraryFolders(kind, item, token);
+          return;
+        }
         if (choice.action === 'move') {
           chooseLibraryFolder(kind, item.is_dir ? item.rel : '', function (folder) {
             api(
@@ -6170,20 +6279,6 @@
     );
   }
 
-  var LIBRARY_VIEW_KEY = 'media_library_view_v1';
-
-  function loadLibraryViewMode() {
-    try {
-      return localStorage.getItem(LIBRARY_VIEW_KEY) === 'folders' ? 'folders' : 'cards';
-    } catch (e) {
-      return 'cards';
-    }
-  }
-
-  function saveLibraryViewMode(mode) {
-    try { localStorage.setItem(LIBRARY_VIEW_KEY, mode === 'folders' ? 'folders' : 'cards'); } catch (e) {}
-  }
-
   function LibraryComponent(object) {
     var scroll = new Lampa.Scroll({ mask: true, over: true, step: 220 });
     var html = $('<div class="media-downloads media-library"></div>');
@@ -6201,14 +6296,6 @@
     var timer = null;
     var loading = false;
     var lastSignature = '';
-    var viewMode = loadLibraryViewMode();
-    var treeKind = '';
-    var treePath = '';
-    var treeData = null;
-    var treeLoading = false;
-    var treeRequest = 0;
-    var treeFocusRel = '';
-    var treeFocusItems = false;
 
     head.append(title).append(hint);
     top.append(head).append(diskBlock);
@@ -6276,10 +6363,6 @@
     }
 
     function moveFocus(delta) {
-      if (viewMode === 'folders') {
-        moveTreeFocus(delta);
-        return;
-      }
       var items = list.find('.media-poster');
       if (!items.length) return;
       var current = last ? items.index(last) : -1;
@@ -6294,28 +6377,11 @@
     }
 
     function moveColumn(delta) {
-      if (viewMode === 'folders') {
-        moveTreeFocus(delta);
-        return;
-      }
       var items = list.find('.media-poster');
       if (!items.length) return;
       var current = last ? items.index(last) : -1;
       if (current < 0) current = 0;
       var next = current + delta * libraryColumns();
-      if (next < 0) {
-        try { Lampa.Controller.toggle('head'); } catch (e) {}
-        return;
-      }
-      if (next >= items.length) return;
-      focusTarget(items.get(next));
-    }
-
-    function moveTreeFocus(delta) {
-      var items = list.find('.media-dl-item');
-      if (!items.length) return;
-      var current = last ? items.index(last) : -1;
-      var next = current < 0 ? 0 : current + delta;
       if (next < 0) {
         try { Lampa.Controller.toggle('head'); } catch (e) {}
         return;
@@ -6353,345 +6419,6 @@
       });
       tile.on('hover:enter', function () { createFolder(kind); });
       return tile;
-    }
-
-    function buildViewTile(kind) {
-      var tile = $('<div class="media-poster media-lib-add media-lib-view selector"></div>');
-      var art = $('<div class="media-poster__art"></div>');
-      art.append($('<div class="media-poster__plus"></div>').text('☰'));
-      tile.append(art);
-      tile.append($('<div class="media-poster__title"></div>').text('Папки'));
-      tile.append($('<div class="media-poster__sub"></div>').text('Имена файлов и папок'));
-      tile.on('hover:focus', function () {
-        last = this;
-        try { scroll.update($(this)); } catch (e) {}
-      });
-      tile.on('hover:enter', function () { enterFolderView(kind); });
-      return tile;
-    }
-
-    function treeCurrentFolder() {
-      var name = treePath;
-      if (treeData && treeData.breadcrumbs && treeData.breadcrumbs.length) {
-        name = treeData.breadcrumbs[treeData.breadcrumbs.length - 1].name;
-      }
-      var parts = libraryNameParts(name);
-      return {
-        name: name,
-        rel: treePath,
-        is_dir: true,
-        kind: 'folder',
-        collection: Boolean(treeData && treeData.collection),
-        title: parts.title,
-        year: parts.year,
-        tmdbid: parts.tmdbid,
-        imdbid: parts.imdbid,
-        season: librarySeasonNumber(treeKind, { rel: treePath, name: name }),
-        play_rel: ''
-      };
-    }
-
-    function buildTreeActionRow(label, subtitle, handler) {
-      var row = $('<div class="media-dl-item media-lib-tree-row selector"></div>');
-      var topRow = $('<div class="media-dl-item__top"></div>');
-      topRow.append($('<div class="media-dl-item__title"></div>').text(label));
-      row.append(topRow);
-      if (subtitle) {
-        row.append(
-          $('<div class="media-dl-item__meta"></div>').append($('<span></span>').text(subtitle))
-        );
-      }
-      row.on('hover:focus', function () {
-        last = this;
-        try { scroll.update($(this)); } catch (e) {}
-      });
-      row.on('hover:enter', handler);
-      return row;
-    }
-
-    function buildTreeItemRow(item) {
-      var key = item.rel;
-      var row = $('<div class="media-dl-item media-lib-tree-item selector"></div>').attr('data-key', key);
-      var badge = item.is_dir
-        ? (item.collection ? 'Папка' : (treeKind === 'series' ? 'Сериал' : 'Фильм'))
-        : 'Видео';
-      var topRow = $('<div class="media-dl-item__top"></div>');
-      topRow.append($('<div class="media-dl-item__title"></div>').text(item.name));
-      topRow.append(
-        $('<div class="media-dl-item__badge"></div>')
-          .addClass(item.is_dir ? 'done' : 'active')
-          .text(badge)
-      );
-      row.append(topRow);
-
-      var meta = $('<div class="media-dl-item__meta"></div>');
-      var parts = [];
-      if (item.is_dir && item.videos) {
-        parts.push(item.videos + ' ' + plural(item.videos, 'видео', 'видео', 'видео'));
-      }
-      if (item.size) parts.push(mediaBytes(item.size));
-      if (item.season) parts.push('S' + pad(item.season));
-      if (item.episode) parts.push('E' + pad(item.episode));
-      if (item.subtitles && item.subtitles.length) {
-        parts.push(item.subtitles.length + ' ' + plural(item.subtitles.length, 'субтитр', 'субтитра', 'субтитров'));
-      }
-      if (item.title && item.title !== item.name && item.year) {
-        parts.push(item.title + ' (' + item.year + ')');
-      }
-      for (var i = 0; i < parts.length; i++) meta.append($('<span></span>').text(parts[i]));
-      row.append(meta);
-
-      row.on('hover:focus', function () {
-        last = this;
-        treeFocusRel = key;
-        try { scroll.update($(this)); } catch (e) {}
-      });
-      row.on('hover:enter', function () {
-        if (item.is_dir) treeNavigate(item.rel);
-        else openLibraryFull(treeKind, item);
-      });
-      row.on('hover:long', function () {
-        openLibraryActions(treeKind, item);
-      });
-      row.on('contextmenu', function (event) {
-        event.preventDefault();
-        openLibraryActions(treeKind, item);
-      });
-      installLibraryDrag(row, treeKind, item);
-      if (item.is_dir) installLibraryDropTarget(row, treeKind, item.rel);
-      return row;
-    }
-
-    function focusTreeTarget() {
-      var target = null;
-      if (treeFocusItems) {
-        target = list.find('.media-lib-tree-item')[0] || null;
-        if (target) treeFocusItems = false;
-      }
-      if (!target && treeFocusRel) {
-        target = list.find('.media-dl-item[data-key="' + treeFocusRel + '"]')[0] || null;
-      }
-      if (!target) target = list.find('.media-dl-item')[0] || null;
-      if (target) {
-        last = target;
-        if (isActiveScreen() && controllerName() === 'content') focusTarget(target);
-      }
-    }
-
-    function renderTreeRoot() {
-      list.empty();
-      list.append(buildTreeActionRow('▦ Плитки · карточки', 'Показать постерами', switchToCards));
-      var kinds = ['movies', 'series'];
-      for (var k = 0; k < kinds.length; k++) {
-        (function (kind) {
-          var items = sections[kind] || [];
-          var size = Number(usage && usage[kind]) || 0;
-          var subtitle =
-            String(items.length) + ' ' + plural(items.length, 'элемент', 'элемента', 'элементов');
-          if (size > 0) subtitle += ' · ' + mediaBytes(size);
-          list.append(
-            buildTreeActionRow(
-              kind === 'movies' ? '🎬 Фильмы' : '📺 Сериалы',
-              subtitle,
-              function () { enterFolderView(kind); }
-            )
-          );
-        })(kinds[k]);
-      }
-      focusTreeTarget();
-      setHint('Папки · выберите раздел');
-    }
-
-    function renderTree() {
-      if (viewMode !== 'folders') {
-        renderList();
-        return;
-      }
-      if (!treeKind) {
-        renderTreeRoot();
-        return;
-      }
-      list.empty();
-      list.append(buildTreeActionRow('▦ Плитки · карточки', 'Вернуться к постерам', switchToCards));
-      list.append(
-        buildTreeActionRow(
-          '🏠 Медиатека',
-          treeKind === 'series' ? 'Сериалы' : 'Фильмы',
-          treeRoot
-        )
-      );
-      if (treePath) {
-        var parent = treeData && treeData.parent !== null && treeData.parent !== undefined
-          ? treeData.parent
-          : '';
-        list.append(
-          buildTreeActionRow(
-            '↑ Наверх',
-            parent || (treeKind === 'series' ? 'Сериалы' : 'Фильмы'),
-            function () { treeNavigate(parent); }
-          )
-        );
-        var folder = treeCurrentFolder();
-        list.append(
-          buildTreeActionRow(
-            '⚙ Действия с папкой',
-            folder.name,
-            function () { openLibraryActions(treeKind, folder); }
-          )
-        );
-      }
-      list.append(
-        buildTreeActionRow(
-          '＋ Новая папка здесь',
-          treePath || (treeKind === 'series' ? 'Сериалы' : 'Фильмы'),
-          function () {
-            createLibraryFolder(treeKind, treePath, function () { loadTree(); });
-          }
-        )
-      );
-      if (treeKind === 'series' && treePath && !librarySeasonNumber(treeKind, { rel: treePath })) {
-        list.append(
-          buildTreeActionRow(
-            '📁 Разложить серии по папкам сезонов',
-            'Season 01, Season 02, …',
-            function () {
-              var token = getToken();
-              if (!token) {
-                ensureAuth(function () { loadTree(); });
-                return;
-              }
-              api(
-                '/library/organize_seasons',
-                { type: 'series', name: treePath },
-                token,
-                function (err, result) {
-                  if (err) {
-                    toast('Не удалось разложить: ' + (err.message || 'ошибка'), 6000);
-                    return;
-                  }
-                  var moved = Number(result && result.result && result.result.moved) || 0;
-                  toast(moved ? ('Перенесено серий: ' + moved) : 'Все серии уже в папках сезонов', 4000);
-                  refreshAfterLibraryChange({ action: 'organize', kind: treeKind, rel: treePath });
-                }
-              );
-            }
-          )
-        );
-      }
-
-      if (treeLoading && !treeData) {
-        list.append($('<div class="media-lib-empty"></div>').text('загрузка…'));
-      } else {
-        var items = (treeData && treeData.items) || [];
-        var visible = [];
-        for (var i = 0; i < items.length; i++) {
-          if (items[i].kind === 'subtitle') continue;
-          visible.push(items[i]);
-        }
-        for (var j = 0; j < visible.length; j++) list.append(buildTreeItemRow(visible[j]));
-        if (!visible.length) {
-          list.append(
-            $('<div class="media-lib-empty"></div>').text(
-              treePath ? 'В этой папке пусто' : 'Раздел пуст'
-            )
-          );
-        }
-      }
-      focusTreeTarget();
-      setHint(
-        (treePath || (treeKind === 'series' ? 'Сериалы' : 'Фильмы')) +
-          ' · Enter — открыть, долгое нажатие — действия'
-      );
-    }
-
-    function treeNavigate(rel) {
-      treePath = String(rel || '').replace(/^\/+|\/+$/g, '');
-      treeFocusRel = '';
-      treeFocusItems = true;
-      treeData = null;
-      last = null;
-      renderTree();
-      loadTree();
-    }
-
-    function treeRoot() {
-      viewMode = 'folders';
-      saveLibraryViewMode('folders');
-      treeKind = '';
-      treePath = '';
-      treeData = null;
-      treeFocusRel = '';
-      treeFocusItems = true;
-      last = null;
-      renderTree();
-      load();
-    }
-
-    function enterFolderView(kind) {
-      viewMode = 'folders';
-      saveLibraryViewMode('folders');
-      treeKind = kind === 'series' ? 'series' : 'movies';
-      treePath = '';
-      treeData = null;
-      treeFocusRel = '';
-      treeFocusItems = true;
-      last = null;
-      treeRequest++;
-      renderTree();
-      loadTree();
-    }
-
-    function switchToCards() {
-      viewMode = 'cards';
-      saveLibraryViewMode('cards');
-      treeKind = '';
-      treePath = '';
-      treeData = null;
-      treeFocusRel = '';
-      treeFocusItems = false;
-      treeRequest++;
-      last = null;
-      selectedKey = '';
-      renderList();
-    }
-
-    function loadTree() {
-      if (!treeKind) {
-        treeData = null;
-        renderTree();
-        return;
-      }
-      var token = getToken();
-      if (!token) {
-        renderAuthNeeded();
-        return;
-      }
-      var requestId = ++treeRequest;
-      treeLoading = true;
-      setHint('загрузка…');
-      if (!treeData) renderTree();
-      getApi(
-        '/library/browse?type=' + encodeURIComponent(treeKind) +
-          '&path=' + encodeURIComponent(treePath),
-        token,
-        function (err, result) {
-          if (requestId !== treeRequest) return;
-          treeLoading = false;
-          if (err) {
-            if (err.status === 401) {
-              clearToken();
-              renderAuthNeeded();
-              return;
-            }
-            setHint('не удалось открыть: ' + (err.message || 'сеть'));
-            treeData = treeData || { items: [], breadcrumbs: [], parent: null };
-            renderTree();
-            return;
-          }
-          treeData = result || { items: [], breadcrumbs: [], parent: null };
-          renderTree();
-        }
-      );
     }
 
     function buildLibraryItem(kind, item) {
@@ -6788,7 +6515,6 @@
 
         var grid = $('<div class="media-lib-grid"></div>');
         grid.append(buildAddFolder(kind));
-        grid.append(buildViewTile(kind));
         if (!items.length) {
           grid.append($('<div class="media-lib-empty"></div>').text('Пока пусто'));
         } else {
@@ -6837,12 +6563,6 @@
         disk = (data && data.disk) || null;
         usage = (data && data.usage) || {};
         renderDisk();
-        if (viewMode === 'folders') {
-          lastSignature = JSON.stringify(sections);
-          if (!treeKind) renderTreeRoot();
-          else loadTree();
-          return;
-        }
         var signature = JSON.stringify(sections);
         if (signature === lastSignature && list.children().length) {
           var count = (sections.movies || []).length + (sections.series || []).length;
@@ -6854,14 +6574,6 @@
       });
     }
 
-    function refresh() {
-      if (viewMode === 'folders' && treeKind) {
-        loadTree();
-        return;
-      }
-      load();
-    }
-
     function stopTimer() {
       if (timer) {
         clearInterval(timer);
@@ -6871,8 +6583,8 @@
 
     function startTimer() {
       stopTimer();
-      refresh();
-      timer = setInterval(refresh, 15000);
+      load();
+      timer = setInterval(load, 15000);
     }
 
     this.create = function () {
@@ -6901,60 +6613,31 @@
           try { Lampa.Controller.collectionFocus(last || false, scroll.render()); } catch (e) {}
         },
         left: function () {
-          if (viewMode === 'folders') {
-            Lampa.Controller.toggle('menu');
-            return;
-          }
           var items = list.find('.media-poster');
           var index = last ? items.index(last) : -1;
           if (index < 0 || index % libraryColumns() === 0) Lampa.Controller.toggle('menu');
           else moveFocus(-1);
         },
         right: function () {
-          if (viewMode === 'folders') {
-            moveTreeFocus(1);
-            return;
-          }
           moveFocus(1);
         },
         up: function () {
-          if (viewMode === 'folders') {
-            var rows = list.find('.media-dl-item');
-            var rowIndex = last ? rows.index(last) : -1;
-            if (rowIndex <= 0) Lampa.Controller.toggle('head');
-            else moveTreeFocus(-1);
-            return;
-          }
           var items = list.find('.media-poster');
           var index = last ? items.index(last) : -1;
           if (index < 0 || index - libraryColumns() < 0) Lampa.Controller.toggle('head');
           else moveColumn(-1);
         },
         down: function () {
-          if (viewMode === 'folders') {
-            moveTreeFocus(1);
-            return;
-          }
           moveColumn(1);
         },
         back: function () {
-          if (viewMode === 'folders') {
-            if (treePath) {
-              treeNavigate(treeData && treeData.parent ? treeData.parent : '');
-              return;
-            }
-            if (treeKind) {
-              treeRoot();
-              return;
-            }
-          }
           Lampa.Activity.backward();
         }
       });
       Lampa.Controller.toggle('content');
       try { scroll.minus(top[0]); } catch (e) {}
       try { Lampa.Layer.update(); } catch (e) {}
-      libraryReload = refresh;
+      libraryReload = load;
       startTimer();
     };
 
@@ -6968,7 +6651,7 @@
 
     this.destroy = function () {
       stopTimer();
-      if (libraryReload === refresh) libraryReload = null;
+      if (libraryReload === load) libraryReload = null;
       try { scroll.destroy(); } catch (e) {}
       html.remove();
     };

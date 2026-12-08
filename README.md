@@ -124,10 +124,6 @@ to their respective rights holders and are shown for illustration only.*
 
 * **Медиатека / Library** screen with separate Movies and Series sections,
   shown as a poster grid with TMDB artwork and localized titles.
-* A **Папки / Folders** tile in each section switches to a folder/name view
-  that lists the real folders and files, opens nested folders with `Enter`,
-  and offers the same actions and drag/drop moves. The **Плитки · карточки /
-  Poster cards** row switches back; the chosen view is remembered.
 * Selecting a movie opens the full Lampa card with online description,
   poster, reviews and comments (TMDB/CUB). A downloaded file adds a
   **«Локальный» / Local** entry to the Watch source list; if the online
@@ -153,6 +149,10 @@ to their respective rights holders and are shown for illustration only.*
 * Create nested folders inside a series, make `Season NN` folders, and
   **organize episodes into season folders** in one action. This is useful
   when two seasons were downloaded separately into one title folder.
+* Merge two sibling folders into one common folder from the folder action
+  **Merge into one folder…**. This is handy when two seasons were downloaded
+  as separate top-level folders: pick the second folder, name the common
+  folder, and both move inside it without flattening episodes.
 * The library remembers playback on the server (`/library/progress`), so a
   **Continue** action and a progress bar appear on the tile even after a
   cache clear or on another device. Finished episodes advance to the next
@@ -976,9 +976,6 @@ The main menu contains **Медиатека / Library**:
 
 * Movies and Series sections as a poster grid with TMDB posters and localized
   titles; file counts and sizes stay under each tile;
-* the **Папки / Folders** tile in a section opens a folder/name view of the
-  real library, and its **Плитки · карточки / Poster cards** row returns to
-  the poster grid; the mode is remembered between launches;
 * the header shows disk total/used/free, a usage bar, and the summed size of
   Movies, Series and the whole library;
 * `Enter` on a folder opens it; `Enter` on a video plays it;
@@ -991,6 +988,8 @@ The main menu contains **Медиатека / Library**:
 * rename to Jellyfin/Radarr/Sonarr-style templates with preview;
 * “organize episodes into season folders” moves every episode into
   `Season 01`, `Season 02`, … inside the series folder;
+* “merge into one folder” puts two sibling folders (for example two
+  separately downloaded seasons) inside one new common folder;
 * re-identify by TMDB/IMDB ID, link, catalogue search or manual form;
 * attach subtitles;
 * download a whole season;
@@ -999,8 +998,6 @@ The main menu contains **Медиатека / Library**:
 
 ### Folder browsing
 
-* The folder view starts from the real section root; the breadcrumb row
-  (**🏠 Медиатека**) returns to the Movies/Series chooser.
 * `Enter` on a folder navigates into it.
 * The first rows are **Folder actions** and **Up**.
 * `Back` goes to the parent folder; at the root it leaves the screen.
