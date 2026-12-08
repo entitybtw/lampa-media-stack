@@ -83,7 +83,9 @@ to their respective rights holders and are shown for illustration only.*
 * Replaces Lampa’s torrent parser with one that understands Russian titles,
   original titles, transliteration, seasons and episode packs.
 * On the first automatic playback it asks which voice-over and quality you
-  want, remembers them, and applies them to every later launch. Both can be
+  want, remembers them, and applies them to every later launch. The quality
+  list covers 4K/2160p (including 8K releases), 1440p, 1080p, 720p, best
+  available and **any** (do not narrow the choice by resolution). Both can be
   changed later in **Автозапуск / Autoplay** in the main menu or from a
   library item’s action menu.
 * A configurable priority list controls the search variants: exact query,
@@ -122,6 +124,10 @@ to their respective rights holders and are shown for illustration only.*
 
 * **Медиатека / Library** screen with separate Movies and Series sections,
   shown as a poster grid with TMDB artwork and localized titles.
+* A **Папки / Folders** tile in each section switches to a folder/name view
+  that lists the real folders and files, opens nested folders with `Enter`,
+  and offers the same actions and drag/drop moves. The **Плитки · карточки /
+  Poster cards** row switches back; the chosen view is remembered.
 * Selecting a movie opens the full Lampa card with online description,
   poster, reviews and comments (TMDB/CUB). A downloaded file adds a
   **«Локальный» / Local** entry to the Watch source list; if the online
@@ -208,13 +214,14 @@ to their respective rights holders and are shown for illustration only.*
     produces short windows on demand, so a seek starts a job at the target
     instead of waiting for a linear encoder.
 * The quality menu shows the real source resolution (a 704×400 AVI is
-  `400p`, not `720p`). For a large source it also offers an explicit
-  full-resolution entry (for example `2160p · полный`), which transcodes at
-  the file's real width instead of silently capping it at 1080p. Lower
-  entries (1080p, 720p, 480p) are available for weak hardware. Switching
-  quality keeps the current position and the selected subtitle.
-  Low-resolution sources use a slower x264 preset and a lower CRF so the
-  re-encode does not look softer than the file.
+  `400p`, not `720p`). A full-resolution entry is always offered whenever the
+  source exceeds the default encode width (for example `2160p · полный`), so
+  a 4K film or episode is not silently capped at 1080p; 4K/8K sources are
+  also matched by the 4K and best autoplay preferences. A 1440p-class step
+  and lower entries (1440p, 1080p, 720p, 480p) are available for weaker
+  hardware. Switching quality keeps the current position and the selected
+  subtitle. Low-resolution sources use a slower x264 preset and a lower CRF
+  so the re-encode does not look softer than the file.
 * Audio tracks are exposed as Lampa voiceovers; switching recreates the video
   at the same position instead of restarting from zero.
 * Sidecar subtitles (SRT/VTT/ASS/SSA) and embedded text tracks (SRT/ASS/
@@ -969,6 +976,9 @@ The main menu contains **Медиатека / Library**:
 
 * Movies and Series sections as a poster grid with TMDB posters and localized
   titles; file counts and sizes stay under each tile;
+* the **Папки / Folders** tile in a section opens a folder/name view of the
+  real library, and its **Плитки · карточки / Poster cards** row returns to
+  the poster grid; the mode is remembered between launches;
 * the header shows disk total/used/free, a usage bar, and the summed size of
   Movies, Series and the whole library;
 * `Enter` on a folder opens it; `Enter` on a video plays it;
@@ -989,6 +999,8 @@ The main menu contains **Медиатека / Library**:
 
 ### Folder browsing
 
+* The folder view starts from the real section root; the breadcrumb row
+  (**🏠 Медиатека**) returns to the Movies/Series chooser.
 * `Enter` on a folder navigates into it.
 * The first rows are **Folder actions** and **Up**.
 * `Back` goes to the parent folder; at the root it leaves the screen.

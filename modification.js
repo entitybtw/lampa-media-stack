@@ -2348,7 +2348,24 @@
     return mode;
   }
 
+  var promptGuardUntil = 0;
+  var promptGuardKey = '';
+
+  function claimsPrompt(title) {
+    // Lampa fires both a synthesized hover:enter and a native click for a
+    // selector.  Two handlers can therefore ask for the same input dialog
+    // within one frame; opening it twice leaves a second dialog behind.
+    // Different dialogs (title → year) are still allowed back to back.
+    var now = Date.now();
+    var key = String(title || '');
+    if (now < promptGuardUntil && promptGuardKey === key) return false;
+    promptGuardUntil = now + 500;
+    promptGuardKey = key;
+    return true;
+  }
+
   function promptText(title, value, callback) {
+    if (!claimsPrompt(title)) return;
     var before = controllerName();
     if (window.Lampa && Lampa.Input && Lampa.Input.edit) {
       Lampa.Input.edit(
@@ -2373,6 +2390,7 @@
   // Same dialog, but an empty answer is meaningful (year/TMDB/IMDB are
   // optional during manual re-identification).
   function promptOptionalText(title, value, callback) {
+    if (!claimsPrompt(title)) return;
     var before = controllerName();
     if (window.Lampa && Lampa.Input && Lampa.Input.edit) {
       Lampa.Input.edit(
@@ -2409,10 +2427,12 @@
   ];
 
   var QUALITY_PREFS = [
+    { value: '2160p', title: '4K / 2160p', subtitle: 'Максимальное качество, включая 8K' },
+    { value: '1440p', title: '1440p', subtitle: 'Выше Full HD, ниже 4K' },
     { value: '1080p', title: '1080p', subtitle: 'Баланс качества и скорости' },
-    { value: '2160p', title: '4K / 2160p', subtitle: 'Максимальное качество' },
     { value: '720p', title: '720p', subtitle: 'Меньше размер, быстрее старт' },
-    { value: 'best', title: 'Наилучшее доступное', subtitle: '4K, затем 1080p, затем 720p' }
+    { value: 'best', title: 'Наилучшее доступное', subtitle: '8K/4K, затем 1440p, 1080p, 720p' },
+    { value: 'any', title: 'Любое', subtitle: 'Не сужать выбор по качеству' }
   ];
 
   var QUERY_VARIANT_DEFS = [
@@ -3016,10 +3036,6 @@
       button.on('hover:enter', function () {
         ensureAuth(function () { load(); });
       });
-      button.on('click', function (event) {
-        event.preventDefault();
-        ensureAuth(function () { load(); });
-      });
       box.append(button);
       list.append(box);
       last = button[0];
@@ -3075,10 +3091,6 @@
       });
       item.on('hover:enter', function () {
         selectedHash = job.hash || '';
-        openJobActions(job);
-      });
-      item.on('click', function (event) {
-        event.preventDefault();
         openJobActions(job);
       });
       return item;
@@ -4502,49 +4514,66 @@
     var sourceWidth = Number(source.sourceWidth) || 0;
     var sourceHeight = Number(source.sourceHeight) || 0;
     var maxWidth = Number(source.maxWidth) || (sourceWidth ? Math.min(LOCAL_MAX_WIDTH, sourceWidth) : 0);
+    if (!maxWidth && sourceWidth) maxWidth = Math.min(LOCAL_MAX_WIDTH, sourceWidth);
     maxWidth -= maxWidth % 2;
     // The plan describes the file, not the quality that is playing right now:
     // switching to 360p must not hide the original 400p entry.
     var originalDirect = source.originalDirect !== undefined
       ? Boolean(source.originalDirect)
       : Boolean(source.direct);
+    var labels = {};
     function push(option) {
-      for (var i = 0; i < plan.length; i++) {
-        if (plan[i].label === option.label) return;
-      }
+      if (!option || !option.label || labels[option.label]) return;
+      labels[option.label] = true;
       plan.push(option);
     }
     if (originalDirect) {
       var directLabel = localHeightLabel(sourceWidth, sourceWidth, sourceHeight) || 'Оригинал';
-      push({ label: directLabel, direct: true });
+      push({ label: directLabel, direct: true, width: sourceWidth });
     }
-    // A 4K/1440p source used to be silently capped at the transcode width.
-    // Offer the real resolution as an explicit entry: direct-compatible
+    // A 4K/8K source used to be silently capped at the transcode width.  The
+    // original resolution is always an explicit entry; direct-compatible
     // files already play the original above, this one covers HEVC/HDR files
     // that have to be re-encoded.  It is slower, so it is labelled.
-    if (!originalDirect && sourceWidth && maxWidth && sourceWidth > maxWidth + 320) {
+    if (!originalDirect && sourceWidth) {
       var fullLabel = localHeightLabel(sourceWidth, sourceWidth, sourceHeight);
       if (fullLabel) {
+        var fullSlow = Boolean(maxWidth) && sourceWidth > maxWidth;
         push({
-          label: fullLabel + ' · полный',
+          label: fullSlow ? fullLabel + ' · полный' : fullLabel,
           width: sourceWidth,
           direct: false,
-          slow: true
+          slow: fullSlow
         });
       }
     }
-    if (maxWidth) {
-      var baseLabel = localHeightLabel(maxWidth, sourceWidth, sourceHeight) || (maxWidth + 'p');
-      push({ label: baseLabel, width: maxWidth, direct: false });
-    }
-    [1280, 960, 640, 480].forEach(function (width) {
+    // Offer the default encode plus a 1440p-class step and cheaper sizes.
+    var widths = [2560, maxWidth, 1920, 1280, 960, 640, 480];
+    var seenWidth = {};
+    for (var w = 0; w < widths.length; w++) {
+      var width = Number(widths[w]) || 0;
+      if (!width) continue;
       if (sourceWidth) width = Math.min(width, sourceWidth);
-      if (width < 240 || width >= maxWidth) return;
-      var label = localHeightLabel(width, sourceWidth, sourceHeight);
-      if (!label) return;
-      push({ label: label, width: width, direct: false });
+      width -= width % 2;
+      if (width < 240) continue;
+      // The full source width is already an entry above; never duplicate it.
+      if (sourceWidth && width >= sourceWidth) continue;
+      if (seenWidth[width]) continue;
+      seenWidth[width] = true;
+      var label = localHeightLabel(width, sourceWidth, sourceHeight) || (width + 'p');
+      push({
+        label: label,
+        width: width,
+        direct: false,
+        slow: width >= 2560 || (maxWidth && width > maxWidth)
+      });
+    }
+    plan.sort(function (a, b) {
+      if (a.direct && !b.direct) return -1;
+      if (!a.direct && b.direct) return 1;
+      return (Number(b.width) || 0) - (Number(a.width) || 0);
     });
-    return plan.slice(0, 5);
+    return plan.slice(0, 7);
   }
 
   function buildLocalQuality(source) {
@@ -6141,6 +6170,20 @@
     );
   }
 
+  var LIBRARY_VIEW_KEY = 'media_library_view_v1';
+
+  function loadLibraryViewMode() {
+    try {
+      return localStorage.getItem(LIBRARY_VIEW_KEY) === 'folders' ? 'folders' : 'cards';
+    } catch (e) {
+      return 'cards';
+    }
+  }
+
+  function saveLibraryViewMode(mode) {
+    try { localStorage.setItem(LIBRARY_VIEW_KEY, mode === 'folders' ? 'folders' : 'cards'); } catch (e) {}
+  }
+
   function LibraryComponent(object) {
     var scroll = new Lampa.Scroll({ mask: true, over: true, step: 220 });
     var html = $('<div class="media-downloads media-library"></div>');
@@ -6158,6 +6201,13 @@
     var timer = null;
     var loading = false;
     var lastSignature = '';
+    var viewMode = loadLibraryViewMode();
+    var treeKind = '';
+    var treePath = '';
+    var treeData = null;
+    var treeLoading = false;
+    var treeRequest = 0;
+    var treeFocusRel = '';
 
     head.append(title).append(hint);
     top.append(head).append(diskBlock);
@@ -6225,6 +6275,10 @@
     }
 
     function moveFocus(delta) {
+      if (viewMode === 'folders') {
+        moveTreeFocus(delta);
+        return;
+      }
       var items = list.find('.media-poster');
       if (!items.length) return;
       var current = last ? items.index(last) : -1;
@@ -6239,11 +6293,29 @@
     }
 
     function moveColumn(delta) {
+      if (viewMode === 'folders') {
+        moveTreeFocus(delta);
+        return;
+      }
       var items = list.find('.media-poster');
       if (!items.length) return;
       var current = last ? items.index(last) : -1;
       if (current < 0) current = 0;
       var next = current + delta * libraryColumns();
+      if (next < 0) {
+        try { Lampa.Controller.toggle('head'); } catch (e) {}
+        return;
+      }
+      if (next >= items.length) return;
+      focusTarget(items.get(next));
+    }
+
+    function moveTreeFocus(delta) {
+      var items = list.find('.media-dl-item');
+      if (!items.length) return;
+      var current = last ? items.index(last) : -1;
+      if (current < 0) current = 0;
+      var next = current + delta;
       if (next < 0) {
         try { Lampa.Controller.toggle('head'); } catch (e) {}
         return;
@@ -6261,10 +6333,6 @@
       box.append($('<div class="media-dl-empty__text"></div>').text('Введите PIN, чтобы управлять медиатекой.'));
       var button = $('<div class="button selector media-dl-auth">Ввести PIN</div>');
       button.on('hover:enter', function () { ensureAuth(function () { load(); }); });
-      button.on('click', function (event) {
-        event.preventDefault();
-        ensureAuth(function () { load(); });
-      });
       box.append(button);
       list.append(box);
       last = button[0];
@@ -6284,11 +6352,346 @@
         try { scroll.update($(this)); } catch (e) {}
       });
       tile.on('hover:enter', function () { createFolder(kind); });
-      tile.on('click', function (event) {
-        event.preventDefault();
-        createFolder(kind);
-      });
       return tile;
+    }
+
+    function buildViewTile(kind) {
+      var tile = $('<div class="media-poster media-lib-add media-lib-view selector"></div>');
+      var art = $('<div class="media-poster__art"></div>');
+      art.append($('<div class="media-poster__plus"></div>').text('☰'));
+      tile.append(art);
+      tile.append($('<div class="media-poster__title"></div>').text('Папки'));
+      tile.append($('<div class="media-poster__sub"></div>').text('Имена файлов и папок'));
+      tile.on('hover:focus', function () {
+        last = this;
+        try { scroll.update($(this)); } catch (e) {}
+      });
+      tile.on('hover:enter', function () { enterFolderView(kind); });
+      return tile;
+    }
+
+    function treeCurrentFolder() {
+      var name = treePath;
+      if (treeData && treeData.breadcrumbs && treeData.breadcrumbs.length) {
+        name = treeData.breadcrumbs[treeData.breadcrumbs.length - 1].name;
+      }
+      var parts = libraryNameParts(name);
+      return {
+        name: name,
+        rel: treePath,
+        is_dir: true,
+        kind: 'folder',
+        collection: Boolean(treeData && treeData.collection),
+        title: parts.title,
+        year: parts.year,
+        tmdbid: parts.tmdbid,
+        imdbid: parts.imdbid,
+        season: librarySeasonNumber(treeKind, { rel: treePath, name: name }),
+        play_rel: ''
+      };
+    }
+
+    function buildTreeActionRow(label, subtitle, handler) {
+      var row = $('<div class="media-dl-item media-lib-tree-row selector"></div>');
+      var topRow = $('<div class="media-dl-item__top"></div>');
+      topRow.append($('<div class="media-dl-item__title"></div>').text(label));
+      row.append(topRow);
+      if (subtitle) {
+        row.append(
+          $('<div class="media-dl-item__meta"></div>').append($('<span></span>').text(subtitle))
+        );
+      }
+      row.on('hover:focus', function () {
+        last = this;
+        try { scroll.update($(this)); } catch (e) {}
+      });
+      row.on('hover:enter', handler);
+      return row;
+    }
+
+    function buildTreeItemRow(item) {
+      var key = item.rel;
+      var row = $('<div class="media-dl-item media-lib-tree-item selector"></div>').attr('data-key', key);
+      var badge = item.is_dir
+        ? (item.collection ? 'Папка' : (treeKind === 'series' ? 'Сериал' : 'Фильм'))
+        : 'Видео';
+      var topRow = $('<div class="media-dl-item__top"></div>');
+      topRow.append($('<div class="media-dl-item__title"></div>').text(item.name));
+      topRow.append(
+        $('<div class="media-dl-item__badge"></div>')
+          .addClass(item.is_dir ? 'done' : 'active')
+          .text(badge)
+      );
+      row.append(topRow);
+
+      var meta = $('<div class="media-dl-item__meta"></div>');
+      var parts = [];
+      if (item.is_dir && item.videos) {
+        parts.push(item.videos + ' ' + plural(item.videos, 'видео', 'видео', 'видео'));
+      }
+      if (item.size) parts.push(mediaBytes(item.size));
+      if (item.season) parts.push('S' + pad(item.season));
+      if (item.episode) parts.push('E' + pad(item.episode));
+      if (item.subtitles && item.subtitles.length) {
+        parts.push(item.subtitles.length + ' ' + plural(item.subtitles.length, 'субтитр', 'субтитра', 'субтитров'));
+      }
+      if (item.title && item.title !== item.name && item.year) {
+        parts.push(item.title + ' (' + item.year + ')');
+      }
+      for (var i = 0; i < parts.length; i++) meta.append($('<span></span>').text(parts[i]));
+      row.append(meta);
+
+      row.on('hover:focus', function () {
+        last = this;
+        treeFocusRel = key;
+        try { scroll.update($(this)); } catch (e) {}
+      });
+      row.on('hover:enter', function () {
+        if (item.is_dir) treeNavigate(item.rel);
+        else openLibraryFull(treeKind, item);
+      });
+      row.on('hover:long', function () {
+        openLibraryActions(treeKind, item);
+      });
+      row.on('contextmenu', function (event) {
+        event.preventDefault();
+        openLibraryActions(treeKind, item);
+      });
+      installLibraryDrag(row, treeKind, item);
+      if (item.is_dir) installLibraryDropTarget(row, treeKind, item.rel);
+      return row;
+    }
+
+    function focusTreeTarget() {
+      var target = null;
+      if (treeFocusItems) {
+        target = list.find('.media-lib-tree-item')[0] || null;
+        if (target) treeFocusItems = false;
+      }
+      if (!target && treeFocusRel) {
+        target = list.find('.media-dl-item[data-key="' + treeFocusRel + '"]')[0] || null;
+      }
+      if (!target) target = list.find('.media-dl-item')[0] || null;
+      if (target) {
+        last = target;
+        if (isActiveScreen() && controllerName() === 'content') focusTarget(target);
+      }
+    }
+
+    function renderTreeRoot() {
+      list.empty();
+      list.append(buildTreeActionRow('▦ Плитки · карточки', 'Показать постерами', switchToCards));
+      var kinds = ['movies', 'series'];
+      for (var k = 0; k < kinds.length; k++) {
+        (function (kind) {
+          var items = sections[kind] || [];
+          var size = Number(usage && usage[kind]) || 0;
+          var subtitle =
+            String(items.length) + ' ' + plural(items.length, 'элемент', 'элемента', 'элементов');
+          if (size > 0) subtitle += ' · ' + mediaBytes(size);
+          list.append(
+            buildTreeActionRow(
+              kind === 'movies' ? '🎬 Фильмы' : '📺 Сериалы',
+              subtitle,
+              function () { enterFolderView(kind); }
+            )
+          );
+        })(kinds[k]);
+      }
+      focusTreeTarget();
+      setHint('Папки · выберите раздел');
+    }
+
+    function renderTree() {
+      if (viewMode !== 'folders') {
+        renderList();
+        return;
+      }
+      if (!treeKind) {
+        renderTreeRoot();
+        return;
+      }
+      list.empty();
+      list.append(buildTreeActionRow('▦ Плитки · карточки', 'Вернуться к постерам', switchToCards));
+      list.append(
+        buildTreeActionRow(
+          '🏠 Медиатека',
+          treeKind === 'series' ? 'Сериалы' : 'Фильмы',
+          treeRoot
+        )
+      );
+      if (treePath) {
+        var parent = treeData && treeData.parent !== null && treeData.parent !== undefined
+          ? treeData.parent
+          : '';
+        list.append(
+          buildTreeActionRow(
+            '↑ Наверх',
+            parent || (treeKind === 'series' ? 'Сериалы' : 'Фильмы'),
+            function () { treeNavigate(parent); }
+          )
+        );
+        var folder = treeCurrentFolder();
+        list.append(
+          buildTreeActionRow(
+            '⚙ Действия с папкой',
+            folder.name,
+            function () { openLibraryActions(treeKind, folder); }
+          )
+        );
+      }
+      list.append(
+        buildTreeActionRow(
+          '＋ Новая папка здесь',
+          treePath || (treeKind === 'series' ? 'Сериалы' : 'Фильмы'),
+          function () {
+            createLibraryFolder(treeKind, treePath, function () { loadTree(); });
+          }
+        )
+      );
+      if (treeKind === 'series' && treePath && !librarySeasonNumber(treeKind, { rel: treePath })) {
+        list.append(
+          buildTreeActionRow(
+            '📁 Разложить серии по папкам сезонов',
+            'Season 01, Season 02, …',
+            function () {
+              var token = getToken();
+              if (!token) {
+                ensureAuth(function () { loadTree(); });
+                return;
+              }
+              api(
+                '/library/organize_seasons',
+                { type: 'series', name: treePath },
+                token,
+                function (err, result) {
+                  if (err) {
+                    toast('Не удалось разложить: ' + (err.message || 'ошибка'), 6000);
+                    return;
+                  }
+                  var moved = Number(result && result.result && result.result.moved) || 0;
+                  toast(moved ? ('Перенесено серий: ' + moved) : 'Все серии уже в папках сезонов', 4000);
+                  refreshAfterLibraryChange({ action: 'organize', kind: treeKind, rel: treePath });
+                }
+              );
+            }
+          )
+        );
+      }
+
+      if (treeLoading && !treeData) {
+        list.append($('<div class="media-lib-empty"></div>').text('загрузка…'));
+      } else {
+        var items = (treeData && treeData.items) || [];
+        var visible = [];
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].kind === 'subtitle') continue;
+          visible.push(items[i]);
+        }
+        for (var j = 0; j < visible.length; j++) list.append(buildTreeItemRow(visible[j]));
+        if (!visible.length) {
+          list.append(
+            $('<div class="media-lib-empty"></div>').text(
+              treePath ? 'В этой папке пусто' : 'Раздел пуст'
+            )
+          );
+        }
+      }
+      focusTreeTarget();
+      setHint(
+        (treePath || (treeKind === 'series' ? 'Сериалы' : 'Фильмы')) +
+          ' · Enter — открыть, долгое нажатие — действия'
+      );
+    }
+
+    function treeNavigate(rel) {
+      treePath = String(rel || '').replace(/^\/+|\/+$/g, '');
+      treeFocusRel = '';
+      treeFocusItems = true;
+      treeData = null;
+      last = null;
+      renderTree();
+      loadTree();
+    }
+
+    function treeRoot() {
+      viewMode = 'folders';
+      saveLibraryViewMode('folders');
+      treeKind = '';
+      treePath = '';
+      treeData = null;
+      treeFocusRel = '';
+      treeFocusItems = true;
+      last = null;
+      renderTree();
+      load();
+    }
+
+    function enterFolderView(kind) {
+      viewMode = 'folders';
+      saveLibraryViewMode('folders');
+      treeKind = kind === 'series' ? 'series' : 'movies';
+      treePath = '';
+      treeData = null;
+      treeFocusRel = '';
+      treeFocusItems = true;
+      last = null;
+      treeRequest++;
+      renderTree();
+      loadTree();
+    }
+
+    function switchToCards() {
+      viewMode = 'cards';
+      saveLibraryViewMode('cards');
+      treeKind = '';
+      treePath = '';
+      treeData = null;
+      treeFocusRel = '';
+      treeFocusItems = false;
+      treeRequest++;
+      last = null;
+      selectedKey = '';
+      renderList();
+    }
+
+    function loadTree() {
+      if (!treeKind) {
+        treeData = null;
+        renderTree();
+        return;
+      }
+      var token = getToken();
+      if (!token) {
+        renderAuthNeeded();
+        return;
+      }
+      var requestId = ++treeRequest;
+      treeLoading = true;
+      setHint('загрузка…');
+      if (!treeData) renderTree();
+      getApi(
+        '/library/browse?type=' + encodeURIComponent(treeKind) +
+          '&path=' + encodeURIComponent(treePath),
+        token,
+        function (err, result) {
+          if (requestId !== treeRequest) return;
+          treeLoading = false;
+          if (err) {
+            if (err.status === 401) {
+              clearToken();
+              renderAuthNeeded();
+              return;
+            }
+            setHint('не удалось открыть: ' + (err.message || 'сеть'));
+            treeData = treeData || { items: [], breadcrumbs: [], parent: null };
+            renderTree();
+            return;
+          }
+          treeData = result || { items: [], breadcrumbs: [], parent: null };
+          renderTree();
+        }
+      );
     }
 
     function buildLibraryItem(kind, item) {
@@ -6348,10 +6751,6 @@
       tile.on('hover:long', function () {
         openLibraryActions(kind, item);
       });
-      tile.on('click', function (event) {
-        event.preventDefault();
-        openLibraryFull(kind, item);
-      });
       tile.on('contextmenu', function (event) {
         event.preventDefault();
         openLibraryActions(kind, item);
@@ -6389,6 +6788,7 @@
 
         var grid = $('<div class="media-lib-grid"></div>');
         grid.append(buildAddFolder(kind));
+        grid.append(buildViewTile(kind));
         if (!items.length) {
           grid.append($('<div class="media-lib-empty"></div>').text('Пока пусто'));
         } else {
@@ -6437,6 +6837,12 @@
         disk = (data && data.disk) || null;
         usage = (data && data.usage) || {};
         renderDisk();
+        if (viewMode === 'folders') {
+          lastSignature = JSON.stringify(sections);
+          if (!treeKind) renderTreeRoot();
+          else loadTree();
+          return;
+        }
         var signature = JSON.stringify(sections);
         if (signature === lastSignature && list.children().length) {
           var count = (sections.movies || []).length + (sections.series || []).length;
@@ -6448,6 +6854,14 @@
       });
     }
 
+    function refresh() {
+      if (viewMode === 'folders' && treeKind) {
+        loadTree();
+        return;
+      }
+      load();
+    }
+
     function stopTimer() {
       if (timer) {
         clearInterval(timer);
@@ -6457,8 +6871,8 @@
 
     function startTimer() {
       stopTimer();
-      load();
-      timer = setInterval(load, 15000);
+      refresh();
+      timer = setInterval(refresh, 15000);
     }
 
     this.create = function () {
@@ -6487,31 +6901,60 @@
           try { Lampa.Controller.collectionFocus(last || false, scroll.render()); } catch (e) {}
         },
         left: function () {
+          if (viewMode === 'folders') {
+            Lampa.Controller.toggle('menu');
+            return;
+          }
           var items = list.find('.media-poster');
           var index = last ? items.index(last) : -1;
           if (index < 0 || index % libraryColumns() === 0) Lampa.Controller.toggle('menu');
           else moveFocus(-1);
         },
         right: function () {
+          if (viewMode === 'folders') {
+            moveTreeFocus(1);
+            return;
+          }
           moveFocus(1);
         },
         up: function () {
+          if (viewMode === 'folders') {
+            var rows = list.find('.media-dl-item');
+            var rowIndex = last ? rows.index(last) : -1;
+            if (rowIndex <= 0) Lampa.Controller.toggle('head');
+            else moveTreeFocus(-1);
+            return;
+          }
           var items = list.find('.media-poster');
           var index = last ? items.index(last) : -1;
           if (index < 0 || index - libraryColumns() < 0) Lampa.Controller.toggle('head');
           else moveColumn(-1);
         },
         down: function () {
+          if (viewMode === 'folders') {
+            moveTreeFocus(1);
+            return;
+          }
           moveColumn(1);
         },
         back: function () {
+          if (viewMode === 'folders') {
+            if (treePath) {
+              treeNavigate(treeData && treeData.parent ? treeData.parent : '');
+              return;
+            }
+            if (treeKind) {
+              treeRoot();
+              return;
+            }
+          }
           Lampa.Activity.backward();
         }
       });
       Lampa.Controller.toggle('content');
       try { scroll.minus(top[0]); } catch (e) {}
       try { Lampa.Layer.update(); } catch (e) {}
-      libraryReload = load;
+      libraryReload = refresh;
       startTimer();
     };
 
@@ -6525,7 +6968,7 @@
 
     this.destroy = function () {
       stopTimer();
-      if (libraryReload === load) libraryReload = null;
+      if (libraryReload === refresh) libraryReload = null;
       try { scroll.destroy(); } catch (e) {}
       html.remove();
     };
@@ -8009,13 +8452,6 @@
       button.on('hover:enter', function (context) {
         playMatch(match, context && typeof context === 'object' ? context : {});
       });
-      button.on('click', function (event) {
-        if (event) {
-          event.preventDefault();
-          event.stopPropagation();
-        }
-        playMatch(match, {});
-      });
       var container = body.find('.buttons--container');
       if (container.length) container.append(button);
       else body.find('.full-start-new__buttons').append(button);
@@ -8075,13 +8511,6 @@
       );
       button.on('hover:enter', function (context) {
         playLocalCard(card, context && typeof context === 'object' ? context : {});
-      });
-      button.on('click', function (event) {
-        if (event) {
-          event.preventDefault();
-          event.stopPropagation();
-        }
-        playLocalCard(card, {});
       });
       if (!localOnly) {
         var list = body.find('.buttons--container');
@@ -8279,10 +8708,6 @@
         try { scroll.update($(this)); } catch (e) {}
       });
       row.on('hover:enter', handler);
-      row.on('click', function (event) {
-        event.preventDefault();
-        handler();
-      });
       return row;
     }
 
@@ -8326,11 +8751,6 @@
       });
       row.on('hover:long', function () {
         openLibraryActions(kind, item);
-      });
-      row.on('click', function (event) {
-        event.preventDefault();
-        if (item.is_dir) navigate(item.rel);
-        else openLibraryFull(kind, item);
       });
       row.on('contextmenu', function (event) {
         event.preventDefault();
@@ -8437,10 +8857,6 @@
         box.append($('<div class="media-dl-empty__text"></div>').text('Введите PIN, чтобы открыть медиатеку.'));
         var button = $('<div class="button selector media-dl-auth">Ввести PIN</div>');
         button.on('hover:enter', function () { ensureAuth(function () { load(); }); });
-        button.on('click', function (event) {
-          event.preventDefault();
-          ensureAuth(function () { load(); });
-        });
         box.append(button);
         list.append(box);
         last = button[0];
@@ -8695,11 +9111,6 @@
     );
     button.on('hover:enter', function (event) {
       if (event) event.stopPropagation();
-      requestDownload();
-    });
-    button.on('click', function (event) {
-      event.preventDefault();
-      event.stopPropagation();
       requestDownload();
     });
     return button;
@@ -8974,9 +9385,16 @@
 
     function qualityMatches(text) {
       var value = normalizeText(text);
-      if (prefs.quality === '2160p') return /2160p|\b4k\b|uhd/.test(value);
+      var has4320 = /4320p|\b8k\b/.test(value);
+      var has2160 = /2160p|\b4k\b|uhd/.test(value) || has4320;
+      var has1440 = /1440p|\b2k\b|qhd/.test(value);
+      if (prefs.quality === 'any') return true;
+      if (prefs.quality === '2160p') return has2160;
+      if (prefs.quality === '1440p') return has1440 || has2160;
       if (prefs.quality === '720p') return /720p/.test(value);
-      if (prefs.quality === 'best') return /2160p|\b4k\b|1080p|720p/.test(value);
+      if (prefs.quality === 'best') {
+        return has2160 || has1440 || /1080p|720p/.test(value);
+      }
       return /1080p/.test(value);
     }
 
@@ -9285,30 +9703,46 @@
   // ------------------------------------------------------------------
 
   function qualityPreferenceScore(title, pref) {
-    var has2160 = /2160p|\b4k\b|uhd/.test(title);
+    var has4320 = /4320p|\b8k\b/.test(title);
+    var has2160 = /2160p|\b4k\b|uhd/.test(title) || has4320;
+    var has1440 = /1440p|\b2k\b|qhd/.test(title);
     var has1080 = /1080p/.test(title);
     var has720 = /720p/.test(title);
 
+    if (pref === 'any') return 0;
     if (pref === '2160p') {
+      if (has4320) return 70;
       if (has2160) return 65;
+      if (has1440) return 8;
       if (has1080) return 18;
       if (has720) return -10;
       return -22;
     }
+    if (pref === '1440p') {
+      if (has1440) return 62;
+      if (has2160) return 30;
+      if (has1080) return 12;
+      if (has720) return -12;
+      return -20;
+    }
     if (pref === '720p') {
       if (has720) return 55;
       if (has1080) return 10;
+      if (has1440) return -4;
       if (has2160) return -8;
       return -18;
     }
     if (pref === 'best') {
+      if (has4320) return 60;
       if (has2160) return 55;
+      if (has1440) return 48;
       if (has1080) return 40;
       if (has720) return 18;
       return -12;
     }
     // 1080p
     if (has1080) return 55;
+    if (has1440) return 25;
     if (has2160) return 15;
     if (has720) return 6;
     return -20;
@@ -10366,13 +10800,6 @@
       overlay.find('.media-pip-overlay__poster').css('display', 'none');
     }
     overlay.on('hover:enter', function () { restorePipPlayer(); });
-    overlay.on('click', function (event) {
-      if (event) {
-        event.preventDefault();
-        event.stopPropagation();
-      }
-      restorePipPlayer();
-    });
     pipOverlayHide();
     pipState.overlay = overlay;
     $('body').append(overlay);
