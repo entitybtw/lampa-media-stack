@@ -6314,8 +6314,7 @@
       var items = list.find('.media-dl-item');
       if (!items.length) return;
       var current = last ? items.index(last) : -1;
-      if (current < 0) current = 0;
-      var next = current + delta;
+      var next = current < 0 ? 0 : current + delta;
       if (next < 0) {
         try { Lampa.Controller.toggle('head'); } catch (e) {}
         return;
