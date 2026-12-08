@@ -2296,6 +2296,8 @@ def library_organize_seasons(kind, name):
         raise ValueError("это не сериал")
     if not src.is_dir():
         raise ValueError("выберите папку сериала")
+    if SEASON_DIR_RE.match(src.name):
+        raise ValueError("выберите папку сериала, а не сезон")
     root, _canonical = library_root("series")
     videos = [video for video in _video_files(src) if not _is_junk_video(video)]
     moved = 0

@@ -3238,10 +3238,12 @@
   function libraryWatchLabel(entry) {
     if (!entry) return '';
     var percent = Math.round(Number(entry.percent) || 0);
-    if (Number(entry.percent) >= 90) return 'просмотрено';
-    if (entry.season && entry.episode) {
-      return 'S' + pad(Number(entry.season)) + 'E' + pad(Number(entry.episode)) +
-        (percent > 0 ? ' · ' + percent + '%' : '');
+    var episode = entry.season && entry.episode
+      ? 'S' + pad(Number(entry.season)) + 'E' + pad(Number(entry.episode))
+      : '';
+    if (percent >= 90) return episode ? episode + ' · просмотрено' : 'просмотрено';
+    if (episode) {
+      return episode + (percent > 0 ? ' · ' + percent + '%' : '');
     }
     return percent > 0 ? percent + '%' : '';
   }
@@ -5901,7 +5903,7 @@
         action: 'choose_season'
       });
     }
-    if (kind === 'series' && item.is_dir) {
+    if (kind === 'series' && item.is_dir && !season) {
       actions.push({
         title: 'Создать папку сезона…',
         subtitle: 'Season 01, Season 02 и т.д.',
@@ -8345,7 +8347,7 @@
           createLibraryFolder(kind, path, function () { load(); });
         }
       ));
-      if (kind === 'series' && path) {
+      if (kind === 'series' && path && !librarySeasonNumber(kind, { rel: path })) {
         list.append(buildActionRow(
           '📁 Разложить серии по папкам сезонов',
           'Season 01, Season 02, …',
