@@ -1605,7 +1605,26 @@ def _is_media_dir(path):
     return False
 
 
-def scan_library(kind):
+FOLDER_MARKER = ".media-folder"
+
+
+def _is_named_folder(path):
+    """A folder created from the library UI stays visible even when empty."""
+    try:
+        return (Path(path) / FOLDER_MARKER).is_file()
+    except OSError:
+        return False
+
+
+def _is_collection_folder(path):
+    """A marked folder is a title-less container; season folders are not."""
+    path = Path(path)
+    if SEASON_DIR_RE.match(path.name):
+        return False
+    return (not _is_media_dir(path)) and _is_named_folder(path)
+
+
+def scan_library(kind, include_nested=False):
     root, canonical = library_root(kind)
     ensure_dir(root)
     items = []
@@ -1649,7 +1668,9 @@ def scan_library(kind):
                 continue
             if not child.is_dir():
                 continue
-            if _is_media_dir(child):
+            media_dir = _is_media_dir(child)
+            named_folder = (not media_dir) and _is_named_folder(child)
+            if media_dir or named_folder:
                 size, videos = _path_stats(child)
                 video_paths = _video_files(child)
                 meta = _media_meta(child, canonical, video_paths[:8])
@@ -1664,6 +1685,7 @@ def scan_library(kind):
                     "is_dir": True,
                     "kind": "folder",
                     "type": canonical,
+                    "collection": bool(named_folder and not SEASON_DIR_RE.match(child.name)),
                     "videos": videos,
                     "size": size,
                     "mtime": mtime,
@@ -1675,6 +1697,8 @@ def scan_library(kind):
                     "play_rel": _rel_to_root(video_paths[0], root) if len(video_paths) == 1 else "",
                     "subtitles": [],
                 })
+                if named_folder and include_nested:
+                    walk(child, rel, depth + 1)
             else:
                 walk(child, rel, depth + 1)
 
@@ -1704,6 +1728,12 @@ _find_cache = {}
 _find_lock = threading.Lock()
 
 
+def _invalidate_find_cache():
+    """Drop cached scan results after a move/rename/delete."""
+    with _find_lock:
+        _find_cache.clear()
+
+
 def _match_norm(text):
     value = str(text or "").lower().replace("ё", "е")
     value = re.sub(r"[^0-9a-zа-я]+", " ", value)
@@ -1724,7 +1754,7 @@ def find_library_match(kind, title, original_title="", year="", tmdbid=""):
     if cached and now - cached[0] < 20:
         items = cached[1]
     else:
-        items = scan_library(canonical)
+        items = scan_library(canonical, include_nested=True)
         with _find_lock:
             _find_cache[canonical] = (now, items)
 
@@ -1739,6 +1769,8 @@ def find_library_match(kind, title, original_title="", year="", tmdbid=""):
     best = None
     best_score = -999
     for item in items:
+        if item.get("collection"):
+            continue
         score = 0
         item_tmdb = str(item.get("tmdbid") or "").strip()
         tmdb_hit = bool(tmdbid and item_tmdb and tmdbid == item_tmdb)
@@ -1993,6 +2025,7 @@ def library_move(kind, name, target_kind, target_folder="", new_name=""):
             )
         except Exception:
             pass
+        _invalidate_find_cache()
         return {"path": str(dst)}
 
     videos = _video_files(src)
@@ -2028,6 +2061,7 @@ def library_move(kind, name, target_kind, target_folder="", new_name=""):
             )
         except Exception:
             pass
+        _invalidate_find_cache()
         return {"path": str(dst_dir)}
 
     dst_dir = ensure_dir(dest_parent / folder / "Season 01")
@@ -2048,6 +2082,7 @@ def library_move(kind, name, target_kind, target_folder="", new_name=""):
         )
     except Exception:
         pass
+    _invalidate_find_cache()
     return {"path": str(dest_parent / folder)}
 
 
@@ -2072,6 +2107,7 @@ def library_rename(kind, name, new_name):
         )
     except Exception:
         pass
+    _invalidate_find_cache()
     return {"path": str(dst)}
 
 
@@ -2085,6 +2121,11 @@ def library_mkdir(kind, name, parent=""):
     if path.exists():
         raise ValueError("«%s» уже существует" % final_name)
     ensure_dir(path)
+    try:
+        (path / FOLDER_MARKER).write_text("", encoding="utf-8")
+    except OSError:
+        pass
+    _invalidate_find_cache()
     return {"path": str(path)}
 
 
@@ -2095,6 +2136,7 @@ def library_delete(kind, name):
         shutil.rmtree(src)
     else:
         src.unlink()
+    _invalidate_find_cache()
     return {"deleted": True}
 
 
@@ -2335,6 +2377,8 @@ def library_organize_seasons(kind, name):
             pass
         moved += 1
     _cleanup_empty(src, root)
+    if moved:
+        _invalidate_find_cache()
     return {"moved": moved, "skipped": skipped, "path": _rel_to_root(src, root)}
 
 
@@ -2762,6 +2806,8 @@ def rename_media(kind, name, template, dry_run=True):
     new_title_dir = src.parent.joinpath(first_parts[0]) if len(first_parts) > 1 else src.parent
     _remap_jobs_after_rename(src, plans, new_title_dir)
 
+    if moved:
+        _invalidate_find_cache()
     payload["moved"] = moved
     payload["new_path"] = str(new_title_dir)
     return payload
@@ -2855,13 +2901,15 @@ def library_browse(kind, rel=""):
             videos = _video_files(child)
             size, video_count = _path_stats(child)
             meta = _media_meta(child, canonical, videos[:8])
+            is_media = _is_media_dir(child)
             items.append({
                 "name": child.name,
                 "rel": child_rel,
                 "parent": rel,
                 "is_dir": True,
                 "kind": "folder",
-                "is_media": _is_media_dir(child),
+                "is_media": is_media,
+                "collection": _is_collection_folder(child),
                 "videos": video_count,
                 "size": size,
                 "mtime": mtime,
@@ -2946,6 +2994,7 @@ def library_browse(kind, rel=""):
         "path": rel,
         "parent": parent,
         "breadcrumbs": breadcrumbs,
+        "collection": bool(parts) and _is_collection_folder(path),
         "items": items,
     }
 
@@ -3120,6 +3169,7 @@ def library_identify(kind, name, target_type, title, year, tmdb_id="", imdb_id="
             warning = str(exc)
 
     _update_jobs_metadata(title_dir, target_canonical, title, year, tmdb_id, imdb_id)
+    _invalidate_find_cache()
     return {
         "type": target_canonical,
         "name": _rel_to_root(title_dir, target_root),

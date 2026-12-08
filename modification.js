@@ -3231,6 +3231,9 @@
   var localFullBound = false;
 
   function libraryWatchEntry(kind, item) {
+    // A user folder is a container; progress of nested titles belongs to
+    // those titles, not to the folder tile.
+    if (item && item.collection) return null;
     var bucket = (libraryWatch && libraryWatch[kind]) || {};
     return (item && bucket[item.rel]) || null;
   }
@@ -5474,7 +5477,9 @@
   }
 
   function resolveMediaIdentifier(parsed, preferredKind, callback) {
-    var preferredMethod = preferredKind === 'series' ? 'tv' : 'movie';
+    var preferredMethod = parsed && parsed.kind
+      ? (parsed.kind === 'series' ? 'tv' : 'movie')
+      : (preferredKind === 'series' ? 'tv' : 'movie');
     var otherMethod = preferredMethod === 'tv' ? 'movie' : 'tv';
 
     function done(json, method, tmdb, imdb) {
@@ -5858,11 +5863,12 @@
     }
     var other = kind === 'series' ? 'movies' : 'series';
     var season = librarySeasonNumber(kind, item);
+    var collection = Boolean(item.collection);
     var playable = Boolean(item.play_rel || item.kind === 'video');
     var watchEntry = libraryWatchEntry(kind, item);
     var actions = [];
 
-    if (watchEntry && Number(watchEntry.percent) > 0) {
+    if (!collection && watchEntry && Number(watchEntry.percent) > 0) {
       actions.push({
         title: kind === 'series'
           ? (Number(watchEntry.percent) >= 90 ? 'Следующая серия' : 'Продолжить')
@@ -5871,11 +5877,16 @@
         action: 'continue'
       });
     }
-    actions.push({
-      title: 'Открыть карточку',
-      subtitle: 'Описание, файлы и запуск',
-      action: 'full'
-    });
+    // A visible folder is a container, not a title: it has no card, poster
+    // metadata, seasons or autoplay preferences.  Only browsing and file
+    // management make sense for it.
+    if (!collection) {
+      actions.push({
+        title: 'Открыть карточку',
+        subtitle: 'Описание, файлы и запуск',
+        action: 'full'
+      });
+    }
     if (item.is_dir) {
       actions.push({
         title: 'Открыть содержимое',
@@ -5883,27 +5894,27 @@
         action: 'browse'
       });
     }
-    if (playable) {
+    if (!collection && playable) {
       actions.push({
         title: 'Смотреть',
         subtitle: 'Прямое воспроизведение с сервера',
         action: 'play'
       });
     }
-    if (kind === 'series' && season > 0) {
+    if (!collection && kind === 'series' && season > 0) {
       actions.push({
         title: 'Скачать весь сезон ' + season,
         subtitle: 'Все серии сезона ' + season,
         action: 'season'
       });
-    } else if (kind === 'series' && item.is_dir) {
+    } else if (!collection && kind === 'series' && item.is_dir) {
       actions.push({
         title: 'Скачать весь сезон…',
         subtitle: 'Выбрать сезон',
         action: 'choose_season'
       });
     }
-    if (kind === 'series' && item.is_dir && !season) {
+    if (!collection && kind === 'series' && item.is_dir && !season) {
       actions.push({
         title: 'Создать папку сезона…',
         subtitle: 'Season 01, Season 02 и т.д.',
@@ -5915,38 +5926,44 @@
         action: 'organize_seasons'
       });
     }
-    actions.push({
-      title: 'Определить заново…',
-      subtitle: 'Это другой фильм или сериал',
-      action: 'identify'
-    });
-    if (item.kind === 'video') {
+    if (!collection) {
+      actions.push({
+        title: 'Определить заново…',
+        subtitle: 'Это другой фильм или сериал',
+        action: 'identify'
+      });
+    }
+    if (!collection && item.kind === 'video') {
       actions.push({
         title: 'Прикрепить субтитры…',
         subtitle: 'Выбрать файл субтитров из папки',
         action: 'subtitle'
       });
     }
-    actions.push({
-      title: kind === 'series' ? 'Переименовать все серии…' : 'Переименовать по шаблону…',
-      subtitle: 'Папка и файлы по формату Jellyfin',
-      action: 'rename_media'
-    });
+    if (!collection) {
+      actions.push({
+        title: kind === 'series' ? 'Переименовать все серии…' : 'Переименовать по шаблону…',
+        subtitle: 'Папка и файлы по формату Jellyfin',
+        action: 'rename_media'
+      });
+    }
     actions.push({ title: 'Переместить в папку…', action: 'move' });
     actions.push({
       title: item.is_dir ? 'Переименовать папку…' : 'Переименовать файл…',
       action: 'rename'
     });
-    actions.push({
-      title: 'Переместить в ' + libraryRootName(other),
-      subtitle: 'Сменить тип медиатеки',
-      action: 'retype'
-    });
-    actions.push({
-      title: 'Настройки автозапуска…',
-      subtitle: 'Озвучка, качество и приоритет поиска',
-      action: 'autoplay'
-    });
+    if (!collection) {
+      actions.push({
+        title: 'Переместить в ' + libraryRootName(other),
+        subtitle: 'Сменить тип медиатеки',
+        action: 'retype'
+      });
+      actions.push({
+        title: 'Настройки автозапуска…',
+        subtitle: 'Озвучка, качество и приоритет поиска',
+        action: 'autoplay'
+      });
+    }
     actions.push({
       title: 'Удалить',
       subtitle: 'Файлы будут удалены с диска',
@@ -6295,7 +6312,7 @@
       }
       art.append(
         $('<div class="media-poster__badge"></div>').text(
-          item.is_dir ? (kind === 'series' ? 'Сериал' : 'Фильм') : 'Файл'
+          item.collection ? 'Папка' : (item.is_dir ? (kind === 'series' ? 'Сериал' : 'Фильм') : 'Файл')
         )
       );
       tile.append(art);
@@ -6317,8 +6334,9 @@
         .text([item.year, extra.join(' · ')].filter(Boolean).join(' · '));
       tile.append(sub);
 
-      libraryPosterApply(kind, item, img, title, sub);
-
+      // A user folder has no TMDB identity; resolving one by its name would
+      // put a random film poster on it and rename the tile.
+      if (!item.collection) libraryPosterApply(kind, item, img, title, sub);
       tile.on('hover:focus', function () {
         last = this;
         selectedKey = kind + ':' + item.rel;
@@ -8129,6 +8147,10 @@
   // that cannot be matched to TMDB fall back to the local-only card.
   function openLibraryFull(kind, item) {
     if (!window.Lampa || !Lampa.Activity || !item) return;
+    if (item.collection) {
+      openLibraryBrowse(kind, item);
+      return;
+    }
     var card = libraryLocalCard(kind, item);
     var local = card._local || {};
     var tmdbid = String(local.tmdbid || '').replace(/\D/g, '');
@@ -8236,6 +8258,7 @@
         rel: path,
         is_dir: true,
         kind: 'folder',
+        collection: Boolean(data.collection),
         title: parts.title,
         year: parts.year,
         tmdbid: parts.tmdbid,
