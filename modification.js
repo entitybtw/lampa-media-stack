@@ -1443,9 +1443,9 @@
     if (coversAll) score += 90;
     if (RUS_AUDIO_RE.test(raw)) score += 22;
     if (isRussianOrigin(card)) score += 8;
-    if (/2160p|\b4k\b|uhd/i.test(text)) score += 8;
-    if (/1080p/i.test(text)) score += 16;
-    if (/720p/i.test(text)) score += 6;
+    // Use the saved autoplay quality instead of a fixed 1080p bias: a 4K
+    // preference must be able to pick a 4K season pack.
+    score += qualityPreferenceScore(text, autoplayPrefs().quality);
     if (/bdremux|bluray|web-?dl|bdrip|hdtv|dvdrip/i.test(text)) score += 5;
     if (/\b3d\b/i.test(text)) score -= 30;
     score += Math.min(28, Math.log(seeds + 1) * 7);
