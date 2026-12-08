@@ -6208,6 +6208,7 @@
     var treeLoading = false;
     var treeRequest = 0;
     var treeFocusRel = '';
+    var treeFocusItems = false;
 
     head.append(title).append(hint);
     top.append(head).append(diskBlock);
