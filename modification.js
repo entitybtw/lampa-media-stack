@@ -2767,12 +2767,10 @@
     var dest = String((job && job.dest) || '').replace(/\\/g, '/');
     var index = dest.indexOf(marker);
     if (index < 0) return '';
-    var rel = dest.slice(index + marker.length).replace(/\/+$/, '');
-    var parts = rel.split('/');
-    if (parts.length && /^(season|сезон)\s*\d+/i.test(parts[parts.length - 1])) {
-      parts.pop();
-    }
-    return parts.join('/');
+    // Keep the exact destination folder (a season folder for series).  The
+    // move picker must still offer its parent show folder and sibling
+    // seasons, not hide the whole show.
+    return dest.slice(index + marker.length).replace(/\/+$/, '');
   }
 
   /**
@@ -2826,6 +2824,57 @@
     });
   }
 
+  function libraryFolderParent(rel) {
+    var parts = String(rel || '').replace(/^\/+|\/+$/g, '').split('/');
+    parts.pop();
+    return parts.join('/');
+  }
+
+  // A folder can be moved as a folder (target/name) or by its contents
+  // (files land directly in the target).  When the target is already the
+  // folder's parent, only the contents option makes sense.
+  function chooseMoveMode(target, isDir, itemParent, callback) {
+    if (!isDir) {
+      callback('folder');
+      return;
+    }
+    var targetName = target ? String(target).split('/').pop() : 'Корень медиатеки';
+    if (itemParent !== undefined && String(itemParent || '') === String(target || '')) {
+      // Already in this folder: moving the folder itself is a no-op, so offer
+      // to move its contents.  At the library root keep the no-op instead of
+      // dumping a whole show's files into the root by accident.
+      callback(target ? 'contents' : 'folder');
+      return;
+    }
+    showSelect(
+      'Как переместить',
+      [
+        { title: 'Папкой', subtitle: 'Внутрь «' + targetName + '»', action: 'folder' },
+        { title: 'Только содержимое', subtitle: 'Файлы лягут прямо в «' + targetName + '»', action: 'contents' }
+      ],
+      function (choice) {
+        if (choice && choice.action) callback(choice.action);
+      }
+    );
+  }
+
+  function gatherLibraryItems(kind, target, sources, token, done) {
+    api(
+      '/library/gather',
+      { type: kind, target_folder: target, sources: sources },
+      token,
+      function (err, data) {
+        if (err) {
+          toast('Не удалось переместить: ' + (err.message || 'ошибка'), 6000);
+          return;
+        }
+        var moved = Number(data && data.result && data.result.moved) || 0;
+        toast(moved ? ('Перенесено файлов: ' + moved) : 'Файлы уже в этой папке', 4000);
+        if (done) done(data);
+      }
+    );
+  }
+
   function mergeFolderBase(name) {
     return String(name || '')
       .replace(
@@ -2835,10 +2884,11 @@
       .trim();
   }
 
-  // Merge any number of sibling folders/files into one new common folder.
+  // Merge any number of sibling folders/files into one destination folder.
   // The picker offers checkboxes, so several seasons (or loose episodes) can
-  // be grouped in a single pass.  Folders keep their names and are moved as
-  // folders; nothing gets flattened or overwritten.
+  // be grouped in a single pass.  The files are flattened into the chosen
+  // destination (the current folder or a new one), so no Season NN subfolders
+  // are left behind; empty source folders are removed.
   function mergeLibraryFolders(kind, item, token) {
     if (!item || !item.rel) return;
     if (!item.is_dir && item.kind !== 'video') return;
@@ -2972,11 +3022,40 @@
             }
             closePicker();
             setTimeout(function () {
-              finishLibraryMerge(kind, parent, selected, entries, token);
+              finishLibraryMergeChoice(kind, parent, selected, entries, token);
             }, 80);
           },
           onBack: function () {}
         });
+      }
+    );
+  }
+
+  function finishLibraryMergeChoice(kind, parent, sources, entries, token) {
+    var parentName = parent ? String(parent).split('/').pop() : 'Корень медиатеки';
+    showSelect(
+      'Куда объединить',
+      [
+        {
+          title: 'В «' + parentName + '»',
+          subtitle: 'Файлы лягут прямо в эту папку, без подпапок',
+          action: 'here'
+        },
+        {
+          title: 'В новую папку…',
+          subtitle: 'Создать общую папку и сложить файлы туда',
+          action: 'new'
+        }
+      ],
+      function (choice) {
+        if (!choice) return;
+        if (choice.action === 'here') {
+          gatherLibraryItems(kind, parent, sources, token, function () {
+            refreshAfterLibraryChange({ action: 'merge', kind: kind, rel: parent });
+          });
+          return;
+        }
+        finishLibraryMerge(kind, parent, sources, entries, token);
       }
     );
   }
@@ -3018,38 +3097,9 @@
             toast('Не удалось создать папку: ' + (err2.message || 'ошибка'), 6000);
             return;
           }
-          var index = 0;
-          function moveNext() {
-            if (index >= sources.length) {
-              toast('Объединено в «' + name + '»', 4000);
-              refreshAfterLibraryChange({ action: 'merge', kind: kind, rel: parent });
-              return;
-            }
-            var source = sources[index++];
-            api(
-              '/library/move',
-              {
-                type: kind,
-                name: source,
-                target_type: kind,
-                target_folder: target
-              },
-              token,
-              function (err3) {
-                if (err3) {
-                  toast(
-                    'Не удалось перенести «' + source + '»: ' +
-                      (err3.message || 'ошибка'),
-                    6000
-                  );
-                  refreshAfterLibraryChange({ action: 'merge', kind: kind, rel: parent });
-                  return;
-                }
-                moveNext();
-              }
-            );
-          }
-          moveNext();
+          gatherLibraryItems(kind, target, sources, token, function () {
+            refreshAfterLibraryChange({ action: 'merge', kind: kind, rel: parent });
+          });
         }
       );
     });
@@ -3175,15 +3225,30 @@
         }
         if (item.action === 'move') {
           var kind = libraryKindOfJob(job);
-          chooseLibraryFolder(kind, jobRelFolder(job, kind), function (folder) {
-            api('/jobs/move', { hash: job.hash, target_folder: folder }, token, function (err) {
-              if (err) {
-                toast('Не удалось переместить: ' + (err.message || 'ошибка'), 6000);
-                return;
-              }
-              toast('Перемещено', 3000);
-              refreshDownloads();
-            });
+          var sourceRel = jobRelFolder(job, kind);
+          var sourceParent = sourceRel ? libraryFolderParent(sourceRel) : '';
+          chooseLibraryFolder(kind, sourceRel, function (folder) {
+            function runMove(mode) {
+              api(
+                '/jobs/move',
+                { hash: job.hash, target_folder: folder, mode: mode },
+                token,
+                function (err, data) {
+                  if (err) {
+                    toast('Не удалось переместить: ' + (err.message || 'ошибка'), 6000);
+                    return;
+                  }
+                  var moved = Number(data && data.result && data.result.moved) || 0;
+                  toast(mode === 'contents' && moved ? ('Перенесено файлов: ' + moved) : 'Перемещено', 3000);
+                  refreshDownloads();
+                }
+              );
+            }
+            if (!sourceRel) {
+              runMove('folder');
+              return;
+            }
+            chooseMoveMode(folder, true, sourceParent, runMove);
           });
         }
       }
@@ -6311,24 +6376,35 @@
         }
         if (choice.action === 'move') {
           chooseLibraryFolder(kind, item.is_dir ? item.rel : '', function (folder) {
-            api(
-              '/library/move',
-              {
-                type: kind,
-                name: item.rel,
-                target_type: kind,
-                target_folder: folder
-              },
-              token,
-              function (err) {
-                if (err) {
-                  toast('Не удалось переместить: ' + (err.message || 'ошибка'), 6000);
-                  return;
-                }
-                toast('Перемещено', 3000);
-                refreshAfterLibraryChange({ action: 'move', kind: kind, rel: item.rel });
+            var parentRel = item.parent !== undefined
+              ? String(item.parent || '')
+              : libraryFolderParent(item.rel);
+            chooseMoveMode(folder, Boolean(item.is_dir), item.is_dir ? parentRel : undefined, function (mode) {
+              if (mode === 'contents') {
+                gatherLibraryItems(kind, folder, [item.rel], token, function () {
+                  refreshAfterLibraryChange({ action: 'move', kind: kind, rel: item.rel });
+                });
+                return;
               }
-            );
+              api(
+                '/library/move',
+                {
+                  type: kind,
+                  name: item.rel,
+                  target_type: kind,
+                  target_folder: folder
+                },
+                token,
+                function (err) {
+                  if (err) {
+                    toast('Не удалось переместить: ' + (err.message || 'ошибка'), 6000);
+                    return;
+                  }
+                  toast('Перемещено', 3000);
+                  refreshAfterLibraryChange({ action: 'move', kind: kind, rel: item.rel });
+                }
+              );
+            });
           });
           return;
         }

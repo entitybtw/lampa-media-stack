@@ -2140,6 +2140,92 @@ def library_delete(kind, name):
     return {"deleted": True}
 
 
+def library_gather(kind, target_folder, sources):
+    """Move the contents of several folders/files directly into one folder.
+
+    Unlike library_move (which nests a folder as a subfolder), this flattens:
+    every file from the selected folders lands in the target folder itself.
+    Empty source folders are removed.  Name collisions are resolved by
+    move_file (same-size duplicates are dropped, otherwise a numbered suffix).
+    """
+    root, canonical = library_root(kind)
+    target = root.joinpath(*_rel_parts(target_folder)) if target_folder else root
+    try:
+        target_resolved = target.resolve()
+        root_resolved = root.resolve()
+        if target_resolved != root_resolved and root_resolved not in target_resolved.parents:
+            raise ValueError("path outside library")
+    except OSError:
+        target_resolved = target
+
+    moved = 0
+    skipped = 0
+    sources = [str(name) for name in (sources or []) if str(name or "").strip("/")]
+    # Parents first: if both a folder and its child are selected, the parent
+    # absorbs the child and the child path then no longer exists.
+    sources.sort(key=lambda name: len(name.split("/")))
+
+    for name in sources:
+        try:
+            src, _source_canonical = resolve_library_item(kind, name)
+            src_resolved = src.resolve()
+        except (OSError, ValueError):
+            skipped += 1
+            continue
+
+        # Never gather a folder into itself or into its own descendant.
+        if src_resolved == target_resolved or src_resolved in target_resolved.parents:
+            skipped += 1
+            continue
+
+        if src.is_file():
+            if src.parent.resolve() == target_resolved:
+                continue
+            old_rel = _rel_to_root(src, root)
+            dst = move_file(src, unique_path(target / src.name))
+            moved += 1
+            if src.suffix.lower() in VIDEO_EXT:
+                try:
+                    watch_progress_rekey(canonical, old_rel, _rel_to_root(dst, root))
+                except Exception:
+                    pass
+            continue
+
+        if not src.is_dir():
+            skipped += 1
+            continue
+
+        files = []
+        try:
+            files = [
+                path for path in src.rglob("*")
+                if path.is_file() and not path.name.startswith(".")
+            ]
+        except OSError:
+            files = []
+        files.sort(key=lambda path: len(path.parts), reverse=True)
+        for path in files:
+            if not path.exists():
+                continue
+            old_rel = _rel_to_root(path, root)
+            dst = move_file(path, unique_path(target / path.name))
+            moved += 1
+            if path.suffix.lower() in VIDEO_EXT:
+                try:
+                    watch_progress_rekey(canonical, old_rel, _rel_to_root(dst, root))
+                except Exception:
+                    pass
+        _cleanup_empty(src, root)
+
+    _invalidate_find_cache()
+    return {
+        "path": str(target),
+        "target": _rel_to_root(target, root),
+        "moved": moved,
+        "skipped": skipped,
+    }
+
+
 # --------------------------------------------------------------------------
 # watch progress
 #
@@ -6414,19 +6500,22 @@ class Handler(BaseHTTPRequestHandler):
                 if not job or not job.get("dest"):
                     self.send_json(400, {"ok": False, "error": "у задания нет папки"})
                     return
-                title_dir = _job_title_dir(job)
-                root = _library_root_for(title_dir) if title_dir else None
-                if not title_dir or root is None:
+                source_dir = Path(job.get("dest") or "")
+                if source_dir.is_file():
+                    source_dir = source_dir.parent
+                root = _library_root_for(source_dir)
+                if not source_dir.exists() or root is None:
                     self.send_json(400, {"ok": False, "error": "папка вне медиатеки"})
                     return
                 kind = "movies" if root == MOVIES.resolve() else "series"
-                rel = title_dir.relative_to(root).as_posix()
-                result = library_move(
-                    kind,
-                    rel,
-                    kind,
-                    str(payload.get("target_folder") or ""),
-                )
+                rel = source_dir.relative_to(root).as_posix()
+                target = str(payload.get("target_folder") or "")
+                mode = str(payload.get("mode") or "folder")
+                if mode == "contents":
+                    result = library_gather(kind, target, [rel])
+                    update_job(str(payload.get("hash") or ""), dest=result["path"])
+                else:
+                    result = library_move(kind, rel, kind, target)
                 self.send_json(200, {"ok": True, "result": result})
                 return
             if path == "/library/move":
@@ -6439,6 +6528,20 @@ class Handler(BaseHTTPRequestHandler):
                     str(payload.get("target_type") or ""),
                     str(payload.get("target_folder") or ""),
                     str(payload.get("new_name") or ""),
+                )
+                self.send_json(200, {"ok": True, "result": result})
+                return
+            if path == "/library/gather":
+                if not self.require_auth():
+                    return
+                payload = json.loads(self.body() or b"{}")
+                sources = payload.get("sources") or []
+                if not isinstance(sources, list):
+                    raise ValueError("sources must be a list")
+                result = library_gather(
+                    str(payload.get("type") or ""),
+                    str(payload.get("target_folder") or ""),
+                    sources,
                 )
                 self.send_json(200, {"ok": True, "result": result})
                 return

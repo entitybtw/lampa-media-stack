@@ -149,12 +149,15 @@ to their respective rights holders and are shown for illustration only.*
 * Create nested folders inside a series, make `Season NN` folders, and
   **organize episodes into season folders** in one action. This is useful
   when two seasons were downloaded separately into one title folder.
-* Merge several folders or episodes into one common folder from the folder
-  action **Merge into one folder…**. Tick two or more seasons/folders (or
-  individual episodes), name the common folder, and everything selected moves
-  inside it; folders keep their names and episodes are not flattened.
+* Merge several folders or episodes from the folder action **Merge into one
+  folder…**. Tick two or more seasons/folders (or individual episodes), then
+  choose **Into the current folder** (files land directly in it, no
+  subfolders) or **Into a new folder…**. Episodes are not mixed up and empty
+  source folders are removed.
 * The move-to-folder picker lists the real library tree, so plain and nested
-  folders are valid targets too, not only recognized media sections.
+  folders are valid targets too, not only recognized media sections. A folder
+  can be moved **as a folder** or **contents only** — the latter puts its
+  files directly into the chosen target folder.
 * The library remembers playback on the server (`/library/progress`), so a
   **Continue** action and a progress bar appear on the tile even after a
   cache clear or on another device. Finished episodes advance to the next
@@ -991,10 +994,11 @@ The main menu contains **Медиатека / Library**:
 * “organize episodes into season folders” moves every episode into
   `Season 01`, `Season 02`, … inside the series folder;
 * “merge into one folder” lets you tick several folders or episodes (for
-  example separately downloaded seasons) and move them together into one new
-  common folder;
+  example separately downloaded seasons) and put the files directly into the
+  current folder or a new common folder, without nested subfolders;
 * the move picker lists the real library tree, including plain and nested
-  folders;
+  folders; a folder can be moved whole or contents-only straight into the
+  chosen folder;
 * re-identify by TMDB/IMDB ID, link, catalogue search or manual form;
 * attach subtitles;
 * download a whole season;
@@ -1235,6 +1239,7 @@ Authorization: Bearer <token>
 | `GET` | `/library/find?type=&title=&original_title=&year=&tmdbid=` | — |
 | `GET` | `/library/formats?type=` | — |
 | `POST` | `/library/move` | `type`, `name`, `target_type`, `target_folder`, `new_name` |
+| `POST` | `/library/gather` | `type`, `target_folder`, `sources` — flatten contents into target |
 | `POST` | `/library/rename` | `type`, `name`, `new_name` |
 | `POST` | `/library/mkdir` | `type`, `name`, `parent` |
 | `POST` | `/library/delete` | `type`, `name`, `confirm:"DELETE"` |
