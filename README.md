@@ -143,10 +143,8 @@ to their respective rights holders and are shown for illustration only.*
   folder/file with a long press (or right click).
 * Create, rename, move and delete folders and files, including cross-type
   moves (movie ↔ series). Folders are visible as tiles with a poster or
-  initials, stay visible even when empty, and can be nested; on desktop drag
-  a tile or a file row onto a folder and it moves instantly — files land
-  directly in that folder and a dropped folder is merged into it, with no
-  dialog (the same move is in the long-press menu).
+  initials, stay visible even when empty, and can be nested; the move into
+  another folder is in the long-press (right-click) menu.
 * Create nested folders inside a series, make `Season NN` folders, and
   **organize episodes into season folders** in one action. This is useful
   when two seasons were downloaded separately into one title folder.
@@ -988,8 +986,7 @@ The main menu contains **Медиатека / Library**:
 * folders are visible poster tiles and can be nested; `Season NN` folders
   can be created from the series actions;
 * long press (or right click) opens actions;
-* drag a tile/file row onto a folder to move it (desktop/Electron; the
-  long-press menu has the same move action);
+* a tile/file row can be moved into another folder from the long-press menu;
 * create, rename, move, delete, cross-type move;
 * rename to Jellyfin/Radarr/Sonarr-style templates with preview;
 * “organize episodes into season folders” moves every episode into
@@ -1014,8 +1011,8 @@ The main menu contains **Медиатека / Library**:
 * Folders are visible tiles and can be nested; inside a series you can make a
   new folder or `Season NN`, and **organize episodes into season folders**
   moves `SxxExx` files into `Season 01`, `Season 02`, ….
-* On desktop, drag a tile or file row onto a folder to move it; the same move
-  is in the long-press menu.
+* Move a folder or file into another folder from its long-press (right-click)
+  menu.
 * Subtitle files are hidden from the list but are offered when playing.
 
 ### Local playback
