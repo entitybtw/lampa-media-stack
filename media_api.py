@@ -2215,6 +2215,12 @@ def library_gather(kind, target_folder, sources):
                     watch_progress_rekey(canonical, old_rel, _rel_to_root(dst, root))
                 except Exception:
                     pass
+        try:
+            marker = src / FOLDER_MARKER
+            if marker.is_file():
+                marker.unlink()
+        except OSError:
+            pass
         _cleanup_empty(src, root)
 
     _invalidate_find_cache()
