@@ -2012,10 +2012,15 @@ def library_move(kind, name, target_kind, target_folder="", new_name=""):
         dst = dest_parent / final_name
         if dst == src:
             return {"path": str(dst)}
-        if dst.exists():
+        if dst.exists() and src.is_dir():
             raise ValueError("«%s» уже существует" % final_name)
         ensure_dir(dst.parent)
-        shutil.move(str(src), str(dst))
+        if src.is_dir():
+            shutil.move(str(src), str(dst))
+        else:
+            # A file drop must never overwrite: identical files are dropped as
+            # duplicates, other name clashes get a "(2)" suffix.
+            dst = move_file(src, dst)
         _update_dest_prefix(src, dst)
         try:
             watch_progress_rekey(
@@ -2182,7 +2187,7 @@ def library_gather(kind, target_folder, sources):
             if src.parent.resolve() == target_resolved:
                 continue
             old_rel = _rel_to_root(src, root)
-            dst = move_file(src, unique_path(target / src.name))
+            dst = move_file(src, target / src.name)
             moved += 1
             if src.suffix.lower() in VIDEO_EXT:
                 try:
@@ -2208,7 +2213,7 @@ def library_gather(kind, target_folder, sources):
             if not path.exists():
                 continue
             old_rel = _rel_to_root(path, root)
-            dst = move_file(path, unique_path(target / path.name))
+            dst = move_file(path, target / path.name)
             moved += 1
             if path.suffix.lower() in VIDEO_EXT:
                 try:

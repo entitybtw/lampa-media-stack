@@ -144,8 +144,9 @@ to their respective rights holders and are shown for illustration only.*
 * Create, rename, move and delete folders and files, including cross-type
   moves (movie ↔ series). Folders are visible as tiles with a poster or
   initials, stay visible even when empty, and can be nested; on desktop drag
-  a tile or a file row onto a folder to move it (the same move is in the
-  long-press menu).
+  a tile or a file row onto a folder and it moves instantly — files land
+  directly in that folder and a dropped folder is merged into it, with no
+  dialog (the same move is in the long-press menu).
 * Create nested folders inside a series, make `Season NN` folders, and
   **organize episodes into season folders** in one action. This is useful
   when two seasons were downloaded separately into one title folder.

@@ -2195,7 +2195,7 @@
       '.media-lib-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:1.15em;padding:.35em .2em .7em}',
       '.media-poster{position:relative;display:flex;flex-direction:column;gap:.4em;min-width:0;cursor:pointer;transition:transform .15s}',
       '.media-poster.focus{transform:scale(1.045)}',
-      '.media-poster__art{position:relative;width:100%;padding-top:150%;border-radius:12px;overflow:hidden;background:linear-gradient(135deg,rgba(80,90,120,.55),rgba(30,34,48,.85));border:1px solid rgba(255,255,255,.1);transition:border-color .15s,box-shadow .15s}',
+      '.media-poster__art{position:relative;width:100%;padding-top:150%;border-radius:12px;overflow:hidden;background:linear-gradient(135deg,rgba(80,90,120,.55),rgba(30,34,48,.85));border:1px solid rgba(255,255,255,.1);transition:border-color .15s,box-shadow .15s,transform .15s}',
       '.media-poster.focus .media-poster__art{border-color:rgba(255,255,255,.55);box-shadow:0 0 0 2px rgba(255,255,255,.22),0 10px 24px rgba(0,0,0,.45)}',
       '.media-poster__art img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .25s}',
       '.media-poster__art img.loaded{opacity:1}',
@@ -2207,10 +2207,12 @@
       '.media-poster__plus{position:absolute;top:0;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;font-size:2.3em;opacity:.5}',
       '.media-poster__progress{position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(0,0,0,.55);z-index:2}',
       '.media-poster__progress i{display:block;height:100%;background:linear-gradient(90deg,#7cc4ff,#4f8cff)}',
-      '.media-poster.media-dragging{opacity:.4}',
-      '.media-poster.media-drop-target .media-poster__art{border-color:#7cc4ff;box-shadow:0 0 0 3px rgba(124,196,255,.55),0 10px 24px rgba(0,0,0,.45)}',
-      '.media-dl-item.media-dragging{opacity:.4}',
-      '.media-dl-item.media-drop-target{background:rgba(124,196,255,.18);border-color:rgba(124,196,255,.75)}',
+      '.media-poster.media-dragging{opacity:.35;transform:scale(.96)}',
+      '.media-poster.media-drop-target .media-poster__art{border-color:#7cc4ff;box-shadow:0 0 0 3px rgba(124,196,255,.55),0 10px 24px rgba(0,0,0,.45);transform:scale(1.05)}',
+      '.media-poster.media-moving{opacity:0;transform:scale(.92);transition:opacity .16s ease,transform .16s ease}',
+      '.media-dl-item.media-dragging{opacity:.35;transform:scale(.99)}',
+      '.media-dl-item.media-drop-target{background:rgba(124,196,255,.18);border-color:rgba(124,196,255,.75);transform:translateX(3px)}',
+      '.media-dl-item.media-moving{opacity:0;transform:translateX(18px);transition:opacity .16s ease,transform .16s ease}',
       '.media-lib-top{flex:0 0 auto}',
       '.media-lib-disk{display:flex;flex-direction:column;gap:.3em;padding:0 2em .55em}',
       '.media-lib-disk:empty{display:none}',
@@ -3547,22 +3549,66 @@
     return percent > 0 ? percent + '%' : '';
   }
 
-  // Drag-and-drop for the library grid and the folder browser.  Lampa is a
-  // TV-first UI, so the same move is also available from the long-press menu;
-  // on desktop/Electron the mouse can drop a card straight onto a folder.
-  function libraryMoveItem(source, targetKind, targetFolder) {
+  // Drag-and-drop for the library grid and the folder browser.  Dropping is
+  // the light path: the card/file lands in the target folder straight away,
+  // with no picker.  A folder is merged into the target (its files go
+  // directly into it and the emptied folder disappears), a file just moves
+  // in.  Lampa is a TV-first UI, so the same move is still available from
+  // the long-press menu.
+  function libraryDropAllowed(source, targetFolder) {
+    if (!source || !source.rel) return false;
+    var target = String(targetFolder || '').replace(/^\/+|\/+$/g, '');
+    var rel = String(source.rel || '');
+    if (rel === target) return false;
+    if (source.is_dir && target &&
+        (target === rel || target.indexOf(rel + '/') === 0)) {
+      return false;
+    }
+    // Dropping a file into the folder it already lives in does nothing.
+    if (!source.is_dir && libraryFolderParent(rel) === target) return false;
+    return true;
+  }
+
+  function libraryMoveItem(source, targetKind, targetFolder, element) {
     if (!source || !source.rel) return;
     targetKind = targetKind === 'series' ? 'series' : 'movies';
     targetFolder = String(targetFolder || '').replace(/^\/+|\/+$/g, '');
-    if (source.rel === targetFolder) return;
-    if (source.is_dir && targetFolder &&
-        (targetFolder === source.rel || targetFolder.indexOf(source.rel + '/') === 0)) {
-      toast('Нельзя переместить папку внутрь себя', 4000);
-      return;
-    }
+    if (!libraryDropAllowed(source, targetFolder)) return;
     var token = getToken();
     if (!token) {
-      ensureAuth(function () { libraryMoveItem(source, targetKind, targetFolder); });
+      ensureAuth(function () {
+        libraryMoveItem(source, targetKind, targetFolder, element);
+      });
+      return;
+    }
+    // Optimistic feedback: fade the card out at once so the drop feels
+    // instant even while the server moves gigabytes.
+    if (element) element.addClass('media-moving');
+    function settle(err, data) {
+      if (err) {
+        if (element) element.removeClass('media-moving');
+        toast('Не удалось переместить: ' + (err.message || 'ошибка'), 5000);
+        return;
+      }
+      var moved = Number(data && data.result && data.result.moved) || 0;
+      toast(moved ? ('Перенесено файлов: ' + moved) : 'Готово', 1500);
+      if (!element) {
+        refreshAfterLibraryChange({ action: 'move', kind: source.kind, rel: source.rel });
+        return;
+      }
+      // Let the fade finish, then rebuild the list without the moved item.
+      setTimeout(function () {
+        refreshAfterLibraryChange({ action: 'move', kind: source.kind, rel: source.rel });
+      }, 170);
+    }
+    if (source.is_dir) {
+      api(
+        '/library/gather',
+        { type: source.kind, target_folder: targetFolder, sources: [source.rel] },
+        token,
+        settle,
+        120000
+      );
       return;
     }
     api(
@@ -3574,14 +3620,7 @@
         target_folder: targetFolder
       },
       token,
-      function (err) {
-        if (err) {
-          toast('Не удалось переместить: ' + (err.message || 'ошибка'), 6000);
-          return;
-        }
-        toast('Перемещено', 2500);
-        refreshAfterLibraryChange({ action: 'move', kind: source.kind, rel: source.rel });
-      }
+      settle
     );
   }
 
@@ -3624,12 +3663,43 @@
     };
   }
 
+  var libraryDragElement = null;
+  var libraryDropHover = null;
+
+  function libraryClearDropHover() {
+    if (libraryDropHover) {
+      $(libraryDropHover).removeClass('media-drop-target');
+      libraryDropHover = null;
+    }
+  }
+
+  function libraryDragPayload(event) {
+    if (libraryDrag) return libraryDrag;
+    try {
+      var data = event.originalEvent && event.originalEvent.dataTransfer;
+      var text = data && data.getData('text/plain');
+      if (text && text.indexOf('|') > 0) {
+        var parts = text.split('|');
+        if (parts.length === 2 && parts[1]) {
+          return {
+            kind: parts[0] === 'series' ? 'series' : 'movies',
+            rel: parts[1],
+            name: parts[1],
+            is_dir: false
+          };
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
   function installLibraryDrag(tile, kind, item) {
     if (!tile || !tile[0] || !item || !item.rel) return;
     var element = tile[0];
     try { element.draggable = true; } catch (e) {}
     tile.on('dragstart', function (event) {
       libraryDrag = libraryDragSource(kind, item);
+      libraryDragElement = element;
       try {
         var data = event.originalEvent && event.originalEvent.dataTransfer;
         if (data) {
@@ -3641,35 +3711,50 @@
     });
     tile.on('dragend', function () {
       libraryDrag = null;
+      libraryDragElement = null;
       tile.removeClass('media-dragging');
-      $('.media-drop-target').removeClass('media-drop-target');
+      libraryClearDropHover();
     });
   }
 
   function installLibraryDropTarget(tile, kind, folderRel) {
     if (!tile || !tile[0]) return;
+    var element = tile[0];
     tile.on('dragover', function (event) {
-      if (!libraryDrag) return;
-      if (libraryDrag.kind !== kind) return;
-      if (libraryDrag.rel === folderRel) return;
+      var source = libraryDragPayload(event);
+      if (!source || source.kind !== kind) return;
+      if (!libraryDropAllowed(source, folderRel)) return;
       event.preventDefault();
       try {
         if (event.originalEvent && event.originalEvent.dataTransfer) {
           event.originalEvent.dataTransfer.dropEffect = 'move';
         }
       } catch (e) {}
-      tile.addClass('media-drop-target');
+      if (libraryDropHover !== element) {
+        libraryClearDropHover();
+        libraryDropHover = element;
+        tile.addClass('media-drop-target');
+      }
     });
-    tile.on('dragleave', function () {
-      tile.removeClass('media-drop-target');
+    tile.on('dragleave', function (event) {
+      var to = event.originalEvent && event.originalEvent.relatedTarget;
+      if (to && element.contains(to)) return;
+      if (libraryDropHover === element) libraryClearDropHover();
     });
     tile.on('drop', function (event) {
+      var source = libraryDragPayload(event);
       event.preventDefault();
-      tile.removeClass('media-drop-target');
-      var source = libraryDrag;
+      try {
+        if (event.originalEvent && event.originalEvent.dataTransfer) {
+          event.originalEvent.dataTransfer.dropEffect = 'move';
+        }
+      } catch (e) {}
+      var elementFrom = libraryDragElement;
+      libraryClearDropHover();
       libraryDrag = null;
-      if (!source) return;
-      libraryMoveItem(source, kind, folderRel);
+      libraryDragElement = null;
+      if (!source || source.kind !== kind) return;
+      libraryMoveItem(source, kind, folderRel, elementFrom ? $(elementFrom) : null);
     });
   }
 
@@ -8658,11 +8743,13 @@
           folder.name,
           function () { openLibraryActions(kind, folder); }
         ));
-        list.append(buildActionRow(
+        var upRow = buildActionRow(
           '↑ Наверх',
           data.parent === null ? 'Корень медиатеки' : data.parent,
           function () { navigate(data.parent || ''); }
-        ));
+        );
+        installLibraryDropTarget(upRow, kind, data.parent || '');
+        list.append(upRow);
       }
       list.append(buildActionRow(
         '＋ Новая папка здесь',
