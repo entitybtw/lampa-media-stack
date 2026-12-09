@@ -3542,6 +3542,35 @@
     return percent > 0 ? percent + '%' : '';
   }
 
+  function mkdirLibraryFolder(kind, parent, name, callback) {
+    var token = getToken();
+    if (!token) {
+      ensureAuth(function () { mkdirLibraryFolder(kind, parent, name, callback); });
+      return;
+    }
+    name = String(name || '').trim();
+    if (!name) return;
+    api(
+      '/library/mkdir',
+      { type: kind, name: name, parent: parent || '' },
+      token,
+      function (err) {
+        if (err) {
+          toast('Не удалось создать папку: ' + (err.message || 'ошибка'), 6000);
+          return;
+        }
+        toast('Папка создана', 3000);
+        if (typeof callback === 'function') callback(name);
+        else refreshAfterLibraryChange({ action: 'mkdir', kind: kind, rel: parent || '' });
+      }
+    );
+  }
+
+  function createLibraryFolder(kind, parent, callback) {
+    promptText('Название папки', '', function (name) {
+      mkdirLibraryFolder(kind, parent, name, callback);
+    });
+  }
 
   function refreshLibrary() {
     if (typeof libraryReload === 'function') {

@@ -1236,7 +1236,7 @@ Authorization: Bearer <token>
 | `GET` | `/jobs` | — |
 | `POST` | `/jobs/control` | `{"hash":"…","action":"pause|resume|cancel|remove"}` |
 | `POST` | `/jobs/type` | `{"hash":"…","media_type":"movie|series"}` |
-| `POST` | `/jobs/move` | `{"hash":"…","target_folder":"…"}` |
+| `POST` | `/jobs/move` | `{"hash":"…","target_folder":"…","mode":"folder\|contents"}` |
 
 `scope` — `movie`, `episode`, `season` или `series`. Для `season` обязателен
 `season`, а `episode` игнорируется.
