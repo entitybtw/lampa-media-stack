@@ -82,18 +82,31 @@ to their respective rights holders and are shown for illustration only.*
 
 * Replaces Lampa’s torrent parser with one that understands Russian titles,
   original titles, transliteration, seasons and episode packs.
-* On the first automatic playback it asks which voice-over and quality you
-  want, remembers them, and applies them to every later launch. The quality
-  list covers 4K/2160p (including 8K releases), 1440p, 1080p, 720p, best
-  available and **any** (do not narrow the choice by resolution). Both can be
-  changed later in **Автозапуск / Autoplay** in the main menu or from a
-  library item’s action menu.
+* On the first automatic playback it asks which voice-over language, subtitle
+  language and quality you want, remembers them, and applies them to every
+  later launch. The voice-over and subtitle menus cover the languages
+  trackers actually tag (Russian, Ukrainian, English, Polish, German, French,
+  Spanish, Italian, Portuguese, Turkish, Japanese, Korean, Chinese, Czech,
+  Hungarian, Dutch, Swedish, Danish, Norwegian, Finnish, Romanian, Greek,
+  Hebrew, Arabic, Hindi, Thai, Vietnamese, Indonesian, Kazakh, Belarusian)
+  plus original/any/none. The quality list covers 4K/2160p (including 8K
+  releases), 1440p, 1080p, 720p, best available and **any** (do not narrow the
+  choice by resolution). All of them can be changed later in
+  **Автозапуск / Autoplay** in the main menu or from a library item’s action
+  menu.
 * A series card has a visible **Автозапуск / Autoplay** button next to Play
   and Options, so the setting is reachable with a remote, a phone tap or a
-  desktop click. It opens per-title voice-over, quality and a series
-  auto-start on/off switch. The override is keyed by TMDB id and by a
-  normalized title/year alias, so the library tile and the online card edit
-  the same series; the global choice stays the fallback for every title.
+  desktop click. It opens per-title voice-over, subtitle language, quality
+  and a series auto-start on/off switch; the dialog also lists which languages
+  are present in the releases already found for that card. The override is
+  keyed by TMDB id and by a normalized title/year alias, so the library tile
+  and the online card edit the same series; the global choice stays the
+  fallback for every title.
+* Local audio tracks use the embedded track title (`Wakanim`, `Anilibria`,
+  `LostFilm`, …) instead of a bare `01 / rus`; when a file has no track names,
+  the menu falls back to a readable language name and codec. Embedded
+  subtitle and audio choices follow the same voice-over/subtitle language
+  settings as torrent playback.
 * A configurable priority list controls the search variants: exact query,
   original title, localized title, synonyms, transliteration, Arabic/Roman
   numerals, articles, season and year. Variants can be disabled or reordered.

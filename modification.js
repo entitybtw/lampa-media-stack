@@ -667,6 +667,137 @@
   var RUS_AUDIO_RE = /(?:^|[^a-zа-яё0-9])(?:dub|dvo|mvo|avo|пм|пд|многоголос\w*|дубляж\w*|дублирован\w*|озвучк\w*|лицензи\w*|русск\w*|rus|ru)(?=[^a-zа-яё0-9]|$)/i;
   var FOREIGN_AUDIO_RE = /(?:^|[^a-zа-яё0-9])(?:french|german|spanish|italian|japanese|korean|chinese|polish|czech|hungarian|turkish|ukrainian|eng(?:lish)?|ita|jpn|kor|chi|ger|fre|spa)(?=[^a-zа-яё0-9]|$)/i;
 
+  // Languages a tracker release or an embedded track can advertise.  Only
+  // unambiguous tags are used: a bare "it"/"es" would also match ordinary
+  // English words, so the list relies on three-letter codes and names.
+  // "Dub/MVO/DVO" and Russian words are Russian, as trackers use them for
+  // the Russian voice-over even when the release itself is foreign.
+  var LANGUAGE_DEFS = [
+    { code: 'ru', title: 'Русский', short: 'RU', re: /(?:^|[^a-zа-яё0-9])(?:rus|ru|russian|русск[a-zа-яё]*|рус[a-zа-яё]*|дубл[a-zа-яё]*|многоголос[a-zа-яё]*|озвучк[a-zа-яё]*|лицензи[a-zа-яё]*|dub|dvo|mvo|avo)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'uk', title: 'Украинский', short: 'UK', re: /(?:^|[^a-zа-яё0-9])(?:ukr|ukrainian|укр[a-zа-яё]*|украин[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'en', title: 'Английский', short: 'EN', re: /(?:^|[^a-zа-яё0-9])(?:eng|english|англ[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'pl', title: 'Польский', short: 'PL', re: /(?:^|[^a-zа-яё0-9])(?:pol|polish|polski|польск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'de', title: 'Немецкий', short: 'DE', re: /(?:^|[^a-zа-яё0-9])(?:ger|deu|german|deutsch|немецк[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'fr', title: 'Французский', short: 'FR', re: /(?:^|[^a-zа-яё0-9])(?:fre|fra|french|francais|français|француз[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'es', title: 'Испанский', short: 'ES', re: /(?:^|[^a-zа-яё0-9])(?:spa|spanish|espanol|español|испан[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'it', title: 'Итальянский', short: 'IT', re: /(?:^|[^a-zа-яё0-9])(?:ita|italian|italiano|итальян[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'pt', title: 'Португальский', short: 'PT', re: /(?:^|[^a-zа-яё0-9])(?:por|portuguese|portugues|português|португ[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'tr', title: 'Турецкий', short: 'TR', re: /(?:^|[^a-zа-яё0-9])(?:tur|turkish|turkce|türkçe|турецк[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'ja', title: 'Японский', short: 'JA', re: /(?:^|[^a-zа-яё0-9])(?:jpn|japanese|nihongo|японск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'ko', title: 'Корейский', short: 'KO', re: /(?:^|[^a-zа-яё0-9])(?:kor|korean|корейск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'zh', title: 'Китайский', short: 'ZH', re: /(?:^|[^a-zа-яё0-9])(?:chi|zho|chinese|mandarin|китайск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'cs', title: 'Чешский', short: 'CS', re: /(?:^|[^a-zа-яё0-9])(?:cze|ces|czech|чешск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'hu', title: 'Венгерский', short: 'HU', re: /(?:^|[^a-zа-яё0-9])(?:hun|hungarian|венгерск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'nl', title: 'Нидерландский', short: 'NL', re: /(?:^|[^a-zа-яё0-9])(?:dut|nld|dutch|нидерландск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'sv', title: 'Шведский', short: 'SV', re: /(?:^|[^a-zа-яё0-9])(?:swe|swedish|шведск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'da', title: 'Датский', short: 'DA', re: /(?:^|[^a-zа-яё0-9])(?:dan|danish|датск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'no', title: 'Норвежский', short: 'NO', re: /(?:^|[^a-zа-яё0-9])(?:norwegian|norsk|норвежск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'fi', title: 'Финский', short: 'FI', re: /(?:^|[^a-zа-яё0-9])(?:fin|finnish|финск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'ro', title: 'Румынский', short: 'RO', re: /(?:^|[^a-zа-яё0-9])(?:rum|ron|romanian|румынск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'el', title: 'Греческий', short: 'EL', re: /(?:^|[^a-zа-яё0-9])(?:gre|ell|greek|греческ[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'he', title: 'Иврит', short: 'HE', re: /(?:^|[^a-zа-яё0-9])(?:heb|hebrew|иврит[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'ar', title: 'Арабский', short: 'AR', re: /(?:^|[^a-zа-яё0-9])(?:ara|arabic|арабск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'hi', title: 'Хинди', short: 'HI', re: /(?:^|[^a-zа-яё0-9])(?:hin|hindi|хинди)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'th', title: 'Тайский', short: 'TH', re: /(?:^|[^a-zа-яё0-9])(?:tha|thai|тайск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'vi', title: 'Вьетнамский', short: 'VI', re: /(?:^|[^a-zа-яё0-9])(?:vie|vietnamese|вьетнамск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'id', title: 'Индонезийский', short: 'ID', re: /(?:^|[^a-zа-яё0-9])(?:ind|indonesian|индонезийск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'kk', title: 'Казахский', short: 'KK', re: /(?:^|[^a-zа-яё0-9])(?:kaz|kazakh|казахск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i },
+    { code: 'be', title: 'Белорусский', short: 'BE', re: /(?:^|[^a-zа-яё0-9])(?:bel|belarusian|белорусск[a-zа-яё]*)(?=[^a-zа-яё0-9]|$)/i }
+  ];
+
+  var LANGUAGE_BY_CODE = {};
+  var LANGUAGE_ALIASES = {
+    rus: 'ru', ukr: 'uk', eng: 'en', pol: 'pl', ger: 'de', deu: 'de',
+    fre: 'fr', fra: 'fr', spa: 'es', ita: 'it', por: 'pt', tur: 'tr',
+    jpn: 'ja', kor: 'ko', chi: 'zh', zho: 'zh', cze: 'cs', ces: 'cs',
+    hun: 'hu', dut: 'nl', nld: 'nl', swe: 'sv', dan: 'da', nor: 'no',
+    nob: 'no', nno: 'no', fin: 'fi', rum: 'ro', ron: 'ro', gre: 'el',
+    ell: 'el', heb: 'he', ara: 'ar', hin: 'hi', tha: 'th', vie: 'vi',
+    ind: 'id', kaz: 'kk', bel: 'be'
+  };
+  (function () {
+    for (var i = 0; i < LANGUAGE_DEFS.length; i++) {
+      LANGUAGE_BY_CODE[LANGUAGE_DEFS[i].code] = LANGUAGE_DEFS[i];
+    }
+  })();
+
+  function languageDef(code) {
+    return LANGUAGE_BY_CODE[String(code || '').toLowerCase()] || null;
+  }
+
+  function normalizeLanguageCode(code) {
+    code = String(code || '').trim().toLowerCase();
+    if (!code) return '';
+    if (LANGUAGE_BY_CODE[code]) return code;
+    return LANGUAGE_ALIASES[code] || '';
+  }
+
+  // Every language advertised by a release name.  A release can carry several
+  // voice-over tags ("RUS + ENG"), so callers get the whole set.
+  function releaseLanguageMap(text) {
+    text = String(text || '');
+    var out = {};
+    if (!text) return out;
+    for (var i = 0; i < LANGUAGE_DEFS.length; i++) {
+      if (LANGUAGE_DEFS[i].re.test(text)) out[LANGUAGE_DEFS[i].code] = true;
+    }
+    return out;
+  }
+
+  function releaseLanguageKeys(text) {
+    var map = releaseLanguageMap(text);
+    var out = [];
+    for (var code in map) {
+      if (Object.prototype.hasOwnProperty.call(map, code)) out.push(code);
+    }
+    return out;
+  }
+
+  // Language of one embedded/sidecar track label or ISO code ("rus", "ENG",
+  // "Русский · Forced").  Exact ISO codes win over free-form words.
+  function languageCodeFromText(value) {
+    var text = String(value || '').toLowerCase();
+    if (!text) return '';
+    var tokens = text.split(/[^a-zа-яё0-9]+/);
+    for (var i = 0; i < tokens.length; i++) {
+      var token = tokens[i];
+      if (!token) continue;
+      if (LANGUAGE_BY_CODE[token]) return token;
+      if (LANGUAGE_ALIASES[token]) return LANGUAGE_ALIASES[token];
+    }
+    for (var j = 0; j < LANGUAGE_DEFS.length; j++) {
+      if (LANGUAGE_DEFS[j].re.test(text)) return LANGUAGE_DEFS[j].code;
+    }
+    return '';
+  }
+
+  function originalLanguageOf(card) {
+    return normalizeLanguageCode(card && card.original_language);
+  }
+
+  // Does one release satisfy the chosen voice-over language?  Used both for
+  // scoring and for narrowing the source list before auto-pick.
+  function releaseAudioMatches(raw, card, pref) {
+    pref = String(pref || 'ru');
+    if (pref === 'any') return true;
+    var langs = releaseLanguageMap(raw);
+    var keys = releaseLanguageKeys(raw);
+    if (pref === 'ru') {
+      if (isRussianOrigin(card)) return true;
+      return Boolean(langs.ru);
+    }
+    if (pref === 'original') {
+      if (isRussianOrigin(card)) return true;
+      var original = originalLanguageOf(card);
+      if (original && langs[original]) return true;
+      // No audio tag at all usually means the untouched original track.
+      if (!keys.length) return true;
+      // "RUS + ENG" still has the original audio; "RUS only" does not.
+      return !(langs.ru && keys.length === 1);
+    }
+    return Boolean(langs[pref]);
+  }
+
   function isJunkFile(name) {
     return /\b(sample|trailer|teaser|featurette|interview|bonus|extras?|deleted|behind|making|обзор|реклама|трейлер)\b/i.test(String(name || ''));
   }
@@ -1440,17 +1571,18 @@
 
     var seeds = parseInt(element.Seeders || 0, 10) || 0;
     var tracker = String(element.Tracker || '').trim();
+    var prefs = autoplayPrefsFor(card);
     var score = relevance * 120;
     if (exactTitleMatch(element, card)) score += 35;
     if (explicitAll) score += 30;
     if (seasons.length > 1) score += Math.min(30, seasons.length * 4);
     if (coversAll) score += 90;
-    if (RUS_AUDIO_RE.test(raw)) score += 22;
+    if (prefs.audio !== 'any' && releaseAudioMatches(raw, card, prefs.audio)) score += 22;
     if (isRussianOrigin(card)) score += 8;
     // Use the saved autoplay quality instead of a fixed 1080p bias: a 4K
     // preference must be able to pick a 4K season pack.  A per-series
     // override wins over the global choice.
-    score += qualityPreferenceScore(text, autoplayPrefsFor(card).quality);
+    score += qualityPreferenceScore(text, prefs.quality);
     if (/bdremux|bluray|web-?dl|bdrip|hdtv|dvdrip/i.test(text)) score += 5;
     if (/\b3d\b/i.test(text)) score -= 30;
     score += Math.min(28, Math.log(seeds + 1) * 7);
@@ -2653,11 +2785,41 @@
   var prefsAsking = false;
   var prefsWaiters = [];
 
+  // The first three entries keep their historical values.  Every other
+  // language is appended from LANGUAGE_DEFS so the voice-over picker covers
+  // the languages trackers actually tag in release names.
   var AUDIO_PREFS = [
-    { value: 'ru', title: 'Русская озвучка', subtitle: 'Дубляж, многоголосая или одноголосая' },
-    { value: 'original', title: 'Оригинальная дорожка', subtitle: 'Без русской озвучки' },
+    { value: 'ru', title: 'Русская', subtitle: 'Дубляж, многоголосая или одноголосая' },
+    { value: 'original', title: 'Оригинальная дорожка', subtitle: 'Язык оригинала' },
     { value: 'any', title: 'Любая', subtitle: 'Главное — совпадение названия' }
   ];
+
+  var SUBTITLE_PREFS = [
+    { value: 'ru', title: 'Русские', subtitle: 'Русский язык' }
+  ];
+
+  (function () {
+    for (var i = 0; i < LANGUAGE_DEFS.length; i++) {
+      var def = LANGUAGE_DEFS[i];
+      if (def.code === 'ru') continue;
+      AUDIO_PREFS.push({
+        value: def.code,
+        title: def.title,
+        subtitle: 'Озвучка на этом языке (' + def.short + ')'
+      });
+      SUBTITLE_PREFS.push({
+        value: def.code,
+        title: def.title,
+        subtitle: 'Субтитры на этом языке (' + def.short + ')'
+      });
+    }
+    SUBTITLE_PREFS.push(
+      { value: 'original', title: 'Язык оригинала', subtitle: 'Как в оригинальной дорожке' },
+      { value: 'auto', title: 'Как в Lampa', subtitle: 'Настройка «Субтитры при старте»' },
+      { value: 'any', title: 'Любые доступные', subtitle: 'Первый подходящий трек' },
+      { value: 'none', title: 'Не включать', subtitle: 'Субтитры только вручную' }
+    );
+  })();
 
   var QUALITY_PREFS = [
     { value: '2160p', title: '4K / 2160p', subtitle: 'Максимальное качество, включая 8K' },
@@ -2681,7 +2843,7 @@
   ];
 
   function defaultAutoplayPrefs() {
-    return { audio: 'ru', quality: '1080p' };
+    return { audio: 'ru', subtitles: 'ru', quality: '1080p' };
   }
 
   function loadAutoplayPrefs() {
@@ -2693,23 +2855,32 @@
     if (!prefs || typeof prefs !== 'object') return null;
 
     var audio = String(prefs.audio || '');
+    var subtitles = String(prefs.subtitles || '');
     var quality = String(prefs.quality || '');
     var okAudio = false;
+    var okSubtitles = false;
     var okQuality = false;
     for (var i = 0; i < AUDIO_PREFS.length; i++) {
       if (AUDIO_PREFS[i].value === audio) okAudio = true;
+    }
+    for (var s = 0; s < SUBTITLE_PREFS.length; s++) {
+      if (SUBTITLE_PREFS[s].value === subtitles) okSubtitles = true;
     }
     for (var j = 0; j < QUALITY_PREFS.length; j++) {
       if (QUALITY_PREFS[j].value === quality) okQuality = true;
     }
     if (!okAudio || !okQuality) return null;
-    return { audio: audio, quality: quality };
+    // Settings saved before subtitle preferences existed keep working and
+    // inherit the previous Russian-first behaviour.
+    if (!okSubtitles) subtitles = 'ru';
+    return { audio: audio, subtitles: subtitles, quality: quality };
   }
 
   function saveAutoplayPrefs(prefs) {
     try {
       localStorage.setItem(AUTOPLAY_PREFS_KEY, JSON.stringify({
         audio: prefs.audio,
+        subtitles: prefs.subtitles,
         quality: prefs.quality
       }));
     } catch (e) {}
@@ -2735,6 +2906,14 @@
     value = String(value || '');
     for (var i = 0; i < AUDIO_PREFS.length; i++) {
       if (AUDIO_PREFS[i].value === value) return true;
+    }
+    return false;
+  }
+
+  function autoplaySubtitlesValid(value) {
+    value = String(value || '');
+    for (var i = 0; i < SUBTITLE_PREFS.length; i++) {
+      if (SUBTITLE_PREFS[i].value === value) return true;
     }
     return false;
   }
@@ -2826,6 +3005,10 @@
         if (autoplayAudioValid(patch.audio)) current.audio = String(patch.audio);
         else delete current.audio;
       }
+      if (Object.prototype.hasOwnProperty.call(patch, 'subtitles')) {
+        if (autoplaySubtitlesValid(patch.subtitles)) current.subtitles = String(patch.subtitles);
+        else delete current.subtitles;
+      }
       if (Object.prototype.hasOwnProperty.call(patch, 'quality')) {
         if (autoplayQualityValid(patch.quality)) current.quality = String(patch.quality);
         else delete current.quality;
@@ -2833,7 +3016,8 @@
       if (Object.prototype.hasOwnProperty.call(patch, 'auto')) {
         current.auto = Boolean(patch.auto);
       }
-      if (current.audio || current.quality || typeof current.auto === 'boolean') {
+      if (current.audio || current.subtitles || current.quality ||
+          typeof current.auto === 'boolean') {
         map[key] = current;
       } else {
         delete map[key];
@@ -2865,6 +3049,7 @@
     var override = autoplayTitleOverride(kind, card);
     if (override) {
       if (autoplayAudioValid(override.audio)) prefs.audio = String(override.audio);
+      if (autoplaySubtitlesValid(override.subtitles)) prefs.subtitles = String(override.subtitles);
       if (autoplayQualityValid(override.quality)) prefs.quality = String(override.quality);
     }
     return prefs;
@@ -2878,10 +3063,20 @@
   }
 
   function audioPrefTitle(value) {
-    for (var i = 0; i < AUDIO_PREFS.length; i++) {
-      if (AUDIO_PREFS[i].value === value) return AUDIO_PREFS[i].title;
-    }
-    return 'Русская озвучка';
+    if (value === 'original') return 'Оригинал';
+    if (value === 'any') return 'Любая';
+    var def = languageDef(value);
+    if (def) return def.title;
+    return 'Русская';
+  }
+
+  function subtitlePrefTitle(value) {
+    if (value === 'none') return 'Не включать';
+    if (value === 'auto') return 'Как в Lampa';
+    if (value === 'original') return 'Язык оригинала';
+    if (value === 'any') return 'Любые доступные';
+    var def = languageDef(value);
+    return def ? def.title : 'Русские';
   }
 
   function qualityPrefTitle(value) {
@@ -2892,22 +3087,26 @@
   }
 
   function chooseAutoplayPref(kind, prefs, done) {
-    var source = kind === 'audio' ? AUDIO_PREFS : QUALITY_PREFS;
+    var source = kind === 'subtitles' ? SUBTITLE_PREFS :
+      (kind === 'audio' ? AUDIO_PREFS : QUALITY_PREFS);
+    var field = kind === 'subtitles' ? 'subtitles' : kind;
+    var title = kind === 'subtitles' ? 'Субтитры для автозапуска' :
+      (kind === 'audio' ? 'Озвучка для автозапуска' : 'Качество для автозапуска');
     var items = [];
     for (var i = 0; i < source.length; i++) {
       items.push({
         title: source[i].title,
         subtitle: source[i].subtitle,
         value: source[i].value,
-        selected: prefs[kind] === source[i].value
+        selected: prefs[field] === source[i].value
       });
     }
     showSelect(
-      kind === 'audio' ? 'Озвучка для автозапуска' : 'Качество для автозапуска',
+      title,
       items,
       function (choice) {
         if (!choice || !choice.value) return;
-        prefs[kind] = choice.value;
+        prefs[field] = choice.value;
         done(true);
       },
       function () { done(false); }
@@ -2918,14 +3117,18 @@
     var prefs = loadAutoplayPrefs() || defaultAutoplayPrefs();
     chooseAutoplayPref('audio', prefs, function (ok) {
       if (!ok) { done(null); return; }
-      chooseAutoplayPref('quality', prefs, function (ok2) {
+      chooseAutoplayPref('subtitles', prefs, function (ok2) {
         if (!ok2) { done(null); return; }
-        saveAutoplayPrefs(prefs);
-        toast(
-          'Автозапуск: ' + audioPrefTitle(prefs.audio) + ' · ' + qualityPrefTitle(prefs.quality),
-          4500
-        );
-        done(prefs);
+        chooseAutoplayPref('quality', prefs, function (ok3) {
+          if (!ok3) { done(null); return; }
+          saveAutoplayPrefs(prefs);
+          toast(
+            'Автозапуск: ' + audioPrefTitle(prefs.audio) + ' · ' +
+            subtitlePrefTitle(prefs.subtitles) + ' · ' + qualityPrefTitle(prefs.quality),
+            4500
+          );
+          done(prefs);
+        });
       });
     });
   }
@@ -2960,8 +3163,13 @@
       [
         {
           title: 'Озвучка: ' + audioPrefTitle(prefs.audio),
-          subtitle: 'Приоритет при выборе раздачи',
+          subtitle: 'Язык дорожки при выборе раздачи',
           action: 'audio'
+        },
+        {
+          title: 'Субтитры: ' + subtitlePrefTitle(prefs.subtitles),
+          subtitle: 'Язык субтитров при старте',
+          action: 'subtitles'
         },
         {
           title: 'Качество: ' + qualityPrefTitle(prefs.quality),
@@ -2970,7 +3178,7 @@
         },
         {
           title: 'Для конкретного сериала…',
-          subtitle: 'Своя озвучка, качество и автозапуск',
+          subtitle: 'Свои озвучка, субтитры, качество и автозапуск',
           action: 'series'
         },
         {
@@ -2992,6 +3200,14 @@
             if (ok) {
               saveAutoplayPrefs(prefs);
               toast('Озвучка: ' + audioPrefTitle(prefs.audio), 3000);
+            }
+            openAutoplaySettings();
+          });
+        } else if (choice.action === 'subtitles') {
+          chooseAutoplayPref('subtitles', prefs, function (ok) {
+            if (ok) {
+              saveAutoplayPrefs(prefs);
+              toast('Субтитры: ' + subtitlePrefTitle(prefs.subtitles), 3000);
             }
             openAutoplaySettings();
           });
@@ -3024,6 +3240,50 @@
     return shortText(title || (kind === 'series' ? 'Сериал' : 'Фильм'), 42);
   }
 
+  // Languages actually present in the torrent results already loaded for the
+  // open card.  Shown in the per-title dialog so the picker is grounded in
+  // what the trackers returned, not just a static list.
+  function detectedLanguageSummary() {
+    var counts = {};
+    var items = state.torrentItems || [];
+    for (var i = 0; i < items.length; i++) {
+      var raw = String(items[i] && items[i].element && items[i].element.Title || '');
+      var codes = releaseLanguageKeys(raw);
+      for (var j = 0; j < codes.length; j++) {
+        counts[codes[j]] = (counts[codes[j]] || 0) + 1;
+      }
+    }
+    var codes = Object.keys(counts);
+    if (!codes.length) return '';
+    var priority = { ru: 0, uk: 1, en: 2 };
+    codes.sort(function (a, b) {
+      var pa = priority[a] === undefined ? 10 : priority[a];
+      var pb = priority[b] === undefined ? 10 : priority[b];
+      if (pa !== pb) return pa - pb;
+      return counts[b] - counts[a];
+    });
+    var parts = [];
+    for (var k = 0; k < codes.length && k < 8; k++) {
+      var def = languageDef(codes[k]);
+      if (def) parts.push(def.title + ' (' + counts[codes[k]] + ')');
+    }
+    return parts.join(', ');
+  }
+
+  function autoplayAudioTitleSub(overrideValue, kind, foundLanguages) {
+    var text = autoplayAudioValid(overrideValue)
+      ? 'Своя настройка для этого ' + (kind === 'series' ? 'сериала' : 'фильма')
+      : 'Как в общих настройках';
+    if (foundLanguages) text += ' · в раздачах: ' + shortText(foundLanguages, 90);
+    return text;
+  }
+
+  function autoplaySubtitlesTitleSub(overrideValue, kind) {
+    return autoplaySubtitlesValid(overrideValue)
+      ? 'Своя настройка для этого ' + (kind === 'series' ? 'сериала' : 'фильма')
+      : 'Как в общих настройках';
+  }
+
   function openTitleAutoplaySettings(kind, card, done) {
     kind = autoplayKindOf(card, kind);
     card = card || {};
@@ -3035,13 +3295,17 @@
     var override = autoplayTitleOverride(kind, card) || {};
     var effective = autoplayPrefsFor(card, kind);
     var auto = kind === 'series' ? seriesAutoplayEnabled(card) : true;
+    var foundLanguages = detectedLanguageSummary();
     var items = [
       {
         title: 'Озвучка: ' + audioPrefTitle(effective.audio),
-        subtitle: autoplayAudioValid(override.audio)
-          ? 'Своя настройка для этого ' + (kind === 'series' ? 'сериала' : 'фильма')
-          : 'Как в общих настройках',
+        subtitle: autoplayAudioTitleSub(override.audio, kind, foundLanguages),
         action: 'audio'
+      },
+      {
+        title: 'Субтитры: ' + subtitlePrefTitle(effective.subtitles),
+        subtitle: autoplaySubtitlesTitleSub(override.subtitles, kind),
+        action: 'subtitles'
       },
       {
         title: 'Качество: ' + qualityPrefTitle(effective.quality),
@@ -3068,7 +3332,7 @@
       },
       {
         title: 'Сбросить для этого ' + (kind === 'series' ? 'сериала' : 'фильма'),
-        subtitle: 'Вернуть общие озвучку и качество',
+        subtitle: 'Вернуть общие озвучку, субтитры и качество',
         action: 'reset'
       },
       { title: 'Закрыть', action: 'close' }
@@ -3084,6 +3348,17 @@
               autoplayTitleSet(kind, card, { audio: effective.audio });
               toast('Озвучка для «' + autoplayTitleText(kind, card) + '»: ' +
                 audioPrefTitle(effective.audio), 3500);
+            }
+            openTitleAutoplaySettings(kind, card, done);
+          });
+          return;
+        }
+        if (choice.action === 'subtitles') {
+          chooseAutoplayPref('subtitles', effective, function (ok) {
+            if (ok) {
+              autoplayTitleSet(kind, card, { subtitles: effective.subtitles });
+              toast('Субтитры для «' + autoplayTitleText(kind, card) + '»: ' +
+                subtitlePrefTitle(effective.subtitles), 3500);
             }
             openTitleAutoplaySettings(kind, card, done);
           });
@@ -3151,7 +3426,11 @@
         };
         var prefs = autoplayPrefsFor(card, 'series');
         var auto = seriesAutoplayEnabled(card);
-        var parts = [audioPrefTitle(prefs.audio), qualityPrefTitle(prefs.quality)];
+        var parts = [
+          audioPrefTitle(prefs.audio),
+          subtitlePrefTitle(prefs.subtitles),
+          qualityPrefTitle(prefs.quality)
+        ];
         if (!auto) parts.push('автозапуск выключен');
         items.push({
           title: item.title || item.name || 'Без названия',
@@ -4642,6 +4921,7 @@
     rel: '',
     token: '',
     url: '',
+    card: null,
     audioIndex: null,
     audio: [],
     subtitles: [],
@@ -4701,50 +4981,70 @@
   function localSubtitleLanguage(sub) {
     var text = String(
       (sub && (sub.lang || sub.language || sub.label || sub.name || sub.title)) || ''
-    ).toLowerCase();
-    if (/(?:^|[^a-zа-я])(?:rus|ru|russian|русск|рус)(?:[^a-zа-я]|$)/i.test(text)) return 'ru';
-    if (/(?:^|[^a-zа-я])(?:ukr|uk|ukrainian|укр)(?:[^a-zа-я]|$)/i.test(text)) return 'uk';
-    if (/(?:^|[^a-zа-я])(?:eng|en|english|англ)(?:[^a-zа-я]|$)/i.test(text)) return 'en';
-    return '';
+    );
+    return languageCodeFromText(text);
   }
 
   function localSubtitleLooksForeign(sub) {
-    return localSubtitleLanguage(sub) === 'en';
+    var lang = localSubtitleLanguage(sub);
+    return Boolean(lang) && lang !== 'ru' && lang !== 'uk';
   }
 
-  // Return the track that should be selected when a local file starts.
-  // Russian/Ukrainian tracks win, then the last track remembered for this
-  // title, then Lampa's configured subtitle language.  An untagged single
-  // sidecar is treated as the file's own subtitle rather than ignored.
-  function localPickSubtitle(list) {
+  // Return the track that should be selected when a local file starts.  The
+  // language chosen in the autoplay settings wins; a remembered track is used
+  // when its language matches (or when the setting is automatic).  Russian
+  // and Ukrainian remain the fallback, then Lampa's own subtitle setting.  An
+  // untagged single sidecar is treated as the file's own subtitle.
+  function localPickSubtitle(list, card) {
     if (!list || !list.length) return -1;
+    card = card || localPlayback.card || null;
+    var prefs = autoplayPrefsFor(card);
+    var pref = String(prefs.subtitles || 'ru');
+    if (pref === 'none') return -2;
+
     localSubtitleMemoryLoad();
     var remembered = localPlayback.subtitleKey
       ? localSubtitleMemory[localPlayback.subtitleKey] : null;
     var rememberedLabel = remembered && remembered.label
       ? normalizeText(remembered.label) : '';
     var i;
+    var rememberedIndex = -1;
     if (rememberedLabel) {
       for (i = 0; i < list.length; i++) {
-        if (normalizeText(list[i] && list[i].label) === rememberedLabel) {
-          if (list[i] && list[i].forced) {
-            // An old build auto-selected a signs/forced track and remembered
-            // it.  Do not keep doing that while a full track exists.
-            var hasFull = false;
-            for (var j = 0; j < list.length; j++) {
-              if (!(list[j] && list[j].forced)) { hasFull = true; break; }
-            }
-            if (hasFull) break;
+        if (normalizeText(list[i] && list[i].label) !== rememberedLabel) continue;
+        if (list[i] && list[i].forced) {
+          // An old build auto-selected a signs/forced track and remembered
+          // it.  Do not keep doing that while a full track exists.
+          var hasFull = false;
+          for (var j = 0; j < list.length; j++) {
+            if (!(list[j] && list[j].forced)) { hasFull = true; break; }
           }
-          return i;
+          if (hasFull) break;
         }
+        rememberedIndex = i;
+        break;
       }
     }
+
+    var want = '';
+    if (pref === 'original') want = originalLanguageOf(card);
+    else if (pref !== 'auto' && pref !== 'any') want = pref;
+
+    // A remembered manual choice is kept only while it does not contradict an
+    // explicit language preference.
+    if (rememberedIndex >= 0) {
+      if (pref === 'auto' || pref === 'any') return rememberedIndex;
+      var rememberedLang = localSubtitleLanguage(list[rememberedIndex]);
+      if (!want || !rememberedLang || rememberedLang === want) return rememberedIndex;
+    }
+
+    var byLang = {};
     var firstRu = -1;
     var firstUk = -1;
     var firstUntagged = -1;
     var firstForced = -1;
     var firstText = -1;
+    var firstForeign = -1;
     for (i = 0; i < list.length; i++) {
       if (list[i] && list[i].forced) {
         if (firstForced < 0) firstForced = i;
@@ -4752,10 +5052,42 @@
       }
       if (firstText < 0) firstText = i;
       var lang = localSubtitleLanguage(list[i]);
+      if (lang) {
+        if (byLang[lang] === undefined) byLang[lang] = i;
+        if (lang !== 'ru' && lang !== 'uk' && firstForeign < 0) firstForeign = i;
+      } else if (firstUntagged < 0) {
+        firstUntagged = i;
+      }
       if (lang === 'ru' && firstRu < 0) firstRu = i;
       else if (lang === 'uk' && firstUk < 0) firstUk = i;
-      else if (!lang && firstUntagged < 0) firstUntagged = i;
     }
+
+    if (want && byLang[want] !== undefined) return byLang[want];
+    // Original track with an unknown language: the first non-Russian full
+    // track is the closest available match.
+    if (pref === 'original' && !want && firstForeign >= 0) return firstForeign;
+
+    if (pref === 'any') {
+      if (firstText >= 0) return firstText;
+      return firstForced >= 0 ? firstForced : -1;
+    }
+
+    if (pref === 'auto') {
+      var start = false;
+      try { start = Boolean(Lampa.Storage.field('subtitles_start')); } catch (e) {}
+      if (!start) return -1;
+      var code = 'ru';
+      try { code = Lampa.Storage.field('subtitles_lang') || 'auto'; } catch (e) {}
+      if (code === 'auto') {
+        try { code = Lampa.Storage.get('language', 'ru'); } catch (e) {}
+      }
+      code = normalizeLanguageCode(code) || String(code || '').toLowerCase().slice(0, 2);
+      if (byLang[code] !== undefined) return byLang[code];
+      if (code === 'ru') return firstRu;
+      if (code === 'uk') return firstUk;
+      return firstUntagged >= 0 ? firstUntagged : (firstText >= 0 ? firstText : -1);
+    }
+
     if (firstRu >= 0) return firstRu;
     if (firstUk >= 0) return firstUk;
     if (firstText < 0) {
@@ -4769,21 +5101,7 @@
     if (list.length === 1 && firstUntagged === 0 && !localSubtitleLooksForeign(list[0])) {
       return 0;
     }
-    var start = false;
-    try { start = Boolean(Lampa.Storage.field('subtitles_start')); } catch (e) {}
-    if (!start) return -1;
-    var code = 'ru';
-    try { code = Lampa.Storage.field('subtitles_lang') || 'auto'; } catch (e) {}
-    if (code === 'auto') {
-      try { code = Lampa.Storage.get('language', 'ru'); } catch (e) {}
-    }
-    code = String(code || '').toLowerCase().slice(0, 2);
-    if (code === 'ru') return firstRu;
-    if (code === 'uk') return firstUk;
-    for (i = 0; i < list.length; i++) {
-      if (localSubtitleLanguage(list[i]) === code) return i;
-    }
-    return firstUntagged >= 0 ? firstUntagged : 0;
+    return firstUntagged >= 0 ? firstUntagged : -1;
   }
 
   function localUnhideSubtitleCue() {
@@ -4803,10 +5121,26 @@
     return true;
   }
 
+  function localDisableSubtitles() {
+    try {
+      var video = Lampa.PlayerVideo.video();
+      var subs = video && video.customSubs;
+      for (var i = 0; subs && i < subs.length; i++) {
+        subs[i].mode = 'disabled';
+        subs[i].selected = false;
+      }
+      Lampa.PlayerVideo.render().find('.player-video__subtitles').addClass('hide');
+    } catch (e) {}
+  }
+
   function localAutoSelectSubtitle(list, expected) {
     if (!list || !list.length) return;
     expected = expected || list;
-    var target = localPickSubtitle(list);
+    var target = localPickSubtitle(list, localPlayback.card);
+    if (target === -2) {
+      localDisableSubtitles();
+      return;
+    }
     if (target < 0) return;
     var tries = 0;
     function attempt() {
@@ -4996,9 +5330,15 @@
       '&token=' + encodeURIComponent(token);
   }
 
+  function localLanguageLabel(code) {
+    var normalized = normalizeLanguageCode(code);
+    if (normalized) return languageDef(normalized).title;
+    return String(code || '').toUpperCase();
+  }
+
   function localAudioTitle(track, index) {
-    var lang = String(track.language || '').toUpperCase();
-    var title = String(track.title || '').trim();
+    var lang = localLanguageLabel(track.language);
+    var title = String(track.title || track.handler_name || track.name || '').trim();
     var codec = String(track.codec || '').toUpperCase();
     var channels = Number(track.channels) || 0;
     var parts = [];
@@ -5008,9 +5348,38 @@
     return parts.join(' · ') || ('Дорожка ' + (index + 1));
   }
 
-  function pickLocalAudio(audio) {
+  // Lampa's own track menu renders "number / language / label" and only
+  // falls back to name when language is empty.  Our items therefore carry the
+  // human-readable voice-over title in language (a track tag, not a code), so
+  // a file with "Wakanim"/"Anilibria" tracks no longer shows "01 / rus".
+  function pickLocalAudio(audio, card) {
     var list = audio || [];
-    for (var i = 0; i < list.length; i++) {
+    card = card || localPlayback.card || null;
+    var prefs = autoplayPrefsFor(card);
+    var pref = String(prefs.audio || 'ru');
+    if (pref === 'any') {
+      for (var a = 0; a < list.length; a++) {
+        if (String(list[a].language || '').toLowerCase().match(/^(rus|ru)$/)) return list[a].index;
+      }
+      return list.length ? list[0].index : null;
+    }
+    var want = pref === 'original' ? originalLanguageOf(card) : pref;
+    var i;
+    if (want) {
+      for (i = 0; i < list.length; i++) {
+        if (languageCodeFromText(list[i].language) === want) return list[i].index;
+      }
+    }
+    if (pref === 'original') {
+      // Unknown original language: the first non-Russian track is the best
+      // guess, otherwise the first track.
+      for (i = 0; i < list.length; i++) {
+        var code = languageCodeFromText(list[i].language);
+        if (code && code !== 'ru') return list[i].index;
+      }
+      return list.length ? list[0].index : null;
+    }
+    for (i = 0; i < list.length; i++) {
       var lang = String(list[i].language || '').toLowerCase();
       if (lang === 'rus' || lang === 'ru') return list[i].index;
     }
@@ -5478,7 +5847,9 @@
       var item = {
         title: title,
         name: title,
-        language: track.language || '',
+        // Lampa's track menu prefers language over name, so put the readable
+        // voice-over name here instead of the bare ISO code.
+        language: title,
         selected: trackIndex === Number(currentIndex),
         ignore_translate: true
       };
@@ -5707,6 +6078,7 @@
       direct: option.direct === true,
       forceEncode: option.direct !== true,
       audioIndex: localPlayback.audioIndex,
+      card: localPlayback.card,
       sidecars: localPlayback.sidecars || []
     }, function (err, source) {
       localPlayback.switching = false;
@@ -5768,6 +6140,7 @@
     // Keep the audio/subtitle context in sync with the episode that is about
     // to play.  Without this the audio switch and the subtitle restore used
     // the previous episode's file after a playlist transition.
+    localPlayback.card = item.card || localPlayback.card;
     var quality = applyLocalPlaybackSource(source);
     item.url = source.url;
     item.audio = source.audio;
@@ -5846,6 +6219,7 @@
       return;
     }
     resolveLocalSource(item._localKind || 'series', item._localRel, token, {
+      card: item.card,
       sidecars: item._localSidecars || []
     }, function (err, source) {
       if (err || !source) {
@@ -5862,6 +6236,7 @@
 
   function startLocalLampa(source, meta) {
     meta = meta || {};
+    localPlayback.card = meta.card || null;
     var quality = applyLocalPlaybackSource(source);
     localPlayback.subtitleKey = localSubtitleMemoryKey(source.kind, meta, source);
     var data = {
@@ -5961,7 +6336,7 @@
         if (wantDirect) {
           var directIndex = (options.audioIndex !== null && options.audioIndex !== undefined)
             ? options.audioIndex
-            : (audio.length ? audio[0].index : null);
+            : pickLocalAudio(audio, options.card);
           callback(null, {
             kind: kind,
             rel: rel,
@@ -5984,7 +6359,7 @@
         }
         var audioIndex = (options.audioIndex !== null && options.audioIndex !== undefined)
           ? options.audioIndex
-          : pickLocalAudio(audio);
+          : pickLocalAudio(audio, options.card);
         var encodeWidth = Number(options.width) || maxWidth;
         if (sourceWidth) encodeWidth = Math.min(encodeWidth, sourceWidth);
         encodeWidth -= encodeWidth % 2;
@@ -6083,6 +6458,7 @@
     showEntryStatus('Готовлю видео…', { untilPlayer: true });
     resolveLocalSource(kind, rel, token, {
       sidecars: meta.sidecars || [],
+      card: meta.card || null,
       audioIndex: meta.audioIndex !== undefined ? meta.audioIndex : null,
       width: meta.width || null,
       direct: meta.direct === true
@@ -10307,6 +10683,7 @@
     var strong = 0;
     var russianStrong = 0;
     var foreignStrong = 0;
+    var prefStrong = 0;
     var qualityStrong = 0;
     var seedStrong = 0;
     var audioTagged = false;
@@ -10339,6 +10716,7 @@
       if (rus || foreign) audioTagged = true;
       if (rus) russianStrong++;
       if (foreign && !rus) foreignStrong++;
+      if (prefs.audio !== 'any' && releaseAudioMatches(raw, card, prefs.audio)) prefStrong++;
       if (qualityMatches(raw)) qualityStrong++;
     }
 
@@ -10380,6 +10758,8 @@
 
     if (prefs.audio === 'ru' && !isRussianOrigin(card) && russianStrong < 1) return false;
     if (prefs.audio === 'original' && !isRussianOrigin(card) && audioTagged && foreignStrong < 1) return false;
+    if (prefs.audio !== 'ru' && prefs.audio !== 'original' && prefs.audio !== 'any' &&
+        !isRussianOrigin(card) && audioTagged && prefStrong < 1) return false;
 
     if (context && context.season) {
       if (strong < 4) return false;
@@ -10678,22 +11058,33 @@
   }
 
   function audioPreferenceScore(raw, card, pref) {
-    var rusAudio = RUS_AUDIO_RE.test(raw);
-    var foreignAudio = FOREIGN_AUDIO_RE.test(raw);
+    pref = String(pref || 'ru');
+    if (pref === 'any') return 0;
+    var langs = releaseLanguageMap(raw);
+    var keys = releaseLanguageKeys(raw);
     var russianOrigin = isRussianOrigin(card);
 
-    if (pref === 'original') {
-      if (russianOrigin) return rusAudio ? 20 : 8;
-      if (rusAudio && foreignAudio) return 5;
-      if (rusAudio) return -30;
-      if (foreignAudio) return 25;
+    if (pref === 'ru') {
+      if (langs.ru) return 45;
+      if (russianOrigin) return 20;
+      if (keys.length) return -35;
       return 0;
     }
-    if (pref === 'any') return 0;
 
-    // Russian voice-over (default).
-    if (rusAudio) return 45;
-    if (foreignAudio) return -35;
+    if (pref === 'original') {
+      var original = originalLanguageOf(card);
+      if (russianOrigin) return langs.ru ? 20 : 8;
+      if (original && langs[original]) return 45;
+      if (!keys.length) return 18;
+      // A Russian-only release is a dub, not the original track.
+      if (langs.ru && keys.length === 1) return -30;
+      if (!langs.ru) return 25;
+      return 5;
+    }
+
+    if (langs[pref]) return 45;
+    if (!keys.length && originalLanguageOf(card) === pref) return 25;
+    if (keys.length) return -25;
     return 0;
   }
 
@@ -10874,17 +11265,12 @@
       return relevanceScore(item.element, state.card) >= 0.5;
     }
 
-    if (prefs.audio === 'ru' && !isRussianOrigin(state.card)) {
-      var russian = items.filter(function (item) {
-        return usableAudio(item) && RUS_AUDIO_RE.test(String(item.element && item.element.Title || ''));
+    if (prefs.audio !== 'any') {
+      var audioPreferred = items.filter(function (item) {
+        return usableAudio(item) &&
+          releaseAudioMatches(String(item.element && item.element.Title || ''), state.card, prefs.audio);
       });
-      if (russian.length) items = russian;
-    } else if (prefs.audio === 'original' && !isRussianOrigin(state.card)) {
-      var originalAudio = items.filter(function (item) {
-        var raw = String(item.element && item.element.Title || '');
-        return usableAudio(item) && FOREIGN_AUDIO_RE.test(raw) && !RUS_AUDIO_RE.test(raw);
-      });
-      if (originalAudio.length) items = originalAudio;
+      if (audioPreferred.length) items = audioPreferred;
     }
 
     // Now that only relevant releases are left, prefer ones that are actually
@@ -11866,6 +12252,17 @@
       buildSeasonPlan: buildSeasonPlan,
       currentTrackerPool: currentTrackerPool,
       collectSeriesPacks: collectSeriesPacks,
+      releaseLanguageMap: releaseLanguageMap,
+      releaseLanguageKeys: releaseLanguageKeys,
+      releaseAudioMatches: releaseAudioMatches,
+      audioPreferenceScore: audioPreferenceScore,
+      autoplayPrefsFor: autoplayPrefsFor,
+      localAudioTitle: localAudioTitle,
+      pickLocalAudio: pickLocalAudio,
+      localPickSubtitle: localPickSubtitle,
+      buildLocalVoiceovers: buildLocalVoiceovers,
+      openAutoplaySettings: openAutoplaySettings,
+      openTitleAutoplaySettings: openTitleAutoplaySettings,
       state: state
     };
     bind();

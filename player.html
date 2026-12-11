@@ -719,11 +719,28 @@
   // audio and subtitles
   // ------------------------------------------------------------------
 
+  var AUDIO_LANG_NAMES = {
+    ru: 'Русский', rus: 'Русский',
+    uk: 'Украинский', ukr: 'Украинский',
+    en: 'Английский', eng: 'Английский',
+    pl: 'Польский', pol: 'Польский',
+    de: 'Немецкий', ger: 'Немецкий', deu: 'Немецкий',
+    fr: 'Французский', fre: 'Французский', fra: 'Французский',
+    es: 'Испанский', spa: 'Испанский',
+    it: 'Итальянский', ita: 'Итальянский',
+    pt: 'Португальский', por: 'Португальский',
+    tr: 'Турецкий', tur: 'Турецкий',
+    ja: 'Японский', jpn: 'Японский',
+    ko: 'Корейский', kor: 'Корейский',
+    zh: 'Китайский', chi: 'Китайский', zho: 'Китайский'
+  };
+
   function trackLabel(track, index) {
     var parts = [];
-    var lang = String(track.language || '').toUpperCase();
-    if (lang && lang !== 'UND') parts.push(lang);
+    var code = String(track.language || '').toLowerCase();
+    var lang = AUDIO_LANG_NAMES[code] || String(track.language || '').toUpperCase();
     if (track.title) parts.push(track.title);
+    if (lang && lang !== 'UND') parts.push(lang);
     parts.push(track.codec || 'audio');
     if (track.channels) parts.push(track.channels + ' ch');
     return parts.join(' · ') || ('Дорожка ' + (index + 1));

@@ -3836,7 +3836,7 @@ def probe_media(path):
     # ``p5`` also lists forced tracks.  They are kept out of automatic
     # selection (a forced track only translates signs/foreign dialogue), but
     # a file that has nothing else must still offer them in the menu.
-    cache_key = "%s|%d|%d|p5" % (str(path), size, mtime)
+    cache_key = "%s|%d|%d|p6" % (str(path), size, mtime)
     _load_probe_cache()
     with _probe_lock:
         cached = _probe_cache.get(cache_key)
@@ -3901,7 +3901,12 @@ def probe_media(path):
             "codec": str(audio.get("codec_name") or "").lower(),
             "channels": int(audio.get("channels") or 0),
             "language": str((audio.get("tags") or {}).get("language") or "").lower(),
-            "title": (audio.get("tags") or {}).get("title") or "",
+            "title": (
+                (audio.get("tags") or {}).get("title")
+                or (audio.get("tags") or {}).get("handler_name")
+                or (audio.get("tags") or {}).get("name")
+                or ""
+            ),
         }
         for audio in audios
     ]
