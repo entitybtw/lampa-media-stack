@@ -47,6 +47,14 @@ JELLYFIN_PORT="8096"
 EXTERNAL_RECORDS=""
 EXTERNAL_FIREWALL="0"
 EXTERNAL_ADDRESSES_INPUT="${LAMPA_EXTERNAL_ADDRESSES:-}"
+# When every external service is published through the Lampa port (nginx
+# proxies /api, /torr and /jackett), the installer only needs one forwarded
+# port.  Persisted under <root>/secrets/external-slugs.conf.
+EXTERNAL_SLUG_MODE="0"
+EXTERNAL_SLUG_API="/api"
+EXTERNAL_SLUG_TORRSERVER="/torr"
+EXTERNAL_SLUG_JACKETT="/jackett"
+EXTERNAL_SLUGS_INPUT="${LAMPA_EXTERNAL_SLUGS:-}"
 INSTALL_JELLYFIN="0"
 MOVIES_DIR=""
 SERIES_DIR=""
@@ -1548,9 +1556,8 @@ install_lampa_nginx() {
   mkdir -p "$ROOT/lampa"
   if [ -f "$SRC/lampa/nginx.conf" ]; then
     cp "$SRC/lampa/nginx.conf" "$ROOT/lampa/nginx.conf"
-    return 0
-  fi
-  cat >"$ROOT/lampa/nginx.conf" <<'EOF'
+  else
+    cat >"$ROOT/lampa/nginx.conf" <<'EOF'
 server {
     listen 80;
     server_name _;
@@ -1585,6 +1592,9 @@ server {
     }
 }
 EOF
+  fi
+  update_lampa_nginx_slugs
+  reload_lampa_nginx
 }
 
 LAMPA_OVERRIDE_MARKER="# Managed by install.sh: Lampa was removed."
@@ -3730,6 +3740,327 @@ save_external_addresses() {
   chmod 600 "$_sea_file" 2>/dev/null || true
 }
 
+external_slugs_file() {
+  printf '%s/secrets/external-slugs.conf' "$ROOT"
+}
+
+normalize_external_slug() {
+  _nes=$(printf '%s' "${1:-}" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  case "$_nes" in
+    ''|/*) ;;
+    *) _nes="/$_nes" ;;
+  esac
+  _nes=${_nes%/}
+  case "$_nes" in
+    ''|/) return 1 ;;
+    *..*) return 1 ;;
+    *//*) return 1 ;;
+    *[!A-Za-z0-9._~/-]*) return 1 ;;
+  esac
+  printf '%s\n' "$_nes"
+}
+
+# Parse "/api,/torr,/jackett" or "api=/api,torr=/torr,jackett=/jackett" into
+# "api|torrserver|jackett".
+parse_external_slugs() {
+  _pes=$(printf '%s' "${1:-}" | tr -d '\r')
+  case "$_pes" in
+    *=*)
+      _pes_api=""
+      _pes_torr=""
+      _pes_jackett=""
+      for _pes_item in $(printf '%s' "$_pes" | tr ',;|' '   '); do
+        _pes_name=${_pes_item%%=*}
+        _pes_value=${_pes_item#*=}
+        [ "$_pes_name" != "$_pes_item" ] || return 1
+        case "$_pes_name" in
+          api|media|media_api) _pes_api=$_pes_value ;;
+          torr|torrserver|ts) _pes_torr=$_pes_value ;;
+          jackett|jack|indexer) _pes_jackett=$_pes_value ;;
+          *) return 1 ;;
+        esac
+      done
+      ;;
+    *)
+      # shellcheck disable=SC2086
+      set -- $(printf '%s' "$_pes" | tr ',;|' '   ')
+      [ "$#" -eq 3 ] || return 1
+      _pes_api=$1
+      _pes_torr=$2
+      _pes_jackett=$3
+      ;;
+  esac
+  _pes_api=$(normalize_external_slug "$_pes_api") || return 1
+  _pes_torr=$(normalize_external_slug "$_pes_torr") || return 1
+  _pes_jackett=$(normalize_external_slug "$_pes_jackett") || return 1
+  [ "$_pes_api" != "$_pes_torr" ] || return 1
+  [ "$_pes_api" != "$_pes_jackett" ] || return 1
+  [ "$_pes_torr" != "$_pes_jackett" ] || return 1
+  printf '%s|%s|%s\n' "$_pes_api" "$_pes_torr" "$_pes_jackett"
+}
+
+load_external_slugs() {
+  EXTERNAL_SLUG_MODE="0"
+  EXTERNAL_SLUG_API="/api"
+  EXTERNAL_SLUG_TORRSERVER="/torr"
+  EXTERNAL_SLUG_JACKETT="/jackett"
+  _les_file=$(external_slugs_file)
+  [ -f "$_les_file" ] || return 0
+  _les_line=$(awk '!/^[[:space:]]*#/ && NF {
+    sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "");
+    print; exit
+  }' "$_les_file")
+  [ -n "$_les_line" ] || return 0
+  case "$_les_line" in
+    0\|*) return 0 ;;
+    1\|*) _les_value=${_les_line#1|} ;;
+    *) _les_value=$_les_line ;;
+  esac
+  _les_parsed=$(parse_external_slugs "$_les_value" 2>/dev/null || true)
+  [ -n "$_les_parsed" ] || return 0
+  EXTERNAL_SLUG_API=${_les_parsed%%|*}
+  _les_rest=${_les_parsed#*|}
+  EXTERNAL_SLUG_TORRSERVER=${_les_rest%%|*}
+  EXTERNAL_SLUG_JACKETT=${_les_rest##*|}
+  EXTERNAL_SLUG_MODE="1"
+}
+
+save_external_slugs() {
+  _ses_file=$(external_slugs_file)
+  [ -d "$(dirname "$_ses_file")" ] || return 0
+  _ses_state="0"
+  [ "$EXTERNAL_SLUG_MODE" = "1" ] && _ses_state="1"
+  {
+    printf '# enabled|api|torrserver|jackett — path prefixes on the Lampa port\n'
+    printf '%s|%s|%s|%s\n' "$_ses_state" \
+      "$EXTERNAL_SLUG_API" "$EXTERNAL_SLUG_TORRSERVER" "$EXTERNAL_SLUG_JACKETT"
+  } >"$_ses_file.tmp" && mv -f "$_ses_file.tmp" "$_ses_file"
+  chmod 600 "$_ses_file" 2>/dev/null || true
+}
+
+# Value for MEDIA_EXTERNAL_SLUGS: "0" when off, "api,torr,jackett" when on.
+external_slugs_env() {
+  if [ "$EXTERNAL_SLUG_MODE" = "1" ]; then
+    printf '%s,%s,%s\n' "$EXTERNAL_SLUG_API" "$EXTERNAL_SLUG_TORRSERVER" "$EXTERNAL_SLUG_JACKETT"
+  else
+    printf '0\n'
+  fi
+}
+
+ask_external_slugs() {
+  _aes_explicit="0"
+  if [ -n "$EXTERNAL_SLUGS_INPUT" ]; then
+    _aes_explicit="1"
+    _aes_input=$EXTERNAL_SLUGS_INPUT
+    EXTERNAL_SLUGS_INPUT=""
+    _aes_lower=$(printf '%s' "$_aes_input" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    case "$_aes_lower" in
+      0|off|no|false|disable|disabled|нет|выкл)
+        EXTERNAL_SLUG_MODE="0"
+        ;;
+      1|on|yes|true|enable|enabled|да|вкл)
+        EXTERNAL_SLUG_MODE="1"
+        ;;
+      *)
+        _aes_parsed=$(parse_external_slugs "$_aes_input" 2>/dev/null || true)
+        if [ -n "$_aes_parsed" ]; then
+          EXTERNAL_SLUG_MODE="1"
+          EXTERNAL_SLUG_API=${_aes_parsed%%|*}
+          _aes_rest=${_aes_parsed#*|}
+          EXTERNAL_SLUG_TORRSERVER=${_aes_rest%%|*}
+          EXTERNAL_SLUG_JACKETT=${_aes_rest##*|}
+        else
+          warn2 "Недопустимые пути LAMPA_EXTERNAL_SLUGS: $_aes_input" \
+            "Invalid LAMPA_EXTERNAL_SLUGS paths: $_aes_input"
+        fi
+        ;;
+    esac
+  fi
+
+  _aes_has_external="0"
+  if [ -n "$EXTERNAL_RECORDS" ] && \
+     printf '%s\n' "$EXTERNAL_RECORDS" | awk -F'|' '$4 == "1" {found = 1} END {exit !found}'; then
+    _aes_has_external="1"
+  fi
+
+  if [ "$_aes_has_external" = "0" ]; then
+    # No external address means path prefixes have nothing to publish.
+    [ "$_aes_explicit" = "1" ] || EXTERNAL_SLUG_MODE="0"
+    save_external_slugs
+    return 0
+  fi
+
+  if [ "$NONINTERACTIVE" = "1" ]; then
+    save_external_slugs
+    return 0
+  fi
+
+  section "Внешний доступ: один порт" "External access: one port"
+  lprintf '  Сервисы можно открыть через тот же адрес и порт, что и Lampa:\n' \
+    '  The services can be published on the same address and port as Lampa:\n'
+  lprintf '  media-api — %s, TorrServer — %s, Jackett — %s.\n' \
+    '  media-api — %s, TorrServer — %s, Jackett — %s.\n' \
+    "$EXTERNAL_SLUG_API" "$EXTERNAL_SLUG_TORRSERVER" "$EXTERNAL_SLUG_JACKETT"
+  lprintf '  Тогда на роутере достаточно пробросить один порт Lampa.\n\n' \
+    '  Then forwarding the single Lampa port on the router is enough.\n\n'
+  _aes_default="n"
+  [ "$EXTERNAL_SLUG_MODE" = "1" ] && _aes_default="y"
+  if confirm2 "Публиковать сервисы по путям (один порт)?" \
+    "Publish the services under path prefixes (one port)?" "$_aes_default"; then
+    EXTERNAL_SLUG_MODE="1"
+    ask2 "  Пути media-api, TorrServer, Jackett [$EXTERNAL_SLUG_API,$EXTERNAL_SLUG_TORRSERVER,$EXTERNAL_SLUG_JACKETT]: " \
+      "  media-api, TorrServer, Jackett paths [$EXTERNAL_SLUG_API,$EXTERNAL_SLUG_TORRSERVER,$EXTERNAL_SLUG_JACKETT]: " \
+      "$EXTERNAL_SLUG_API,$EXTERNAL_SLUG_TORRSERVER,$EXTERNAL_SLUG_JACKETT"
+    _aes_parsed=$(parse_external_slugs "$ANSWER" 2>/dev/null || true)
+    if [ -n "$_aes_parsed" ]; then
+      EXTERNAL_SLUG_API=${_aes_parsed%%|*}
+      _aes_rest=${_aes_parsed#*|}
+      EXTERNAL_SLUG_TORRSERVER=${_aes_rest%%|*}
+      EXTERNAL_SLUG_JACKETT=${_aes_rest##*|}
+    else
+      warn2 "  Оставляю прежние пути." "  Keeping the previous paths."
+    fi
+  else
+    EXTERNAL_SLUG_MODE="0"
+  fi
+  save_external_slugs
+}
+
+# Rewrite the managed block in the Lampa nginx config.  The block is empty
+# when slug mode is off, so the same template is safe for LAN-only installs.
+update_lampa_nginx_slugs() {
+  _ulns_conf="$ROOT/lampa/nginx.conf"
+  [ -f "$_ulns_conf" ] || return 0
+  _ulns_block=""
+  if [ "$EXTERNAL_SLUG_MODE" = "1" ] && [ -n "$LAN_IP" ]; then
+    _ulns_block=$(cat <<EOF
+    # BEGIN media-stack external slugs
+    location = $EXTERNAL_SLUG_API { return 301 $EXTERNAL_SLUG_API/; }
+    location ^~ $EXTERNAL_SLUG_API/ {
+        proxy_pass http://$LAN_IP:$MEDIA_API_PORT/;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        client_max_body_size 1024m;
+    }
+    location = $EXTERNAL_SLUG_TORRSERVER { return 301 $EXTERNAL_SLUG_TORRSERVER/; }
+    location ^~ $EXTERNAL_SLUG_TORRSERVER/ {
+        proxy_pass http://$LAN_IP:$TORRSERVER_PORT/;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        client_max_body_size 1024m;
+    }
+    location = $EXTERNAL_SLUG_JACKETT { return 301 $EXTERNAL_SLUG_JACKETT/; }
+    # Jackett's own UI calls /api/v2.0/ absolutely, while media-api lives
+    # under the /api prefix.  The longer prefix wins, so the UI works too.
+    location = /api/v2.0 { return 301 /api/v2.0/; }
+    location ^~ /api/v2.0/ {
+        proxy_pass http://$LAN_IP:$JACKETT_PORT/api/v2.0/;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        client_max_body_size 64m;
+    }
+    location ^~ $EXTERNAL_SLUG_JACKETT/ {
+        proxy_pass http://$LAN_IP:$JACKETT_PORT/;
+        proxy_redirect ~^https?://[^/]+/(.*)$ $EXTERNAL_SLUG_JACKETT/\$1;
+        proxy_redirect ~^/(.*)$ $EXTERNAL_SLUG_JACKETT/\$1;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        client_max_body_size 64m;
+    }
+    # END media-stack external slugs
+EOF
+)
+  else
+    _ulns_block="    # BEGIN media-stack external slugs
+    # END media-stack external slugs"
+  fi
+  if python3 - "$_ulns_conf" "$_ulns_conf.tmp" "$_ulns_block" <<'PY'
+import sys
+
+path, tmp, block = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, encoding="utf-8") as handle:
+    lines = handle.read().splitlines()
+
+out = []
+skip = False
+inserted = False
+for line in lines:
+    stripped = line.strip()
+    if stripped == "# BEGIN media-stack external slugs":
+        skip = True
+        continue
+    if stripped == "# END media-stack external slugs":
+        skip = False
+        continue
+    if skip:
+        continue
+    if not inserted and stripped.startswith("location /"):
+        if block.strip():
+            out.extend(block.splitlines())
+        else:
+            out.extend(["    # BEGIN media-stack external slugs",
+                        "    # END media-stack external slugs"])
+        inserted = True
+    out.append(line)
+
+if not inserted:
+    while out and not out[-1].strip():
+        out.pop()
+    if out and out[-1].strip() == "}":
+        out.pop()
+    out.extend(block.splitlines() or ["    # BEGIN media-stack external slugs",
+                                      "    # END media-stack external slugs"])
+    out.append("}")
+
+with open(tmp, "w", encoding="utf-8") as handle:
+    handle.write("\n".join(out) + "\n")
+PY
+  then
+    mv -f "$_ulns_conf.tmp" "$_ulns_conf"
+  else
+    rm -f "$_ulns_conf.tmp"
+    warn2 "Не удалось обновить nginx Lampa для путей." \
+      "Could not update Lampa's nginx config for path prefixes."
+  fi
+}
+
+reload_lampa_nginx() {
+  command -v docker >/dev/null 2>&1 || return 0
+  [ "$(docker inspect -f '{{.State.Running}}' lampa 2>/dev/null || true)" = "true" ] || return 0
+  if ! docker exec lampa nginx -t >/dev/null 2>&1; then
+    warn2 "nginx Lampa не принял конфигурацию; перезапустите Lampa вручную." \
+      "Lampa's nginx rejected the configuration; restart Lampa manually."
+    return 0
+  fi
+  docker exec lampa nginx -s reload >/dev/null 2>&1 || true
+}
+
 # Normalize one address to "host|port".  Accepts host, host:port and a full
 # http(s) URL.  IPv6 literals are rejected because the rest of the installer
 # still assumes IPv4 or a DNS name.
@@ -3823,6 +4154,28 @@ external_display_url() {
 
 external_required_ports() {
   _erp_seen=""
+  if [ "$EXTERNAL_SLUG_MODE" = "1" ]; then
+    # Only the Lampa port (and any custom web port recorded for an external
+    # address) has to be forwarded; every service is behind a path prefix.
+    for _erp_port in "$LAMPA_PORT"; do
+      case " $_erp_seen " in
+        *" $_erp_port "*) continue ;;
+      esac
+      _erp_seen="$_erp_seen $_erp_port"
+      printf '%s\n' "$_erp_port"
+    done
+    if [ -n "$EXTERNAL_RECORDS" ]; then
+      printf '%s\n' "$EXTERNAL_RECORDS" | awk -F'|' '$4 == "1" {print $2}' |
+        while IFS= read -r _erp_port; do
+          case " $_erp_seen " in
+            *" $_erp_port "*) continue ;;
+          esac
+          _erp_seen="$_erp_seen $_erp_port"
+          printf '%s\n' "$_erp_port"
+        done
+    fi
+    return 0
+  fi
   for _erp_port in "$LAMPA_PORT" "$MEDIA_API_PORT" "$TORRSERVER_PORT"; do
     case " $_erp_seen " in
       *" $_erp_port "*) continue ;;
@@ -3958,6 +4311,11 @@ $_axa_record"
     lprintf '  Порт Jackett (%s) и qBittorrent (%s) нужны только для их веб-интерфейсов.\n\n' \
       '  Jackett (%s) and qBittorrent (%s) ports are only needed for their web UIs.\n\n' \
       "$JACKETT_PORT" "$QBITTORRENT_PORT"
+    if [ "$EXTERNAL_SLUG_MODE" != "1" ]; then
+      lprintf '  Режим путей (следующий вопрос) позволяет пробросить только порт Lampa (%s).\n\n' \
+        '  Path-prefix mode (the next question) lets you forward only the Lampa port (%s).\n\n' \
+        "$LAMPA_PORT"
+    fi
   fi
 
   if [ -n "$EXTERNAL_RECORDS" ] && command -v ufw >/dev/null 2>&1 && \
@@ -4754,6 +5112,7 @@ fresh_questionnaire() {
   fi
   ask_ports
   ask_external_addresses
+  ask_external_slugs
 
   MOVIES_DIR="$ROOT/content/movies"
   SERIES_DIR="$ROOT/content/series"
@@ -4982,6 +5341,7 @@ load_existing_settings() {
   fi
 
   load_external_addresses
+  load_external_slugs
 }
 
 step_server_ip() {
@@ -4995,6 +5355,7 @@ step_server_ip() {
 
 step_external() {
   ask_external_addresses
+  ask_external_slugs
 }
 
 step_ports() {
@@ -5303,6 +5664,7 @@ existing_questionnaire() {
   [ -n "$_ip" ] || _ip=$(detect_ip)
   ask_server_ip "$_ip"
   ask_external_addresses
+  ask_external_slugs
 
   section "Что сделать?" "What would you like to do?"
   tui_select "$(pick 'Что сделать?' 'What would you like to do?')" \
@@ -5369,6 +5731,7 @@ fresh_install() {
   log2 "Создаю каталоги..." "Creating directories..."
   mkdir -p "$ROOT"/api "$ROOT"/scripts "$ROOT"/secrets "$ROOT"/lampa/html/plugins
   save_external_addresses
+  save_external_slugs
   mkdir -p "$ROOT"/content "$ROOT"/content/.incoming
   mkdir -p "$ROOT"/jackett/config "$ROOT"/jackett/downloads
   mkdir -p "$ROOT"/qbittorrent/config "$ROOT"/jellyfin/config "$ROOT"/torrserver
@@ -5445,6 +5808,7 @@ fresh_install() {
   MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" MEDIA_EXTERNAL_ADDRESSES="$(external_addresses_csv)" \
     JACKETT_PORT="$JACKETT_PORT" \
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
+    MEDIA_EXTERNAL_SLUGS="$(external_slugs_env)" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
   start_media_api || true
@@ -5553,6 +5917,7 @@ existing_install() {
   MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" MEDIA_EXTERNAL_ADDRESSES="$(external_addresses_csv)" \
     JACKETT_PORT="$JACKETT_PORT" \
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
+    MEDIA_EXTERNAL_SLUGS="$(external_slugs_env)" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
   configure_jackett_admin_password "$ROOT" || true
@@ -5633,6 +5998,7 @@ settings_install() {
   MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" MEDIA_EXTERNAL_ADDRESSES="$(external_addresses_csv)" \
     JACKETT_PORT="$JACKETT_PORT" \
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
+    MEDIA_EXTERNAL_SLUGS="$(external_slugs_env)" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
   configure_jackett_admin_password "$ROOT" || true
@@ -5740,6 +6106,7 @@ update_install() {
   if MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" MEDIA_EXTERNAL_ADDRESSES="$(external_addresses_csv)" \
      JACKETT_PORT="$JACKETT_PORT" \
      TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
+     MEDIA_EXTERNAL_SLUGS="$(external_slugs_env)" \
      python3 "$ROOT/scripts/prepare-lampa.py"; then
     ok_line "setup.js обновлён: перезагрузите Lampa (Ctrl+F5)" \
       "setup.js updated: reload Lampa (Ctrl+F5)"
@@ -5856,8 +6223,13 @@ $EXTERNAL_RECORDS
 EOF
     if [ -n "$_ps_any" ]; then
       _ps_ports=$(external_required_ports | paste -sd',' - | sed 's/,/, /g')
-      printf '\n  %s\n' "$(pick "Для внешнего доступа пробросьте на роутере TCP: $_ps_ports" "For external access forward these TCP ports on the router: $_ps_ports")"
-      printf '  %s\n' "$(pick "Необязательно: Jackett $JACKETT_PORT и qBittorrent $QBITTORRENT_PORT — только для их интерфейсов." "Optional: Jackett $JACKETT_PORT and qBittorrent $QBITTORRENT_PORT are only needed for their web UIs.")"
+      if [ "$EXTERNAL_SLUG_MODE" = "1" ]; then
+        printf '\n  %s\n' "$(pick "Сервисы опубликованы по путям на порту Lampa: $EXTERNAL_SLUG_API/, $EXTERNAL_SLUG_TORRSERVER/, $EXTERNAL_SLUG_JACKETT/" "Services are published under paths on the Lampa port: $EXTERNAL_SLUG_API/, $EXTERNAL_SLUG_TORRSERVER/, $EXTERNAL_SLUG_JACKETT/")"
+        printf '  %s\n' "$(pick "Достаточно пробросить на роутере TCP: $_ps_ports" "Forwarding these TCP ports on the router is enough: $_ps_ports")"
+      else
+        printf '\n  %s\n' "$(pick "Для внешнего доступа пробросьте на роутере TCP: $_ps_ports" "For external access forward these TCP ports on the router: $_ps_ports")"
+        printf '  %s\n' "$(pick "Необязательно: Jackett $JACKETT_PORT и qBittorrent $QBITTORRENT_PORT — только для их интерфейсов." "Optional: Jackett $JACKETT_PORT and qBittorrent $QBITTORRENT_PORT are only needed for their web UIs.")"
+      fi
     fi
   fi
 
@@ -5948,6 +6320,9 @@ Useful environment variables:
   LAMPA_JACKETT_ADMIN_PASSWORD
                             Jackett admin password; "none" disables it
   LAMPA_EXTERNAL_ADDRESSES  Comma-separated external hosts (host or host:port)
+  LAMPA_EXTERNAL_SLUGS      Publish external services under paths on the Lampa
+                            port: 1 (defaults), 0 (off) or
+                            "/api,/torr,/jackett" (custom prefixes)
   LAMPA_SKIP_PORT_CHECK=1   Skip the preflight port check
   LAMPA_SHA256, TORRSERVER_SHA256, REPO_ARCHIVE_SHA256
                             Verify downloaded files when set

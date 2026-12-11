@@ -5030,7 +5030,7 @@ def hls_playlist_text(key, token, meta=None):
 
     def segment_url(index, name):
         return (
-            "/hls/segment?key=%s&index=%d&name=%s&token=%s"
+            "segment?key=%s&index=%d&name=%s&token=%s"
             % (
                 urllib.parse.quote(key), index,
                 urllib.parse.quote(name), urllib.parse.quote(token),
@@ -5043,7 +5043,7 @@ def hls_playlist_text(key, token, meta=None):
         "#EXT-X-TARGETDURATION:%d" % target,
         "#EXT-X-MEDIA-SEQUENCE:0",
         "#EXT-X-PLAYLIST-TYPE:EVENT",
-        '#EXT-X-MAP:URI="/hls/init?key=%s&token=%s"'
+        '#EXT-X-MAP:URI="init?key=%s&token=%s"'
         % (urllib.parse.quote(key), urllib.parse.quote(token)),
     ]
     for index, (duration, name) in enumerate(produced):
@@ -5073,7 +5073,7 @@ def hls_vod_playlist_text(key, token, meta=None):
         "#EXT-X-TARGETDURATION:%d" % target,
         "#EXT-X-MEDIA-SEQUENCE:0",
         "#EXT-X-PLAYLIST-TYPE:VOD",
-        '#EXT-X-MAP:URI="/hls/init?key=%s&token=%s"'
+        '#EXT-X-MAP:URI="init?key=%s&token=%s"'
         % (urllib.parse.quote(key), urllib.parse.quote(token)),
     ]
     for index in range(count):
@@ -5081,7 +5081,7 @@ def hls_vod_playlist_text(key, token, meta=None):
         name = _vod_segment_name(index)
         out.append("#EXTINF:%.6f," % value)
         out.append(
-            "/hls/segment?key=%s&index=%d&name=%s&token=%s"
+            "segment?key=%s&index=%d&name=%s&token=%s"
             % (
                 urllib.parse.quote(key), index,
                 urllib.parse.quote(name), urllib.parse.quote(token),

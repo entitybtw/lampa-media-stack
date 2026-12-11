@@ -139,7 +139,6 @@
   </div>
 </div>
 
-<script src="/hls.js"></script>
 <script>
 (function () {
   'use strict';
@@ -152,7 +151,12 @@
   // EMBED is null in standalone mode.
   var EMBED = window.__mediaPlayerEmbed || null;
   var root = (EMBED && EMBED.root) || document;
-  var apiBase = (EMBED && EMBED.apiBase) || '';
+  var apiBase = (EMBED && EMBED.apiBase) || (function () {
+    // Standalone: media-api may be published under a path prefix such as
+    // /api, so derive the prefix from /api/player instead of assuming root.
+    var match = String(location.pathname || '').match(/^(.*)\/player\/?$/);
+    return match ? (match[1] || '') : '';
+  })();
   var eventTarget = (EMBED && EMBED.eventTarget) || document;
   var params = new URLSearchParams((EMBED && EMBED.query) || location.search);
   var type = params.get('type') || 'movies';
@@ -440,8 +444,8 @@
     }
   }
 
-  // hls.js is loaded by the plugin host page when the player is embedded.
-  // Standalone /player already includes it through a <script> tag.
+  // hls.js is loaded lazily from media-api; the same path works for the
+  // standalone page and for the embedded player.
   function loadHlsScript(callback) {
     if (window.Hls) {
       callback(true);
@@ -535,7 +539,7 @@
   }
 
   function attachHls(key, at) {
-    if (!window.Hls && EMBED) {
+    if (!window.Hls) {
       loadHlsScript(function (ok) {
         if (!ok) {
           showMessage('Не удалось загрузить hls.js', true);
@@ -543,10 +547,6 @@
         }
         attachHls(key, at);
       });
-      return;
-    }
-    if (!window.Hls) {
-      showMessage('Не удалось загрузить hls.js', true);
       return;
     }
     var source = apiBase + '/hls/index.m3u8?key=' + encodeURIComponent(key) +

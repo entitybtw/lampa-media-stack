@@ -18,6 +18,13 @@ installer) or from the CLI:
   prepare-lampa.py --external lampa.example.org \\
       --external-service lampa.example.org=8099,8090,9117
 
+With ``--external-slugs /api,/torr,/jackett`` (or the
+``secrets/external-slugs.conf`` file written by the installer) every external
+hostname uses the Lampa web port for all services and reaches them through
+path prefixes.  The bundled Lampa nginx then proxies ``/api`` to media-api,
+``/torr`` to TorrServer and ``/jackett`` to Jackett, so no extra ports have to
+be forwarded.
+
 The script reads the API key from Jackett's ServerConfig.json, so the key is
 never hard-coded in this repository.
 """
@@ -34,6 +41,7 @@ HTML = ROOT / "lampa" / "html"
 INDEX = HTML / "index.html"
 SETUP = HTML / "setup.js"
 EXTERNAL_CONF = ROOT / "secrets" / "external-addresses.conf"
+EXTERNAL_SLUGS_CONF = ROOT / "secrets" / "external-slugs.conf"
 JACKETT_CONFIG = ROOT / "jackett" / "config" / "Jackett" / "ServerConfig.json"
 LAN_IP = os.environ.get("MEDIA_LAN_IP", "").strip()
 EXTERNAL_ADDRESSES = os.environ.get("MEDIA_EXTERNAL_ADDRESSES", "").strip()
@@ -41,7 +49,12 @@ JACKETT_PORT = os.environ.get("JACKETT_PORT", "9117").strip() or "9117"
 TORRSERVER_PORT = os.environ.get("TORRSERVER_PORT", "8090").strip() or "8090"
 MEDIA_API_PORT = os.environ.get("MEDIA_API_PORT", "8099").strip() or "8099"
 
+DEFAULT_SLUGS = ("/api", "/torr", "/jackett")
+EXTERNAL_SLUG_MODE = False
+EXTERNAL_SLUGS = DEFAULT_SLUGS
+
 HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
+SLUG_RE = re.compile(r"^/[A-Za-z0-9._~/-]+$")
 
 
 def valid_host(host):
@@ -90,6 +103,83 @@ def parse_service_ports(value):
     if any(port < 1 or port > 65535 for port in ports):
         return None
     return ports
+
+
+def normalize_slug(value):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if not text.startswith("/"):
+        text = "/" + text
+    text = text.rstrip("/")
+    if not text or text == "/":
+        return None
+    if not SLUG_RE.match(text):
+        return None
+    if ".." in text.replace("//", "/"):
+        return None
+    return text
+
+
+def parse_slugs(value):
+    """Return (api, torrserver, jackett) path prefixes or None.
+
+    Accepts ``/api,/torr,/jackett`` and ``api=/api,torr=/torr,jackett=/jackett``.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if "=" in text:
+        mapping = {}
+        for item in re.split(r"[,;|\s]+", text):
+            if not item:
+                continue
+            name, sep, path = item.partition("=")
+            if not sep:
+                return None
+            name = name.strip().lower()
+            if name in ("api", "media", "media_api"):
+                mapping["api"] = path
+            elif name in ("torr", "torrserver", "ts"):
+                mapping["torrserver"] = path
+            elif name in ("jackett", "jack", "indexer"):
+                mapping["jackett"] = path
+            else:
+                return None
+        parts = [mapping.get("api"), mapping.get("torrserver"), mapping.get("jackett")]
+    else:
+        parts = [part for part in re.split(r"[,;|\s]+", text) if part]
+        if len(parts) != 3:
+            return None
+    slugs = tuple(normalize_slug(part) for part in parts)
+    if any(not slug for slug in slugs) or len(set(slugs)) != 3:
+        return None
+    return slugs
+
+
+def read_slugs_conf():
+    """Read secrets/external-slugs.conf written by install.sh.
+
+    Format: ``enabled|api|torrserver|jackett`` (comments allowed).  A plain
+    ``/api|/torr|/jackett`` line is accepted as well.
+    """
+    if not EXTERNAL_SLUGS_CONF.exists():
+        return None
+    try:
+        lines = EXTERNAL_SLUGS_CONF.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) == 4 and parts[0] in ("0", "1"):
+            if parts[0] != "1":
+                return None
+            return parse_slugs(",".join(parts[1:]))
+        return parse_slugs("|".join(parts))
+    return None
 
 
 def read_external_conf():
@@ -230,6 +320,7 @@ CRITICAL_KEYS = (
     "torrserver_gts",
     "media_api_host",
     "media_api_port",
+    "media_api_path",
 )
 
 
@@ -238,9 +329,11 @@ def config_version(values, hosts):
         # Bump when the generated runtime logic changes.  It forces one
         # refresh of the critical keys in browsers that already stored the
         # previous (LAN-only) values.
-        "schema": 2,
+        "schema": 3,
         "critical": {key: values.get(key, "") for key in CRITICAL_KEYS},
         "hosts": hosts,
+        "slug_mode": EXTERNAL_SLUG_MODE,
+        "slugs": list(EXTERNAL_SLUGS) if EXTERNAL_SLUG_MODE else [],
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -263,6 +356,7 @@ def write_setup(key, hosts=None):
         "torrserver_gts": "true",
         "media_api_host": LAN_IP,
         "media_api_port": MEDIA_API_PORT,
+        "media_api_path": "",
     }
     if hosts is None:
         hosts = build_hosts()
@@ -270,6 +364,14 @@ def write_setup(key, hosts=None):
     body = json.dumps(values, ensure_ascii=False, indent=2)
     hosts_body = json.dumps(hosts, ensure_ascii=False, indent=2, sort_keys=True)
     critical = json.dumps(CRITICAL_KEYS, ensure_ascii=False)
+    slugs = json.dumps(
+        {
+            "api": EXTERNAL_SLUGS[0] if EXTERNAL_SLUG_MODE else "",
+            "torrserver": EXTERNAL_SLUGS[1] if EXTERNAL_SLUG_MODE else "",
+            "jackett": EXTERNAL_SLUGS[2] if EXTERNAL_SLUG_MODE else "",
+        },
+        ensure_ascii=False,
+    )
     version = config_version(values, hosts)
     content = """/* Auto-generated by media-stack. Re-run prepare-lampa.py after changing the IP, external addresses or Jackett key. */
 (function () {
@@ -279,9 +381,17 @@ def write_setup(key, hosts=None):
   var hosts = %s;
   var critical = %s;
   var defaultPorts = { api: %d, torrserver: %d, jackett: %d };
+  var slugMode = %s;
+  var slugs = %s;
+  var lanHost = %s;
   var here = "";
+  var pageHost = "";
+  var pagePort = "80";
   try {
     here = String(window.location.hostname || "").toLowerCase();
+    pageHost = String(window.location.host || here);
+    pagePort = String(window.location.port ||
+      (window.location.protocol === "https:" ? "443" : "80"));
   } catch (e) {}
   var host = here && Object.prototype.hasOwnProperty.call(hosts, here) ? hosts[here] : null;
   // Use the address the page was opened through.  A DDNS/tunnel name that
@@ -291,16 +401,27 @@ def write_setup(key, hosts=None):
     (here.indexOf(".") !== -1 || here.indexOf(":") !== -1) &&
     here !== "localhost" && here !== "127.0.0.1" &&
     here !== "::1" && here !== "[::1]";
-  if (host) {
+  var isLan = here && here === lanHost;
+  if (slugMode && !isLan) {
+    // One external address and port: nginx in the Lampa container proxies
+    // every service under a path prefix, so no service ports are exposed.
+    defaults.jackett_url = pageHost + slugs.jackett;
+    defaults.torrserver_url = pageHost + slugs.torrserver;
+    defaults.media_api_host = here;
+    defaults.media_api_port = pagePort;
+    defaults.media_api_path = slugs.api;
+  } else if (host) {
     defaults.jackett_url = here + ":" + host.jackett_port;
     defaults.torrserver_url = here + ":" + host.torrserver_port;
     defaults.media_api_host = here;
     defaults.media_api_port = String(host.api_port);
+    defaults.media_api_path = "";
   } else if (dynamicHost) {
     defaults.jackett_url = here + ":" + defaultPorts.jackett;
     defaults.torrserver_url = here + ":" + defaultPorts.torrserver;
     defaults.media_api_host = here;
     defaults.media_api_port = String(defaultPorts.api);
+    defaults.media_api_path = "";
   }
   try {
     var force = window.localStorage.getItem(versionKey) !== configVersion;
@@ -314,7 +435,8 @@ def write_setup(key, hosts=None):
     }
   } catch (e) {}
 })();
-""" % (version, body, hosts_body, critical, api_port, torrserver_port, jackett_port)
+""" % (version, body, hosts_body, critical, api_port, torrserver_port, jackett_port,
+       json.dumps(EXTERNAL_SLUG_MODE), slugs, json.dumps(LAN_IP))
     SETUP.write_text(content, encoding="utf-8")
     os.chmod(SETUP, 0o644)
     print("setup.js written: %s" % SETUP)
@@ -322,10 +444,14 @@ def write_setup(key, hosts=None):
         print("  host %s -> api :%s, TorrServer :%s, Jackett :%s" %
               (host, hosts[host]["api_port"], hosts[host]["torrserver_port"],
                hosts[host]["jackett_port"]))
+    if EXTERNAL_SLUG_MODE:
+        print("  external slug mode: api %s, TorrServer %s, Jackett %s" %
+              EXTERNAL_SLUGS)
 
 
 def main():
     global MEDIA_API_PORT, TORRSERVER_PORT, JACKETT_PORT
+    global EXTERNAL_SLUG_MODE, EXTERNAL_SLUGS
     parser = argparse.ArgumentParser()
     parser.add_argument("--ensure-script-only", action="store_true")
     parser.add_argument(
@@ -342,6 +468,19 @@ def main():
         metavar="HOST=API,TORRSERVER,JACKETT",
         help="service ports published under an external host (repeatable)",
     )
+    parser.add_argument(
+        "--external-slugs",
+        nargs="?",
+        const=",".join(DEFAULT_SLUGS),
+        default=None,
+        metavar="API,TORRSERVER,JACKETT",
+        help="serve external services through path prefixes on the Lampa port",
+    )
+    parser.add_argument(
+        "--no-external-slugs",
+        action="store_true",
+        help="disable path-prefix mode even if secrets/external-slugs.conf enables it",
+    )
     parser.add_argument("--api-port", type=int, help="media-api port")
     parser.add_argument("--torrserver-port", type=int, help="TorrServer port")
     parser.add_argument("--jackett-port", type=int, help="Jackett port")
@@ -353,6 +492,30 @@ def main():
         TORRSERVER_PORT = str(args.torrserver_port)
     if args.jackett_port:
         JACKETT_PORT = str(args.jackett_port)
+
+    slugs = None
+    if args.no_external_slugs:
+        slugs = None
+    elif args.external_slugs is not None:
+        slugs = parse_slugs(args.external_slugs)
+        if slugs is None:
+            parser.error("invalid --external-slugs, use e.g. /api,/torr,/jackett")
+    else:
+        env_slugs = os.environ.get("MEDIA_EXTERNAL_SLUGS", "").strip()
+        if env_slugs:
+            lowered = env_slugs.lower()
+            if lowered in ("0", "off", "no", "false", "disable", "disabled"):
+                slugs = None
+            elif lowered in ("1", "on", "yes", "true", "enable", "enabled"):
+                slugs = DEFAULT_SLUGS
+            else:
+                slugs = parse_slugs(env_slugs)
+                if slugs is None:
+                    parser.error("invalid MEDIA_EXTERNAL_SLUGS, use e.g. /api,/torr,/jackett")
+        else:
+            slugs = read_slugs_conf()
+    EXTERNAL_SLUG_MODE = slugs is not None
+    EXTERNAL_SLUGS = slugs or DEFAULT_SLUGS
 
     ensure_loader()
     if args.ensure_script_only:

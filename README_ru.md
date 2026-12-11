@@ -946,6 +946,43 @@ qBittorrent нужны только для их веб-интерфейсов. �
 установщик может добавить правила для каждого адреса (исходный IP → нужные
 порты), чтобы не открывать порты всему интернету.
 
+##### Один внешний порт и пути
+
+Вместо нескольких портов установщик может опубликовать все сервисы через
+адрес и порт Lampa:
+
+| Сервис | Внешний путь |
+| --- | --- |
+| media-api | `/api/` |
+| TorrServer | `/torr/` |
+| Jackett | `/jackett/` |
+
+nginx внутри контейнера Lampa проксирует эти пути на локальные порты
+сервисов, поэтому на роутере достаточно пробросить порт Lampa. Локальный
+доступ по-прежнему использует прямые порты. Выбор и пути сохраняются в
+`/opt/media/secrets/external-slugs.conf`; сгенерированный `setup.js` сам
+подставляет `location.host` и пути, а `modification.js` собирает адрес
+media-api как `location.origin + media_api_path`.
+
+Включить можно в шаге внешних адресов или без вопросов:
+
+```bash
+LAMPA_EXTERNAL_ADDRESSES=lampa.example.org \
+LAMPA_EXTERNAL_SLUGS=/api,/torr,/jackett \
+  sh install.sh --yes
+```
+
+`LAMPA_EXTERNAL_SLUGS=1` включает пути по умолчанию,
+`LAMPA_EXTERNAL_SLUGS=0` выключает режим. Для ручного запуска
+`prepare-lampa.py` передайте `--external-slugs /api,/torr,/jackett`
+(или `--no-external-slugs`) либо положитесь на
+`secrets/external-slugs.conf`.
+
+Если публичный порт принимает другой хост (обратный прокси или отдельный
+веб-сервер), проксируйте те же три пути на
+`http://LAMPA_HOST:80/api/`, `http://LAMPA_HOST:80/torr/` и
+`http://LAMPA_HOST:80/jackett/`.
+
 Перезагрузите Lampa и откройте `http://YOUR_SERVER_IP/` или внешнее имя.
 
 ### 8. Таймер прогрева индексера (рекомендуется)

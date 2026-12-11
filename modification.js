@@ -38,7 +38,22 @@
       return location.hostname || 'localhost';
     }
   })();
-  var API_BASE = (location.protocol === 'https:' ? 'https:' : 'http:') + '//' + API_HOST + ':' + API_PORT;
+  // External access can publish media-api under a path on the Lampa port
+  // (for example /api).  setup.js stores that prefix in media_api_path.
+  var API_PATH = (function () {
+    try {
+      var value = String(window.localStorage.getItem('media_api_path') || '').trim();
+      if (!value) return '';
+      if (value.charAt(0) !== '/') value = '/' + value;
+      return value.replace(/\/+$/, '');
+    } catch (e) {
+      return '';
+    }
+  })();
+  var API_ORIGIN = (location.protocol === 'https:' ? 'https:' : 'http:') + '//';
+  var API_BASE = API_PATH
+    ? API_ORIGIN + location.host + API_PATH
+    : API_ORIGIN + API_HOST + ':' + API_PORT;
   var TOKEN_KEY = 'media_dl_token';
   var TOKEN_EXP_KEY = 'media_dl_token_exp';
   var VIDEO_RE = /\.(mkv|mp4|avi|m4v|mov|ts|m2ts|wmv|webm|mpg|mpeg|flv)$/i;

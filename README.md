@@ -953,6 +953,42 @@ the Jackett and qBittorrent ports are only needed for their own web UIs. If
 `ufw` is active, the installer can add per-address rules (source IP → required
 ports) so the ports are not opened to the whole internet.
 
+##### One external port with path prefixes
+
+Instead of forwarding several ports, the installer can publish every service
+through the Lampa address and port:
+
+| Service | External path |
+| --- | --- |
+| media-api | `/api/` |
+| TorrServer | `/torr/` |
+| Jackett | `/jackett/` |
+
+The Lampa nginx container proxies those prefixes to the LAN service ports, so
+the router only needs the Lampa port. LAN access keeps using the direct ports.
+The choice and the prefixes are stored in
+`/opt/media/secrets/external-slugs.conf`; Lampa's generated `setup.js` uses
+`location.host` and the prefixes automatically, and `modification.js` builds
+the media API URL from `location.origin + media_api_path`.
+
+Enable it interactively in the external-address step, or non-interactively:
+
+```bash
+LAMPA_EXTERNAL_ADDRESSES=lampa.example.org \
+LAMPA_EXTERNAL_SLUGS=/api,/torr,/jackett \
+  sh install.sh --yes
+```
+
+`LAMPA_EXTERNAL_SLUGS=1` uses the defaults and `LAMPA_EXTERNAL_SLUGS=0`
+disables the mode. For a manual `prepare-lampa.py` run, pass
+`--external-slugs /api,/torr,/jackett` (or `--no-external-slugs`) or let the
+script read `secrets/external-slugs.conf`.
+
+If the public port terminates on another host (for example a reverse proxy or
+a separate web server), proxy the same three paths to
+`http://LAMPA_HOST:80/api/`, `http://LAMPA_HOST:80/torr/` and
+`http://LAMPA_HOST:80/jackett/`.
+
 Restart/reload Lampa and open `http://YOUR_SERVER_IP/` or the external name.
 
 ### 8. Indexer warm timer (optional but recommended)
