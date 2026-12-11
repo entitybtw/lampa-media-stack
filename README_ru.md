@@ -861,7 +861,31 @@ MEDIA_ROOT=/opt/media MEDIA_LAN_IP=YOUR_SERVER_IP \
 Плагин использует `location.hostname`, поэтому `modification.js` не требует
 IP-адреса.
 
-Перезагрузите Lampa и откройте `http://YOUR_SERVER_IP/`.
+#### Внешние адреса
+
+Чтобы открывать Lampa через DuckDNS, keenDNS или собственный домен,
+перечислите имена в шаге установщика **«Внешние адреса»** или передайте их
+без вопросов:
+
+```bash
+MEDIA_ROOT=/opt/media MEDIA_LAN_IP=YOUR_SERVER_IP \
+  MEDIA_EXTERNAL_ADDRESSES=lampa.example.org,media.example.org:8080 \
+  python3 /opt/media/scripts/prepare-lampa.py
+```
+
+Установщик сохраняет их в `/opt/media/secrets/external-addresses.conf`, а
+`setup.js` получает отдельную запись для каждого имени. Когда страница
+открыта через такое имя, браузер обращается к media-api, TorrServer и
+Jackett по этому же имени; для локального адреса остаётся `MEDIA_LAN_IP`.
+Имя может содержать свой веб-порт (`host:8080`).
+
+Установщик не настраивает роутер. Пробросьте TCP **80** (или `LAMPA_PORT`),
+**8099** (`MEDIA_API_PORT`) и **8090** (`TORRSERVER_PORT`); порты Jackett и
+qBittorrent нужны только для их веб-интерфейсов. Если `ufw` включён,
+установщик может добавить правила для каждого адреса (исходный IP → нужные
+порты), чтобы не открывать порты всему интернету.
+
+Перезагрузите Lampa и откройте `http://YOUR_SERVER_IP/` или внешнее имя.
 
 ### 8. Таймер прогрева индексера (рекомендуется)
 

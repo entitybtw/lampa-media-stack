@@ -42,6 +42,11 @@ JACKETT_PORT="9117"
 QBITTORRENT_PORT="8080"
 FLARESOLVERR_PORT="8191"
 JELLYFIN_PORT="8096"
+# External Lampa addresses: one "host|web_port|forwarded|enabled" record per
+# line.  Persisted under <root>/secrets/external-addresses.conf.
+EXTERNAL_RECORDS=""
+EXTERNAL_FIREWALL="0"
+EXTERNAL_ADDRESSES_INPUT="${LAMPA_EXTERNAL_ADDRESSES:-}"
 INSTALL_JELLYFIN="0"
 MOVIES_DIR=""
 SERIES_DIR=""
@@ -2182,6 +2187,8 @@ write_qbt_config() {
   mkdir -p "$(dirname "$_conf")"
   backup_file "$_conf"
   _domains=${QBT_SERVER_DOMAINS:-localhost,127.0.0.1,$LAN_IP}
+  _wqc_ext=$(external_domains_csv 2>/dev/null || true)
+  [ -n "$_wqc_ext" ] && _domains="$_domains,$_wqc_ext"
   python3 - "$_conf" "$QBT_USER" "$QBT_PASS" "$_domains" "$QBT_CSRF" "$QBT_HOST_HEADER_VALIDATION" <<'PY'
 import base64
 import hashlib
@@ -3598,6 +3605,288 @@ ask_server_ip() {
   log2 "IP-адрес сервера: $LAN_IP" "Server IP address: $LAN_IP"
 }
 
+# --------------------------------------------------------------------------
+# External addresses
+#
+# A stack can be opened through a LAN address and one or more DDNS names
+# (DuckDNS, keenDNS, a personal domain, ...).  Every address is stored in
+# <root>/secrets/external-addresses.conf as "host|web_port|forwarded|enabled".
+# prepare-lampa.py turns the enabled records into per-host setup.js entries,
+# so the browser talks to the API/TorrServer through the hostname it used.
+# --------------------------------------------------------------------------
+
+external_addresses_file() {
+  printf '%s/secrets/external-addresses.conf' "$ROOT"
+}
+
+load_external_addresses() {
+  EXTERNAL_RECORDS=""
+  _lea_file=$(external_addresses_file)
+  [ -f "$_lea_file" ] || return 0
+  EXTERNAL_RECORDS=$(awk -F'|' '!/^[[:space:]]*#/ && NF {
+    sub(/[[:space:]]+$/, "");
+    if (NF != 4) next;
+    host = tolower($1); port = $2; fwd = $3; enabled = $4;
+    if (host !~ /^[a-z0-9._-]+$/ || host ~ /\.\./) next;
+    if (port !~ /^[0-9]+$/ || port + 0 < 1 || port + 0 > 65535) next;
+    if (fwd !~ /^[01]$/ || enabled !~ /^[01]$/) next;
+    print host "|" port "|" fwd "|" enabled
+  }' "$_lea_file")
+}
+
+save_external_addresses() {
+  _sea_file=$(external_addresses_file)
+  [ -d "$(dirname "$_sea_file")" ] || return 0
+  {
+    printf '# host|web_port|forwarded|enabled\n'
+    if [ -n "$EXTERNAL_RECORDS" ]; then
+      printf '%s\n' "$EXTERNAL_RECORDS"
+    fi
+  } >"$_sea_file.tmp" && mv -f "$_sea_file.tmp" "$_sea_file"
+  chmod 600 "$_sea_file" 2>/dev/null || true
+}
+
+# Normalize one address to "host|port".  Accepts host, host:port and a full
+# http(s) URL.  IPv6 literals are rejected because the rest of the installer
+# still assumes IPv4 or a DNS name.
+parse_external_address() {
+  _pea=$(printf '%s' "${1:-}" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  case "$_pea" in
+    *://*) _pea=${_pea#*://} ;;
+  esac
+  _pea=${_pea%%/*}
+  _pea=$(printf '%s' "$_pea" | tr '[:upper:]' '[:lower:]')
+  _pea_host=$_pea
+  _pea_port=$LAMPA_PORT
+  case "$_pea" in
+    *:*)
+      _pea_host=${_pea%:*}
+      _pea_port=${_pea##*:}
+      ;;
+  esac
+  case "$_pea_host" in
+    ''|.*|*.|-*|*-|*..*|*.-*|*-.*) return 1 ;;
+    *[!a-z0-9._-]*) return 1 ;;
+  esac
+  case "$_pea_port" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$_pea_port" -ge 1 ] && [ "$_pea_port" -le 65535 ] || return 1
+  printf '%s|%s\n' "$_pea_host" "$_pea_port"
+}
+
+external_record_flags() {
+  [ -n "$EXTERNAL_RECORDS" ] || return 0
+  printf '%s\n' "$EXTERNAL_RECORDS" | awk -F'|' -v h="${1:-}" '$1 == h {print $3 "|" $4; exit}'
+}
+
+external_addresses_csv() {
+  [ -n "$EXTERNAL_RECORDS" ] || return 0
+  printf '%s\n' "$EXTERNAL_RECORDS" | awk -F'|' '$4 == "1" {
+    if ($2 == "80" || $2 == "") print $1;
+    else print $1 ":" $2
+  }' | paste -sd, -
+}
+
+external_domains_csv() {
+  [ -n "$EXTERNAL_RECORDS" ] || return 0
+  printf '%s\n' "$EXTERNAL_RECORDS" | awk -F'|' '$3 == "1" && $4 == "1" {print $1}' | paste -sd, -
+}
+
+external_display_url() {
+  _edu_host=$1
+  _edu_port=$2
+  if [ "$_edu_port" = "80" ] || [ -z "$_edu_port" ]; then
+    printf 'http://%s/' "$_edu_host"
+  else
+    printf 'http://%s:%s/' "$_edu_host" "$_edu_port"
+  fi
+}
+
+external_required_ports() {
+  _erp_seen=""
+  for _erp_port in "$LAMPA_PORT" "$MEDIA_API_PORT" "$TORRSERVER_PORT"; do
+    case " $_erp_seen " in
+      *" $_erp_port "*) continue ;;
+    esac
+    _erp_seen="$_erp_seen $_erp_port"
+    printf '%s\n' "$_erp_port"
+  done
+}
+
+ask_external_addresses() {
+  # LAMPA_EXTERNAL_ADDRESSES seeds a fresh unattended install.  It is consumed
+  # once so a later menu run does not overwrite manually edited records.
+  if [ -n "$EXTERNAL_ADDRESSES_INPUT" ]; then
+    _axa_seed=""
+    for _axa_item in $(printf '%s' "$EXTERNAL_ADDRESSES_INPUT" | tr ',;' '  '); do
+      _axa_parsed=$(parse_external_address "$_axa_item" 2>/dev/null || true)
+      [ -n "$_axa_parsed" ] || continue
+      if [ -n "$_axa_seed" ]; then
+        _axa_seed="$_axa_seed
+$_axa_parsed|1|1"
+      else
+        _axa_seed="$_axa_parsed|1|1"
+      fi
+    done
+    [ -n "$_axa_seed" ] && EXTERNAL_RECORDS="$_axa_seed"
+    EXTERNAL_ADDRESSES_INPUT=""
+  fi
+
+  if [ "$NONINTERACTIVE" = "1" ]; then
+    save_external_addresses
+    return 0
+  fi
+
+  # Current addresses in the "host[:port]" form used for editing.
+  _axa_current=""
+  if [ -n "$EXTERNAL_RECORDS" ]; then
+    _axa_current=$(printf '%s\n' "$EXTERNAL_RECORDS" | awk -F'|' '{
+      if ($2 == "80" || $2 == "") print $1;
+      else print $1 ":" $2
+    }' | paste -sd, -)
+  fi
+
+  section "Внешние адреса" "External addresses"
+  lprintf '  Если Lampa открывается из интернета через DDNS (DuckDNS, keenDNS)\n' \
+    '  If Lampa is opened from the internet through DDNS (DuckDNS, keenDNS)\n'
+  lprintf '  или собственный домен, перечислите адреса через запятую. Для каждого\n' \
+    '  or your own domain, list the addresses separated by commas. For every\n'
+  lprintf '  адреса установщик спросит, проброшены ли порты, и добавит его в\n' \
+    '  address the installer asks whether the ports are forwarded and adds it\n'
+  lprintf '  настройки Lampa. Порт можно указать как host:8080; по умолчанию %s.\n' \
+    '  to the Lampa settings. A port can be given as host:8080; default is %s.\n' \
+    "$LAMPA_PORT"
+  lprintf '  Пусто — доступ только по локальному адресу. Изменить можно позже.\n\n' \
+    '  Empty means LAN-only access. It can be changed later.\n\n'
+
+  ask2 "Внешние адреса (host,host:port; пусто = нет) [${_axa_current:-нет/no}]: " \
+    "External addresses (host,host:port; empty = none) [${_axa_current:-none}]: " \
+    "$_axa_current"
+  _axa_input=$ANSWER
+
+  _axa_new=""
+  _axa_seen=""
+  _axa_any_forwarded="0"
+  for _axa_item in $(printf '%s' "$_axa_input" | tr ',;' '  '); do
+    _axa_parsed=$(parse_external_address "$_axa_item" 2>/dev/null || true)
+    if [ -z "$_axa_parsed" ]; then
+      warn2 "Пропускаю недопустимый адрес: $_axa_item" "Skipping an invalid address: $_axa_item"
+      continue
+    fi
+    _axa_host=${_axa_parsed%%|*}
+    case " $_axa_seen " in
+      *" $_axa_host "*) continue ;;
+    esac
+    _axa_seen="$_axa_seen $_axa_host"
+    _axa_port=${_axa_parsed##*|}
+    _axa_flags=$(external_record_flags "$_axa_host" || true)
+    if [ -n "$_axa_flags" ]; then
+      _axa_fwd=${_axa_flags%%|*}
+    else
+      _axa_fwd="1"
+      _axa_url=$(external_display_url "$_axa_host" "$_axa_port")
+      if ! confirm2 "  $_axa_url — порты уже проброшены на сервер?" \
+        "  $_axa_url — are the ports already forwarded to this server?" "y"; then
+        _axa_fwd="0"
+      fi
+    fi
+    [ "$_axa_fwd" = "1" ] && _axa_any_forwarded="1"
+    _axa_record="$_axa_host|$_axa_port|$_axa_fwd|1"
+    if [ -n "$_axa_new" ]; then
+      _axa_new="$_axa_new
+$_axa_record"
+    else
+      _axa_new="$_axa_record"
+    fi
+    log2 "  Адрес Lampa: $(external_display_url "$_axa_host" "$_axa_port")" \
+      "  Lampa address: $(external_display_url "$_axa_host" "$_axa_port")"
+  done
+  EXTERNAL_RECORDS="$_axa_new"
+
+  if [ "$_axa_any_forwarded" = "0" ] && [ -n "$EXTERNAL_RECORDS" ]; then
+    warn2 "Ни один адрес не отмечен как проброшенный: снаружи Lampa не откроется, пока на роутере не будут проброшены порты." \
+      "No address is marked as forwarded: Lampa will not open from outside until the router forwards the ports."
+  fi
+
+  if [ -n "$EXTERNAL_RECORDS" ]; then
+    _axa_ports=$(external_required_ports | paste -sd' ' -)
+    lprintf "\n  Для внешнего доступа нужны TCP-порты: %s.\n" \
+      "\n  External access needs TCP ports: %s.\n" "$_axa_ports"
+    lprintf '  Проброс выполняется на роутере; установщик не меняет его настройки.\n' \
+      '  Forwarding is configured on the router; the installer does not change it.\n'
+    lprintf '  Порт Jackett (%s) и qBittorrent (%s) нужны только для их веб-интерфейсов.\n\n' \
+      '  Jackett (%s) and qBittorrent (%s) ports are only needed for their web UIs.\n\n' \
+      "$JACKETT_PORT" "$QBITTORRENT_PORT"
+  fi
+
+  if [ -n "$EXTERNAL_RECORDS" ] && command -v ufw >/dev/null 2>&1 && \
+     ufw status 2>/dev/null | grep -q 'Status: active'; then
+    if confirm2 "  Добавить правила ufw, разрешающие эти адреса на нужные порты?" \
+      "  Add ufw rules that allow these addresses to the required ports?" "n"; then
+      EXTERNAL_FIREWALL="1"
+    else
+      EXTERNAL_FIREWALL="0"
+    fi
+  fi
+
+  save_external_addresses
+}
+
+# Allow only the resolved external addresses to the ports used by Lampa.  This
+# keeps a public stack from being opened to the whole internet.  Any failure
+# only prints a manual instruction: a missing firewall must not break install.
+configure_external_firewall() {
+  [ "$EXTERNAL_FIREWALL" = "1" ] || return 0
+  [ -n "$EXTERNAL_RECORDS" ] || return 0
+  if ! command -v ufw >/dev/null 2>&1; then
+    warn2 "ufw не найден: добавьте правила firewall вручную." \
+      "ufw is missing: add the firewall rules manually."
+    return 0
+  fi
+  if ! ufw status 2>/dev/null | grep -q 'Status: active'; then
+    warn2 "ufw не включён: правила не добавлены." "ufw is not active: no rules were added."
+    return 0
+  fi
+  _cef_ports=$(external_required_ports | paste -sd' ' -)
+  _cef_count=0
+  while IFS='|' read -r _cef_host _cef_port _cef_fwd _cef_enable; do
+    [ "$_cef_fwd" = "1" ] && [ "$_cef_enable" = "1" ] || continue
+    _cef_ips=""
+    case "$_cef_host" in
+      *[!0-9.]*)
+        _cef_ips=$(getent ahostsv4 "$_cef_host" 2>/dev/null | awk '{print $1}' | sort -u || true)
+        ;;
+      *)
+        _cef_ips=$_cef_host
+        ;;
+    esac
+    if [ -z "$_cef_ips" ]; then
+      warn2 "Не удалось определить IPv4 для $_cef_host; добавьте правило вручную." \
+        "Could not resolve an IPv4 address for $_cef_host; add the rule manually."
+      continue
+    fi
+    for _cef_ip in $_cef_ips; do
+      case "$_cef_ip" in
+        *:*) continue ;;
+      esac
+      for _cef_one in $_cef_ports; do
+        if ufw allow from "$_cef_ip" to any port "$_cef_one" proto tcp >/dev/null 2>&1; then
+          _cef_count=$((_cef_count + 1))
+        fi
+      done
+    done
+  done <<EOF
+$EXTERNAL_RECORDS
+EOF
+  if [ "$_cef_count" -gt 0 ]; then
+    log2 "Добавлено правил ufw: $_cef_count" "ufw rules added: $_cef_count"
+  else
+    warn2 "Правила ufw не добавлены; проверьте адреса и порты вручную." \
+      "No ufw rules were added; check the addresses and ports manually."
+  fi
+}
+
 build_upstream_url() {
   _cred=""
   if [ -n "$GATEWAY_USER" ]; then
@@ -4190,6 +4479,7 @@ fresh_questionnaire() {
     INSTALL_JELLYFIN="0"
   fi
   ask_ports
+  ask_external_addresses
 
   MOVIES_DIR="$ROOT/content/movies"
   SERIES_DIR="$ROOT/content/series"
@@ -4398,6 +4688,8 @@ load_existing_settings() {
     TS_PROXYURL=""
     MEDIA_API_PROXY=""
   fi
+
+  load_external_addresses
 }
 
 step_server_ip() {
@@ -4407,6 +4699,10 @@ step_server_ip() {
   fi
   [ -n "$_ssi_default" ] || _ssi_default=$(detect_ip)
   ask_server_ip "$_ssi_default"
+}
+
+step_external() {
+  ask_external_addresses
 }
 
 step_ports() {
@@ -4620,6 +4916,7 @@ existing_advanced_menu() {
 10|$(pick 'Gateway/прокси' 'Gateway/proxy')|$(pick 'Маршрутизация индексов и TorrServer; можно отключить' 'Routing for indexers and TorrServer; can be disabled')|0
 11|$(pick 'Индексы Jackett' 'Jackett indexers')|$(pick 'Выбрать активные индексы галочками' 'Tick the active indexers')|0
 12|$(pick 'Добавить индекс из каталога Jackett' 'Add an indexer from the Jackett catalogue')|$(pick 'Каталог с поиском' 'Searchable catalogue')|0
+13|$(pick 'Внешние адреса (DDNS/домен)' 'External addresses (DDNS/domain)')|$(pick 'Несколько имён для доступа из интернета и проброс портов' 'Several internet names and port forwarding')|0
 0|$(pick 'Готово, применить' 'Done, apply')||0
 EOF
     case "${TUI_RESULT:-0}" in
@@ -4635,6 +4932,7 @@ EOF
       10) step_gateway ;;
       11) step_indexers ;;
       12) indexer_add_menu ;;
+      13) step_external ;;
       0|q|Q) break ;;
       *) warn2 "Неизвестный шаг: $TUI_RESULT" "Unknown step: $TUI_RESULT" ;;
     esac
@@ -4653,6 +4951,7 @@ existing_questionnaire() {
   _ip=$(normalize_server_ip "$(env_get "/etc/default/media-api" JACKETT_PUBLIC)")
   [ -n "$_ip" ] || _ip=$(detect_ip)
   ask_server_ip "$_ip"
+  ask_external_addresses
 
   section "Что сделать?" "What would you like to do?"
   tui_select "$(pick 'Что сделать?' 'What would you like to do?')" \
@@ -4717,6 +5016,7 @@ fresh_install() {
 
   log2 "Создаю каталоги..." "Creating directories..."
   mkdir -p "$ROOT"/api "$ROOT"/scripts "$ROOT"/secrets "$ROOT"/lampa/html/plugins
+  save_external_addresses
   mkdir -p "$ROOT"/content "$ROOT"/content/.incoming
   mkdir -p "$ROOT"/jackett/config "$ROOT"/jackett/downloads
   mkdir -p "$ROOT"/qbittorrent/config "$ROOT"/jellyfin/config "$ROOT"/torrserver
@@ -4789,13 +5089,15 @@ fresh_install() {
   write_systemd_units
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
-  MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
+  MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" MEDIA_EXTERNAL_ADDRESSES="$(external_addresses_csv)" \
+    JACKETT_PORT="$JACKETT_PORT" \
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
   start_media_api || true
   configure_torrserver_torznab
   configure_qbt_proxy
+  configure_external_firewall
 
   ensure_jackett_ready
   log2 "Проверяю стек..." "Checking the stack..."
@@ -4891,9 +5193,11 @@ existing_install() {
   start_media_api || true
   configure_torrserver_torznab
   configure_qbt_proxy
+  configure_external_firewall
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
-  MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
+  MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" MEDIA_EXTERNAL_ADDRESSES="$(external_addresses_csv)" \
+    JACKETT_PORT="$JACKETT_PORT" \
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
@@ -4968,9 +5272,11 @@ settings_install() {
   start_media_api || true
   configure_torrserver_torznab
   configure_qbt_proxy
+  configure_external_firewall
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
-  MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
+  MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" MEDIA_EXTERNAL_ADDRESSES="$(external_addresses_csv)" \
+    JACKETT_PORT="$JACKETT_PORT" \
     TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
     python3 "$ROOT/scripts/prepare-lampa.py" || warn2 "Не удалось сгенерировать setup.js" "Could not generate setup.js"
 
@@ -5072,9 +5378,11 @@ update_install() {
   start_media_api || true
   configure_torrserver_torznab
   configure_qbt_proxy
+  configure_external_firewall
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
-  if MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
+  if MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" MEDIA_EXTERNAL_ADDRESSES="$(external_addresses_csv)" \
+     JACKETT_PORT="$JACKETT_PORT" \
      TORRSERVER_PORT="$TORRSERVER_PORT" MEDIA_API_PORT="$MEDIA_API_PORT" \
      python3 "$ROOT/scripts/prepare-lampa.py"; then
     ok_line "setup.js обновлён: перезагрузите Lampa (Ctrl+F5)" \
@@ -5174,6 +5482,29 @@ print_summary() {
       "$(pick "Некоторые сервисы ещё не отвечают. Проверьте: bash $ROOT/scripts/health.sh" "Some services are not responding yet. Check: bash $ROOT/scripts/health.sh")" "$C_RESET"
   fi
 
+  if [ -n "$EXTERNAL_RECORDS" ]; then
+    _ps_any=""
+    section "Внешний доступ" "External access"
+    while IFS='|' read -r _ps_host _ps_port _ps_fwd _ps_enable; do
+      [ "$_ps_enable" = "1" ] || continue
+      _ps_url=$(external_display_url "$_ps_host" "$_ps_port")
+      if [ "$_ps_fwd" = "1" ]; then
+        _ps_state=$(pick 'порты проброшены' 'ports forwarded')
+      else
+        _ps_state=$(pick 'порты НЕ проброшены' 'ports NOT forwarded')
+      fi
+      printf '  %-46s %s\n' "$_ps_url" "$_ps_state"
+      _ps_any="1"
+    done <<EOF
+$EXTERNAL_RECORDS
+EOF
+    if [ -n "$_ps_any" ]; then
+      _ps_ports=$(external_required_ports | paste -sd',' - | sed 's/,/, /g')
+      printf '\n  %s\n' "$(pick "Для внешнего доступа пробросьте на роутере TCP: $_ps_ports" "For external access forward these TCP ports on the router: $_ps_ports")"
+      printf '  %s\n' "$(pick "Необязательно: Jackett $JACKETT_PORT и qBittorrent $QBITTORRENT_PORT — только для их интерфейсов." "Optional: Jackett $JACKETT_PORT and qBittorrent $QBITTORRENT_PORT are only needed for their web UIs.")"
+    fi
+  fi
+
   section "Настройки" "Settings"
   kv2 "PIN для скачивания:" "Download PIN:" "$DOWNLOAD_PIN"
   if [ "$PIN_MAX_ATTEMPTS" -gt 0 ] && [ "$PIN_LOCKOUT_SECONDS" -gt 0 ]; then
@@ -5256,6 +5587,7 @@ Useful environment variables:
   LAMPA_INDEXERS / LAMPA_INDEXERS_FILE / LAMPA_INDEXERS_URL
   LAMPA_JACKETT_ADMIN_PASSWORD
                             Jackett admin password; "none" disables it
+  LAMPA_EXTERNAL_ADDRESSES  Comma-separated external hosts (host or host:port)
   LAMPA_SKIP_PORT_CHECK=1   Skip the preflight port check
   LAMPA_SHA256, TORRSERVER_SHA256, REPO_ARCHIVE_SHA256
                             Verify downloaded files when set
