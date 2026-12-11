@@ -10925,6 +10925,15 @@
 
   var SOURCE_MODE_KEY = 'media_source_mode';
   var SOURCE_MODES = ['auto', 'online', 'dump'];
+  var SOURCE_INFO_TTL = 60000;
+  var sourceInfo = {
+    at: 0,
+    loading: false,
+    waiters: [],
+    trackers: [],
+    indexers: 0,
+    total: 0
+  };
 
   function torrentSourceMode() {
     try {
@@ -10934,10 +10943,85 @@
     return 'auto';
   }
 
-  function sourceModeTitle(mode) {
+  function sourceModeLabel(mode) {
     if (mode === 'online') return 'Источник: онлайн';
-    if (mode === 'dump') return 'Источник: офлайн-база';
+    if (mode === 'dump') return 'Источник: база';
     return 'Источник: авто';
+  }
+
+  function sourceTrackersLabel() {
+    var list = [];
+    var raw = (sourceInfo && sourceInfo.trackers) || [];
+    for (var i = 0; i < raw.length; i++) {
+      var name = String(raw[i] || '').trim();
+      if (name) list.push(name);
+    }
+    if (!list.length) return '';
+    var head = list[0];
+    if (list.length > 1) head += ' +' + (list.length - 1);
+    return head;
+  }
+
+  function sourceBaseLabel(mode) {
+    if (mode === 'auto') {
+      var base = sourceTrackersLabel();
+      return base ? 'база: ' + base : 'онлайн + база';
+    }
+    if (mode === 'online') {
+      if (sourceInfo.indexers > 0) return 'Jackett · ' + sourceInfo.indexers;
+      return 'Jackett';
+    }
+    var trackers = sourceTrackersLabel();
+    if (trackers) return trackers;
+    if (sourceInfo.total > 0) return sourceInfo.total + ' разд.';
+    return 'Jackett';
+  }
+
+  function sourceModeTitle(mode) {
+    return sourceModeLabel(mode) + ' — ' + sourceBaseLabel(mode);
+  }
+
+  function fetchSourceInfo(force, callback) {
+    var now = Date.now();
+    if (!force && sourceInfo.at && now - sourceInfo.at < SOURCE_INFO_TTL) {
+      if (callback) callback();
+      return;
+    }
+    if (sourceInfo.loading) {
+      if (callback) sourceInfo.waiters.push(callback);
+      return;
+    }
+    var token = getToken();
+    if (!token) {
+      if (callback) callback();
+      return;
+    }
+    sourceInfo.loading = true;
+    if (callback) sourceInfo.waiters.push(callback);
+    getApi('/offline', token, function (err, data) {
+      sourceInfo.loading = false;
+      if (!err && data) {
+        sourceInfo.at = Date.now();
+        sourceInfo.trackers = Array.isArray(data.trackers) ? data.trackers : [];
+        sourceInfo.indexers = Number(data.indexers) || 0;
+        sourceInfo.total = Number(data.total) || 0;
+      }
+      var waiters = sourceInfo.waiters;
+      sourceInfo.waiters = [];
+      for (var i = 0; i < waiters.length; i++) {
+        try { waiters[i](); } catch (e) {}
+      }
+    }, 8000);
+  }
+
+  function paintSourceSwitch(button) {
+    if (!button || !button.length) return;
+    var mode = torrentSourceMode();
+    button.find('span').text(sourceModeLabel(mode));
+    button.find('div').text(sourceBaseLabel(mode));
+    button.attr('title', sourceModeTitle(mode));
+    button.toggleClass('media-source-switch--dump', mode === 'dump');
+    button.toggleClass('media-source-switch--online', mode === 'online');
   }
 
   function offlineKind(params) {
@@ -10996,36 +11080,50 @@
     var style = document.createElement('style');
     style.id = 'media-source-switch-style';
     style.textContent =
-      '.media-source-switch{display:inline-flex!important;align-items:center;' +
-      'margin-left:10px;padding:0 18px;height:38px;vertical-align:top;}' +
-      '.media-source-switch span{white-space:nowrap;font-size:.9em;opacity:.9;}' +
-      '.media-source-switch--dump span{opacity:1;font-weight:600;}';
+      '.media-source-switch{flex:0 0 auto;}' +
+      '.media-source-switch>span{white-space:nowrap;}' +
+      '.media-source-switch>div{max-width:16em;overflow:hidden;' +
+      'text-overflow:ellipsis;white-space:nowrap;}' +
+      '.media-source-switch--dump>span{font-weight:600;}';
     document.head.appendChild(style);
   }
 
   function installSourceSwitch(head) {
     if (!head || !head.length) return;
     installSourceSwitchStyles();
-    var button = head.find('.media-source-switch');
+    // The filter bar is a flex row inside Lampa's horizontal scroll.  Put the
+    // switch into that row so it sits next to the sort/filter buttons instead
+    // of becoming a second line under the head.
+    var row = head.find('.torrent-filter');
+    var host = row.length ? row : head;
+    var button = host.find('.media-source-switch');
     if (button.length) {
-      button.find('span').text(sourceModeTitle(torrentSourceMode()));
-      button.toggleClass('media-source-switch--dump', torrentSourceMode() === 'dump');
+      paintSourceSwitch(button);
       return;
     }
 
-    button = $('<div class="simple-button simple-button--filter selector media-source-switch"><span></span></div>');
-    button.find('span').text(sourceModeTitle(torrentSourceMode()));
+    button = $('<div class="simple-button simple-button--filter selector media-source-switch"><span></span><div></div></div>');
+    paintSourceSwitch(button);
     button.on('hover:enter', function () {
       var mode = torrentSourceMode();
       var next = SOURCE_MODES[(SOURCE_MODES.indexOf(mode) + 1) % SOURCE_MODES.length];
       try { Lampa.Storage.set(SOURCE_MODE_KEY, next); } catch (e) {}
-      button.find('span').text(sourceModeTitle(next));
-      button.toggleClass('media-source-switch--dump', next === 'dump');
+      paintSourceSwitch(button);
+      fetchSourceInfo(true, function () { paintSourceSwitch(button); });
       try {
         Lampa.Activity.replace({ page: 1 });
       } catch (e) {}
     });
-    head.append(button);
+    host.append(button);
+    // The filter controls are usually collected before our button appears.
+    // Add it to the active controller collection as well so a remote can
+    // reach the source switch, not only a mouse.
+    try {
+      if (Lampa.Controller && Lampa.Controller.collectionAppend) {
+        Lampa.Controller.collectionAppend(button);
+      }
+    } catch (e) {}
+    fetchSourceInfo(false, function () { paintSourceSwitch(button); });
   }
 
   function installTorrentSourceSwitch() {
@@ -11043,12 +11141,18 @@
       if (head.length) installSourceSwitch(head);
     }
 
+    function refreshSoon() {
+      refresh();
+      // The filter row is created a little later than the activity event.
+      // A few cheap retries cover both the initial render and a re-search.
+      setTimeout(refresh, 350);
+      setTimeout(refresh, 1200);
+    }
+
     Lampa.Listener.follow('activity', function (event) {
       if (!event || event.component !== 'torrents') return;
       if (event.type !== 'start' && event.type !== 'create') return;
-      // The filter bar is appended while the torrent search starts; give it
-      // one tick so our switch lands after it instead of being replaced.
-      setTimeout(refresh, 60);
+      setTimeout(refreshSoon, 60);
     });
   }
 

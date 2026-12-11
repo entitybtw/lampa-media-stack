@@ -6133,8 +6133,9 @@ def _offline_parse_torznab(blocks, forced_category=""):
             r'<torznab:attr\b[^>]*name="category"[^>]*value="([^"]*)"',
             block, re.I,
         )
+        indexer_name = _offline_tag_text(block, "jackettindexer").strip()
         category = _offline_category(
-            _offline_tag_text(block, "jackettindexer"),
+            indexer_name,
             ",".join(categories),
             title,
         ) or forced_category
@@ -6151,6 +6152,7 @@ def _offline_parse_torznab(blocks, forced_category=""):
             "title": title,
             "info_hash": info_hash,
             "magnet": magnet,
+            "forum_name": indexer_name,
             "category": category,
             "size": int(size or 0),
             "seeders": int(seeders or 0) if str(seeders).isdigit() else 0,
@@ -6746,6 +6748,12 @@ def offline_search(query, kind="", limit=60):
 def offline_status():
     config = offline_load_config()
     conn = _offline_conn()
+    generic_forums = {
+        "фильмы", "сериалы", "кино", "видео", "мультфильмы", "тв",
+        "movies", "series", "movie", "film", "films", "video", "tv",
+        "фильм", "сериал",
+    }
+    trackers = []
     try:
         total = conn.execute("SELECT COUNT(*) FROM releases").fetchone()[0]
         movies = conn.execute(
@@ -6755,6 +6763,17 @@ def offline_status():
             "SELECT COUNT(*) FROM releases WHERE category='series'"
         ).fetchone()[0]
         updated = conn.execute("SELECT MAX(updated) FROM releases").fetchone()[0] or 0
+        for row in conn.execute(
+            "SELECT forum_name, COUNT(*) AS hits FROM releases "
+            "WHERE forum_name IS NOT NULL AND forum_name != '' "
+            "GROUP BY forum_name ORDER BY hits DESC LIMIT 16"
+        ):
+            name = str(row["forum_name"] or "").strip()
+            if not name or _offline_norm(name) in generic_forums:
+                continue
+            trackers.append(name)
+            if len(trackers) >= 6:
+                break
     finally:
         conn.close()
     try:
@@ -6773,6 +6792,10 @@ def offline_status():
         tmdb_updated = float(cache.get("fetched") or 0)
     except Exception:
         pass
+    try:
+        indexers = len(enabled_indexers())
+    except Exception:
+        indexers = 0
     return {
         "enabled": bool(config.get("enabled")),
         "interval_hours": interval,
@@ -6793,6 +6816,8 @@ def offline_status():
         "total": total,
         "movies": movies,
         "series": series,
+        "trackers": trackers,
+        "indexers": indexers,
         "db_size": db_size,
         "updated": updated,
         "last_run": last_run,

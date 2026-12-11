@@ -121,11 +121,13 @@ to their respective rights holders and are shown for illustration only.*
   visible source switch: **Automatic**, **Online** or **Offline base**.
   Automatic uses the online indexers first and switches to the offline base
   when the trackers are unreachable or return nothing; the other two modes
-  force one source. Only movies and series are kept — games, programs, music
-  and books are discarded — and the XML dump is ordered by popularity
-  (TMDB), then seeders and downloads. In the default `harvest` mode the base
-  grows itself: popular movie/series titles are taken from TMDB, cached, and
-  searched in a rotating order, so no title list is baked into the code.
+  force one source. The switch also shows what is behind the selected mode:
+  the number of online indexers, or the trackers that supplied the offline
+  base. Only movies and series are kept — games, programs, music and books
+  are discarded — and the XML dump is ordered by popularity (TMDB), then
+  seeders and downloads. In the default `harvest` mode the base grows itself:
+  popular movie/series titles are taken from TMDB, cached, and searched in a
+  rotating order, so no title list is baked into the code.
 
 ### Downloads
 
@@ -1404,7 +1406,7 @@ Authorization: Bearer <token>
 
 | Method | Path | Body / query |
 |---|---|---|
-| `GET` | `/offline` | status: counts, sizes, last run, next run, TMDB catalogue age |
+| `GET` | `/offline` | status: counts, sizes, last run, next run, TMDB catalogue age, base trackers and online indexer count |
 | `POST` | `/offline/config` | `enabled`, `interval_hours`, `mode`, `queries`, `queries_per_run`, `auto_dump`, `pages`, `limit` |
 | `POST` | `/offline/import` | `{"path":"…"}` or `{"url":"…"}` |
 | `POST` | `/offline/refresh` | `{"mode":"harvest\|category\|dump"}`; defaults to the configured mode |
