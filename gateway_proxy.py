@@ -14,6 +14,12 @@ Configuration comes from the environment (see ``secrets/gateway.env``):
                    socks4a://; user:password@ is supported
   GATEWAY_CONNECT_TIMEOUT  seconds (default 20)
   GATEWAY_BYPASS   comma-separated internal hosts that always go direct
+  GATEWAY_KILL_SWITCH  ``1`` makes every non-bypass connection use the
+                   upstream and fail closed: if the upstream is not
+                   configured or cannot be reached, the connection is denied
+                   instead of falling back to a direct one.  This is what
+                   keeps torrent streaming/downloads from leaking the real IP
+                   when the VPN/gateway goes down.
 
 The service is dependency-free and is meant to run only on the private Docker
 network, so it does not require its own authentication.
@@ -37,6 +43,11 @@ HOSTS = [
 ]
 UPSTREAM_RAW = (os.environ.get("GATEWAY_UPSTREAM") or "").strip()
 CONNECT_TIMEOUT = float(os.environ.get("GATEWAY_CONNECT_TIMEOUT", "20"))
+# Fail closed instead of connecting directly when the upstream is missing or
+# down.  Used for torrent streaming/downloads so a VPN drop cannot leak.
+KILL_SWITCH = (os.environ.get("GATEWAY_KILL_SWITCH") or "").strip().lower() in (
+    "1", "true", "yes", "on",
+)
 # Internal compose services must never be sent to an external gateway.
 BYPASS = [
     part.strip().lower().lstrip(".")
@@ -80,13 +91,26 @@ def log(message):
     print("gateway-proxy: %s" % message, flush=True)
 
 
-def uses_upstream(host):
-    if not UPSTREAM:
-        return False
+def is_bypass(host):
     host = (host or "").lower().rstrip(".")
     for item in BYPASS:
         if host == item or host.endswith("." + item):
-            return False
+            return True
+    return False
+
+
+def uses_upstream(host):
+    if is_bypass(host):
+        return False
+    # In kill-switch mode every external destination must go through the
+    # upstream, even if it was not explicitly listed in GATEWAY_HOSTS.  This
+    # covers peer/tracker addresses that TorrServer and qBittorrent resolve at
+    # runtime and that the installer cannot enumerate in advance.
+    if KILL_SWITCH:
+        return True
+    if not UPSTREAM:
+        return False
+    host = (host or "").lower().rstrip(".")
     if MODE == "all":
         return True
     for item in HOSTS:
@@ -229,6 +253,10 @@ def connect_upstream(host, port):
 
 def open_outbound(host, port):
     if uses_upstream(host):
+        if KILL_SWITCH and not UPSTREAM:
+            raise OSError(
+                "kill switch: no upstream configured for %s:%s" % (host, port)
+            )
         return connect_upstream(host, port)
     return connect_direct(host, port)
 
@@ -300,7 +328,23 @@ class Handler(socketserver.StreamRequestHandler):
             if parsed.query:
                 path += "?" + parsed.query
 
-        outbound = open_outbound(host, port)
+        outbound = None
+        try:
+            outbound = open_outbound(host, port)
+        except OSError as exc:
+            log("denied %s %s:%d (%s)" % (method, host, port, exc))
+            body = b"gateway denied the connection\n"
+            try:
+                self.connection.sendall(
+                    b"HTTP/1.1 403 Forbidden\r\n"
+                    b"Content-Type: text/plain\r\n"
+                    b"Connection: close\r\n"
+                    b"Content-Length: " + str(len(body)).encode("ascii") +
+                    b"\r\n\r\n" + body
+                )
+            except OSError:
+                pass
+            return
         try:
             filtered = [
                 (name, value)
@@ -318,7 +362,22 @@ class Handler(socketserver.StreamRequestHandler):
                 pass
 
     def _tunnel(self, host, port):
-        outbound = open_outbound(host, port)
+        try:
+            outbound = open_outbound(host, port)
+        except OSError as exc:
+            log("denied CONNECT %s:%d (%s)" % (host, port, exc))
+            body = b"gateway denied connection"
+            try:
+                self.connection.sendall(
+                    b"HTTP/1.1 403 Forbidden\r\n"
+                    b"Content-Type: text/plain\r\n"
+                    b"Connection: close\r\n"
+                    b"Content-Length: " + str(len(body)).encode("ascii") +
+                    b"\r\n\r\n" + body
+                )
+            except OSError:
+                pass
+            return
         try:
             self.connection.sendall(
                 b"HTTP/1.1 200 Connection established\r\n\r\n"
@@ -343,7 +402,7 @@ def main():
     port = int(port_text)
     if UPSTREAM:
         log(
-            "listening on %s:%d mode=%s upstream=%s://%s:%d hosts=%d"
+            "listening on %s:%d mode=%s upstream=%s://%s:%d hosts=%d kill_switch=%s"
             % (
                 host,
                 port,
@@ -352,10 +411,14 @@ def main():
                 UPSTREAM["host"],
                 UPSTREAM["port"],
                 len(HOSTS),
+                "on" if KILL_SWITCH else "off",
             )
         )
     else:
-        log("listening on %s:%d without an upstream (direct only)" % (host, port))
+        log(
+            "listening on %s:%d without an upstream (direct only, kill_switch=%s)"
+            % (host, port, "on" if KILL_SWITCH else "off")
+        )
     server = Server((host, port), Handler)
     try:
         server.serve_forever()

@@ -116,6 +116,14 @@ to their respective rights holders and are shown for illustration only.*
 * For series it selects the right file inside a season pack and resumes from
   the last unfinished episode (`Lampa.Timeline`).
 * Automatically enables TorrServer GStreamer transcoding when available.
+* An offline release base can be filled from an uploaded XML dump or built
+  automatically from the configured indexer. The **Torrents** page has a
+  visible source switch: **Automatic**, **Online** or **Offline base**.
+  Automatic uses the online indexers first and switches to the offline base
+  when the trackers are unreachable or return nothing; the other two modes
+  force one source. Only movies and series are kept — games, programs, music
+  and books are discarded — and the XML dump is ordered by seeders, downloads
+  and registration date.
 
 ### Downloads
 
@@ -692,6 +700,7 @@ GATEWAY_HOSTS=example.org,example.net
 GATEWAY_UPSTREAM=socks5://user:password@192.0.2.10:1080
 GATEWAY_CONNECT_TIMEOUT=20
 GATEWAY_BYPASS=
+GATEWAY_KILL_SWITCH=0
 ```
 
 * `GATEWAY_MODE=selected` — only `GATEWAY_HOSTS` use the upstream.
@@ -699,6 +708,13 @@ GATEWAY_BYPASS=
 * `GATEWAY_CONNECT_TIMEOUT` — connection timeout in seconds.
 * `GATEWAY_BYPASS` — extra hosts that always go directly (the internal
   compose services are always bypassed).
+* `GATEWAY_KILL_SWITCH=1` — fail closed.  Every non-bypass connection must
+  use the upstream; when it is missing or unreachable the connection is
+  refused instead of falling back to a direct one.  The installer also
+  points TorrServer (`TS_PROXYMODE=full`) and qBittorrent
+  (`proxy_bittorrent`, DHT/PEX/LSD/UPnP disabled) at the same dispatcher, so
+  a dropped gateway cannot leak the real address while streaming or
+  downloading.  Turning the switch off restores the direct connection.
 * Removing `secrets/gateway.env` (or choosing **Disable the gateway** in the
   installer) points Jackett back at a direct connection and stops the
   `gateway-proxy` container.
@@ -798,7 +814,7 @@ install and does not mean media-api is broken.
    indexers with a captcha the tool starts a
    temporary local page with the image and a code box, prints its local URL, and
    continues as soon as you submit the code (the terminal prompt still works
-   too).  Some trackers (RuTracker, for example) do not expose the captcha
+   too).  Some trackers do not expose the captcha
    image through the API at all; for those the tool does not ask for a code,
    prints the dashboard URL and waits for you to add the indexer in the
    browser.  Menu option 5 does the same directly.
@@ -1239,7 +1255,7 @@ files. Subtitles move with their episode.
 
 ## API reference
 
-All endpoints except `/health`, `/auth`, `/torznab` and `/stream` require:
+All endpoints except `/health`, `/healthz`, `/auth`, `/torznab`, `/offline/results`, `/offline/torznab` and `/stream` require:
 
 ```
 Authorization: Bearer <token>
@@ -1255,7 +1271,23 @@ Authorization: Bearer <token>
 | `GET` | `/healthz` | Fast liveness check that does not call qBittorrent |
 | `POST` | `/auth` | `{"pin":"1234"}` → `{"ok":true,"token":"…","expires":…}` |
 | `GET` | `/torznab/api?q=…` | Aggregated Torznab XML (also `/torznab`, `/api`) |
+| `GET` | `/offline/results?q=&type=&limit=` | Offline base in Lampa result shape |
+| `GET` | `/offline/torznab?q=&type=&limit=` | Offline base as Torznab XML |
 | `GET`/`HEAD` | `/stream?type=&name=&token=` | Range-capable file stream |
+
+### Offline release base
+
+| Method | Path | Body / query |
+|---|---|---|
+| `GET` | `/offline` | status: counts, sizes, last run, next run |
+| `POST` | `/offline/config` | `enabled`, `interval_hours`, `pages`, `limit` |
+| `POST` | `/offline/import` | `{"path":"…"}` or `{"url":"…"}` |
+| `POST` | `/offline/refresh` | rebuild from the configured indexer |
+| `POST` | `/offline/dump` | write the popularity-ordered XML snapshot |
+| `GET` | `/offline/dump` | download the current XML snapshot |
+
+Imports accept plain XML and `.gz`, `.xz`, `.bz2` archives. The scheduler
+checks every minute and refreshes the base when `interval_hours` has passed.
 
 ### Downloads
 

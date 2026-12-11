@@ -10,12 +10,16 @@ Download requests require a short-lived token issued by /auth after the user
 enters the download PIN from /opt/media/secrets/secrets.json.
 """
 import base64
+import bz2
 import concurrent.futures
+import email.utils
+import gzip
 import hashlib
 import hmac
 import html
 import json
 import logging
+import lzma
 import math
 import os
 import re
@@ -30,6 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 import xml.sax.saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -5561,6 +5566,841 @@ def aggregate_torznab(query):
     return body
 
 
+# --------------------------------------------------------------------------
+# Offline XML release index
+# --------------------------------------------------------------------------
+OFFLINE_DIR = BASE / "api" / "offline"
+OFFLINE_DB = OFFLINE_DIR / "index.db"
+OFFLINE_CONFIG_PATH = OFFLINE_DIR / "config.json"
+OFFLINE_DUMP_PATH = OFFLINE_DIR / "dump.xml"
+OFFLINE_UPLOAD_LIMIT = int(os.environ.get("OFFLINE_UPLOAD_LIMIT", str(8 * 1024 ** 3)))
+OFFLINE_LOCK = threading.Lock()
+OFFLINE_CONFIG_LOCK = threading.Lock()
+OFFLINE_JOBS = {
+    "running": False,
+    "phase": "",
+    "source": "",
+    "processed": 0,
+    "imported": 0,
+    "skipped": 0,
+    "started": 0.0,
+    "finished": 0.0,
+    "error": "",
+    "result": "",
+}
+OFFLINE_DEFAULT_CONFIG = {
+    "enabled": False,
+    "interval_hours": 24,
+    "pages": 1,
+    "limit": 200,
+    "last_run": 0.0,
+    "last_attempt": 0.0,
+    "last_result": "",
+    "last_dump": 0.0,
+}
+_offline_schema_ready = False
+_offline_schema_lock = threading.Lock()
+
+
+def _offline_category(forum_name="", category_code="", title=""):
+    """Map a forum name or a Torznab category to movies/series.
+
+    Anything else (games, programs, music, books, ...) returns an empty string
+    and is deliberately dropped: the offline index is only for video.
+    """
+    code = str(category_code or "").strip()
+    for part in re.split(r"[,/\s]+", code):
+        if not part.isdigit():
+            continue
+        if part.startswith("2"):
+            return "movies"
+        if part.startswith("5"):
+            return "series"
+        if part.startswith(("1", "3", "4", "6", "7", "8", "9")):
+            return ""
+    text = "%s %s" % (forum_name or "", title or "")
+    text = text.lower().replace("ё", "е")
+    if re.search(r"сериал|series|телесериал|tv[ -]?show|мультсериал", text):
+        return "series"
+    if re.search(r"фильм|кино|movie|movies|film|мультфильм|документальн|спектакл", text):
+        return "movies"
+    return ""
+
+
+def _offline_norm(text):
+    text = str(text or "").lower().replace("ё", "е")
+    text = re.sub(r"[^0-9a-zа-я]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _offline_magnet(info_hash, title=""):
+    value = re.sub(r"[^0-9a-fA-F]", "", str(info_hash or ""))
+    if len(value) != 40:
+        return ""
+    magnet = "magnet:?xt=urn:btih:" + value.lower()
+    if title:
+        magnet += "&dn=" + urllib.parse.quote(str(title)[:300])
+    return magnet
+
+
+def _offline_parse_date(value):
+    text = str(value or "").strip()
+    if not text:
+        return 0
+    try:
+        parsed = email.utils.parsedate_to_datetime(text)
+        if parsed is not None:
+            return int(parsed.timestamp())
+    except Exception:
+        pass
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+        "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%d-%m-%Y",
+        "%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d.%m.%Y",
+    ):
+        try:
+            return int(time.mktime(time.strptime(text, fmt)))
+        except (ValueError, OverflowError):
+            continue
+    return 0
+
+
+def _offline_conn():
+    global _offline_schema_ready
+    OFFLINE_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(OFFLINE_DB), timeout=60)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    with _offline_schema_lock:
+        if not _offline_schema_ready:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS releases (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    title_norm TEXT NOT NULL,
+                    info_hash TEXT,
+                    magnet TEXT,
+                    forum_id TEXT,
+                    forum_name TEXT,
+                    category TEXT NOT NULL,
+                    size INTEGER DEFAULT 0,
+                    seeders INTEGER DEFAULT 0,
+                    leechers INTEGER DEFAULT 0,
+                    downloads INTEGER DEFAULT 0,
+                    registered INTEGER DEFAULT 0,
+                    source TEXT,
+                    updated INTEGER
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS releases_norm ON releases(title_norm)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS releases_popular "
+                "ON releases(category, seeders DESC, downloads DESC)"
+            )
+            conn.commit()
+            _offline_schema_ready = True
+    return conn
+
+
+def offline_load_config():
+    try:
+        data = json.loads(OFFLINE_CONFIG_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    config = dict(OFFLINE_DEFAULT_CONFIG)
+    for key in config:
+        if key in data:
+            config[key] = data[key]
+    return config
+
+
+def offline_save_config(updates):
+    with OFFLINE_CONFIG_LOCK:
+        config = offline_load_config()
+        for key, value in (updates or {}).items():
+            if key in OFFLINE_DEFAULT_CONFIG:
+                config[key] = value
+        OFFLINE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = OFFLINE_CONFIG_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, OFFLINE_CONFIG_PATH)
+    return config
+
+
+def _offline_job_state():
+    with OFFLINE_LOCK:
+        return dict(OFFLINE_JOBS)
+
+
+def _offline_job_update(**values):
+    with OFFLINE_LOCK:
+        OFFLINE_JOBS.update(values)
+
+
+def _offline_upsert(conn, entries):
+    if not entries:
+        return 0
+    now = int(time.time())
+    rows = []
+    for entry in entries:
+        title = str(entry.get("title") or "").strip()
+        magnet = str(entry.get("magnet") or "").strip()
+        info_hash = str(entry.get("info_hash") or "").strip().lower()
+        if not title:
+            continue
+        if not magnet and info_hash:
+            magnet = _offline_magnet(info_hash, title)
+        if not magnet:
+            continue
+        ident = str(entry.get("id") or "").strip()
+        if not ident:
+            ident = ("h:" + info_hash) if info_hash else ("t:" + _offline_norm(title))
+        category = str(entry.get("category") or "")
+        if category not in ("movies", "series"):
+            continue
+        rows.append((
+            ident,
+            title,
+            _offline_norm(title),
+            info_hash,
+            magnet,
+            str(entry.get("forum_id") or ""),
+            str(entry.get("forum_name") or ""),
+            category,
+            int(entry.get("size") or 0),
+            int(entry.get("seeders") or 0),
+            int(entry.get("leechers") or 0),
+            int(entry.get("downloads") or 0),
+            int(entry.get("registered") or 0),
+            str(entry.get("source") or ""),
+            now,
+        ))
+    if not rows:
+        return 0
+    conn.executemany(
+        """
+        INSERT INTO releases (
+            id, title, title_norm, info_hash, magnet, forum_id, forum_name,
+            category, size, seeders, leechers, downloads, registered, source,
+            updated
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            title=excluded.title,
+            title_norm=excluded.title_norm,
+            info_hash=COALESCE(NULLIF(excluded.info_hash, ''), releases.info_hash),
+            magnet=excluded.magnet,
+            forum_id=COALESCE(NULLIF(excluded.forum_id, ''), releases.forum_id),
+            forum_name=COALESCE(NULLIF(excluded.forum_name, ''), releases.forum_name),
+            category=excluded.category,
+            size=CASE WHEN excluded.size > 0 THEN excluded.size ELSE releases.size END,
+            seeders=CASE WHEN excluded.seeders > releases.seeders THEN excluded.seeders ELSE releases.seeders END,
+            leechers=CASE WHEN excluded.leechers > 0 THEN excluded.leechers ELSE releases.leechers END,
+            downloads=CASE WHEN excluded.downloads > releases.downloads THEN excluded.downloads ELSE releases.downloads END,
+            registered=CASE WHEN excluded.registered > 0 THEN excluded.registered ELSE releases.registered END,
+            source=CASE WHEN excluded.source != '' THEN excluded.source ELSE releases.source END,
+            updated=excluded.updated
+        """,
+        rows,
+    )
+    conn.commit()
+    return len(rows)
+
+
+def _offline_open_xml(path):
+    path = Path(path)
+    suffix = path.suffix.lower()
+    if suffix == ".xz":
+        return lzma.open(str(path), "rb")
+    if suffix == ".gz":
+        return gzip.open(str(path), "rb")
+    if suffix == ".bz2":
+        return bz2.open(str(path), "rb")
+    return open(str(path), "rb")
+
+
+def offline_import_path(path, source="", delete_after=False):
+    """Import a forum-style XML dump into the offline index.
+
+    The file may be plain XML or compressed with .xz/.gz/.bz2.  Parsing is
+    streamed, so a multi-gigabyte dump does not have to fit in memory.  Only
+    movie and series forums are stored; games, programs, music and books are
+    skipped.
+    """
+    path = Path(path)
+    source = source or path.name
+    imported = 0
+    processed = 0
+    skipped = 0
+    batch = []
+    started = time.time()
+    _offline_job_update(
+        running=True, phase="import", source=source, processed=0,
+        imported=0, skipped=0, started=started, finished=0.0, error="",
+        result="",
+    )
+    log.info("offline import started: %s", path)
+    try:
+        stream = _offline_open_xml(path)
+        conn = _offline_conn()
+        root = None
+        try:
+            for event, elem in ET.iterparse(stream, events=("start", "end")):
+                tag = elem.tag.rsplit("}", 1)[-1] if isinstance(elem.tag, str) else ""
+                if event == "start":
+                    if root is None:
+                        root = elem
+                    continue
+                if tag != "torrent":
+                    continue
+                # The XML format nests an empty <torrent hash=.../> tag
+                # inside each record.  Only the outer element has an id or a
+                # title; skip the inner one so clearing it does not wipe the
+                # hash before the outer record is read.
+                if not elem.get("id") and not any(
+                    isinstance(child.tag, str)
+                    and child.tag.rsplit("}", 1)[-1] == "title"
+                    for child in list(elem)
+                ):
+                    continue
+                processed += 1
+                deleted = False
+                info_hash = ""
+                forum_id = ""
+                forum_name = ""
+                title = ""
+                for child in list(elem):
+                    child_tag = child.tag.rsplit("}", 1)[-1] if isinstance(child.tag, str) else ""
+                    if child_tag == "del":
+                        deleted = True
+                    elif child_tag == "torrent":
+                        info_hash = child.get("hash") or ""
+                    elif child_tag == "forum":
+                        forum_id = child.get("id") or ""
+                        forum_name = (child.text or "").strip()
+                    elif child_tag == "title":
+                        title = (child.text or "").strip()
+                category = _offline_category(forum_name)
+                if deleted or not title or not info_hash or not category:
+                    skipped += 1
+                else:
+                    batch.append({
+                        "id": "h:" + re.sub(r"[^0-9a-fA-F]", "", info_hash).lower(),
+                        "title": title,
+                        "info_hash": info_hash,
+                        "forum_id": forum_id,
+                        "forum_name": forum_name,
+                        "category": category,
+                        "size": elem.get("size") or 0,
+                        "registered": _offline_parse_date(
+                            elem.get("registred_at") or elem.get("registered_at")
+                        ),
+                        "source": source,
+                    })
+                elem.clear()
+                if root is not None:
+                    root.clear()
+                if len(batch) >= 2000:
+                    imported += _offline_upsert(conn, batch)
+                    batch = []
+                    _offline_job_update(
+                        processed=processed, imported=imported, skipped=skipped
+                    )
+                if processed % 20000 == 0:
+                    log.info(
+                        "offline import: %d entries, %d kept, %d skipped",
+                        processed, imported, skipped,
+                    )
+            imported += _offline_upsert(conn, batch)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+        _offline_job_update(
+            running=False, phase="done", processed=processed,
+            imported=imported, skipped=skipped, finished=time.time(),
+            result="Импортировано %d из %d" % (imported, processed),
+        )
+        log.info(
+            "offline import finished: %d processed, %d kept, %d skipped",
+            processed, imported, skipped,
+        )
+        return {"processed": processed, "imported": imported, "skipped": skipped}
+    except Exception as exc:
+        _offline_job_update(
+            running=False, phase="error", finished=time.time(),
+            error=str(exc)[:500],
+        )
+        log.warning("offline import failed: %s", exc)
+        raise
+    finally:
+        if delete_after:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def offline_import_url(url, source=""):
+    parsed = urllib.parse.urlparse(str(url or ""))
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("only http/https URLs are supported")
+    OFFLINE_DIR.mkdir(parents=True, exist_ok=True)
+    suffix = Path(parsed.path).suffix.lower()
+    if suffix not in (".xml", ".xz", ".gz", ".bz2"):
+        suffix = ".xml"
+    target = OFFLINE_DIR / ("download-" + uuid.uuid4().hex + suffix)
+    _offline_job_update(
+        running=True, phase="download", source=source or url,
+        processed=0, imported=0, skipped=0, started=time.time(),
+        finished=0.0, error="", result="",
+    )
+    request = urllib.request.Request(url, headers={"User-Agent": "media-offline/1.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response, open(target, "wb") as fh:
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        return offline_import_path(target, source or url, delete_after=True)
+    except Exception:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _offline_tag_text(block, tag):
+    match = re.search(
+        r"<%s\b[^>]*>(.*?)</%s>" % (re.escape(tag), re.escape(tag)),
+        block, re.S | re.I,
+    )
+    if not match:
+        return ""
+    text = match.group(1)
+    cdata = re.match(r"\s*<!\[CDATA\[(.*?)\]\]>\s*$", text, re.S)
+    if cdata:
+        text = cdata.group(1)
+    return html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
+
+
+def _offline_torznab_attr(block, name):
+    pattern = r'<torznab:attr\b[^>]*name="%s"[^>]*value="([^"]*)"' % re.escape(name)
+    match = re.search(pattern, block, re.I)
+    if not match:
+        pattern = r'<torznab:attr\b[^>]*value="([^"]*)"[^>]*name="%s"' % re.escape(name)
+        match = re.search(pattern, block, re.I)
+    return html.unescape(match.group(1)) if match else ""
+
+
+def _offline_parse_torznab(blocks, forced_category=""):
+    entries = []
+    for block in blocks or []:
+        title = _offline_tag_text(block, "title")
+        magnet = ""
+        attr_magnet = _offline_torznab_attr(block, "magneturl")
+        if attr_magnet.lower().startswith("magnet:"):
+            magnet = attr_magnet
+        if not magnet:
+            link = _offline_tag_text(block, "link")
+            if link.lower().startswith("magnet:"):
+                magnet = link
+        enclosure = ""
+        match = re.search(r'<enclosure\b[^>]*url="([^"]+)"', block, re.I)
+        if match:
+            enclosure = html.unescape(match.group(1))
+        info_hash = ""
+        for value in (magnet, enclosure):
+            found = re.search(r"(?i)btih:([a-z0-9]+)", value or "")
+            if found:
+                info_hash = found.group(1)
+                break
+        if not magnet and info_hash:
+            magnet = _offline_magnet(info_hash, title)
+        if not title or not magnet:
+            continue
+        categories = re.findall(
+            r'<torznab:attr\b[^>]*name="category"[^>]*value="([^"]*)"',
+            block, re.I,
+        )
+        category = _offline_category(
+            _offline_tag_text(block, "jackettindexer"),
+            ",".join(categories),
+            title,
+        ) or forced_category
+        if category not in ("movies", "series"):
+            continue
+        seeders = _offline_torznab_attr(block, "seeders")
+        peers = _offline_torznab_attr(block, "peers")
+        size = _offline_tag_text(block, "size")
+        if not size.isdigit():
+            length = re.search(r'<enclosure\b[^>]*length="([0-9]+)"', block, re.I)
+            size = length.group(1) if length else "0"
+        entries.append({
+            "id": "h:" + info_hash.lower() if info_hash else "t:" + _offline_norm(title),
+            "title": title,
+            "info_hash": info_hash,
+            "magnet": magnet,
+            "category": category,
+            "size": int(size or 0),
+            "seeders": int(seeders or 0) if str(seeders).isdigit() else 0,
+            "leechers": int(peers or 0) if str(peers).isdigit() else 0,
+            "registered": _offline_parse_date(_offline_tag_text(block, "pubDate")),
+            "source": "jackett",
+        })
+    return entries
+
+
+def offline_refresh_from_jackett():
+    """Pull popular movie/series releases from Jackett into the offline index."""
+    key = jackett_api_key()
+    if not key:
+        raise RuntimeError("Jackett API key is not configured")
+    config = offline_load_config()
+    pages = max(1, min(20, int(config.get("pages") or 1)))
+    limit = max(20, min(500, int(config.get("limit") or 200)))
+    started = time.time()
+    offline_save_config({"last_attempt": started})
+    _offline_job_update(
+        running=True, phase="jackett", source="jackett", processed=0,
+        imported=0, skipped=0, started=started, finished=0.0, error="",
+        result="",
+    )
+    log.info("offline Jackett refresh started")
+    total = 0
+    processed = 0
+    problems = []
+    try:
+        conn = _offline_conn()
+        try:
+            for category_code, category_name in (("2000", "movies"), ("5000", "series")):
+                for page in range(pages):
+                    url = (
+                        "%s/api/v2.0/indexers/all/results/torznab/api?"
+                        % JACKETT_BASE
+                    ) + urllib.parse.urlencode({
+                        "apikey": key,
+                        "t": "search",
+                        "cat": category_code,
+                        "limit": limit,
+                        "offset": page * limit,
+                    })
+                    request = urllib.request.Request(
+                        url, headers={"User-Agent": "media-offline/1.0"}
+                    )
+                    try:
+                        with urllib.request.urlopen(request, timeout=120) as response:
+                            text = response.read().decode("utf-8", "replace")
+                    except Exception as exc:
+                        # A slow or empty category must not abort the other one:
+                        # keep whatever was already indexed and move on.
+                        problems.append("%s: %s" % (category_name, str(exc)[:120]))
+                        log.warning(
+                            "offline Jackett %s page %d failed: %s",
+                            category_name, page, exc,
+                        )
+                        break
+                    blocks = TORZNAB_ITEM_RE.findall(text)
+                    processed += len(blocks)
+                    entries = _offline_parse_torznab(blocks, category_name)
+                    total += _offline_upsert(conn, entries)
+                    _offline_job_update(
+                        processed=processed, imported=total,
+                        skipped=max(0, processed - total),
+                    )
+                    if len(blocks) < limit:
+                        break
+        finally:
+            conn.close()
+        message = "Из Jackett добавлено/обновлено %d" % total
+        if problems:
+            message += " (частично: %s)" % "; ".join(problems[:3])
+        offline_save_config({
+            "last_run": time.time(),
+            "last_attempt": time.time(),
+            "last_result": message,
+        })
+        _offline_job_update(
+            running=False, phase="done", processed=processed,
+            imported=total, skipped=max(0, processed - total),
+            finished=time.time(), result=message,
+            error="; ".join(problems[:3]),
+        )
+        log.info("offline Jackett refresh finished: %d entries", total)
+        return {"processed": processed, "imported": total, "problems": problems}
+    except Exception as exc:
+        offline_save_config({
+            "last_attempt": time.time(),
+            "last_result": "Ошибка: %s" % str(exc)[:300],
+        })
+        _offline_job_update(
+            running=False, phase="error", finished=time.time(),
+            error=str(exc)[:500],
+        )
+        log.warning("offline Jackett refresh failed: %s", exc)
+        raise
+
+
+def _offline_start(phase, target, *args, **kwargs):
+    with OFFLINE_LOCK:
+        if OFFLINE_JOBS.get("running"):
+            return False
+        OFFLINE_JOBS.update({
+            "running": True, "phase": phase, "source": str(target or ""),
+            "processed": 0, "imported": 0, "skipped": 0,
+            "started": time.time(), "finished": 0.0, "error": "", "result": "",
+        })
+
+    def worker():
+        try:
+            if phase == "jackett":
+                offline_refresh_from_jackett()
+            elif phase == "dump":
+                offline_dump()
+            elif phase == "url":
+                offline_import_url(target)
+            else:
+                offline_import_path(target, delete_after=kwargs.get("delete_after", False))
+        except Exception:
+            pass
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
+
+
+def offline_search(query, kind="", limit=60):
+    tokens = _offline_norm(query).split()[:8]
+    where = []
+    params = []
+    if kind in ("movies", "series"):
+        where.append("category = ?")
+        params.append(kind)
+    for token in tokens:
+        where.append("title_norm LIKE ?")
+        params.append("%" + token + "%")
+    sql = (
+        "SELECT id, title, info_hash, magnet, forum_name, category, size, "
+        "seeders, leechers, downloads, registered FROM releases"
+    )
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY seeders DESC, downloads DESC, registered DESC, title LIMIT ?"
+    params.append(max(1, min(500, int(limit or 60))))
+    conn = _offline_conn()
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+    return [dict(row) for row in rows]
+
+
+def offline_status():
+    config = offline_load_config()
+    conn = _offline_conn()
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM releases").fetchone()[0]
+        movies = conn.execute(
+            "SELECT COUNT(*) FROM releases WHERE category='movies'"
+        ).fetchone()[0]
+        series = conn.execute(
+            "SELECT COUNT(*) FROM releases WHERE category='series'"
+        ).fetchone()[0]
+        updated = conn.execute("SELECT MAX(updated) FROM releases").fetchone()[0] or 0
+    finally:
+        conn.close()
+    try:
+        db_size = OFFLINE_DB.stat().st_size
+    except OSError:
+        db_size = 0
+    job = _offline_job_state()
+    interval = max(1, int(config.get("interval_hours") or 24))
+    last_run = float(config.get("last_run") or 0)
+    next_run = (last_run + interval * 3600) if last_run else 0
+    return {
+        "enabled": bool(config.get("enabled")),
+        "interval_hours": interval,
+        "pages": int(config.get("pages") or 1),
+        "limit": int(config.get("limit") or 200),
+        "total": total,
+        "movies": movies,
+        "series": series,
+        "db_size": db_size,
+        "updated": updated,
+        "last_run": last_run,
+        "next_run": next_run,
+        "last_result": config.get("last_result") or "",
+        "last_dump": float(config.get("last_dump") or 0),
+        "dump_ready": OFFLINE_DUMP_PATH.exists(),
+        "job": job,
+    }
+
+
+def offline_dump():
+    """Write a popularity-ordered XML snapshot of the offline index."""
+    import xml.sax.saxutils as saxutils
+
+    _offline_job_update(
+        running=True, phase="dump", source="dump", processed=0,
+        imported=0, skipped=0, started=time.time(), finished=0.0,
+        error="", result="",
+    )
+    OFFLINE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = OFFLINE_DUMP_PATH.with_suffix(".xml.tmp")
+    count = 0
+    conn = _offline_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id, title, info_hash, forum_id, forum_name, category, size, "
+            "seeders, leechers, downloads, registered FROM releases "
+            "WHERE category IN ('movies', 'series') "
+            "ORDER BY seeders DESC, downloads DESC, registered DESC, title"
+        )
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write('<?xml version="1.0" encoding="UTF-8"?>\n<torrents>\n')
+            for row in rows:
+                count += 1
+                title = saxutils.escape(str(row["title"] or ""))
+                forum = saxutils.escape(str(row["forum_name"] or ""))
+                registered = int(row["registered"] or 0)
+                stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(registered)) if registered else ""
+                fh.write(
+                    '<torrent id=%s registred_at=%s size="%d">\n'
+                    '<torrent hash="%s" tracker_id="0"/>\n'
+                    '<forum id=%s>%s</forum>\n'
+                    "<title>%s</title>\n"
+                    "</torrent>\n"
+                    % (
+                        saxutils.quoteattr(str(row["id"] or "")),
+                        saxutils.quoteattr(stamp),
+                        int(row["size"] or 0),
+                        saxutils.escape(str(row["info_hash"] or "")),
+                        saxutils.quoteattr(str(row["forum_id"] or "")),
+                        forum,
+                        title,
+                    )
+                )
+            fh.write("</torrents>\n")
+        os.replace(tmp, OFFLINE_DUMP_PATH)
+    finally:
+        conn.close()
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    offline_save_config({"last_dump": time.time()})
+    message = "Выгружено %d раздач" % count
+    _offline_job_update(
+        running=False, phase="done", processed=count, imported=count,
+        finished=time.time(), result=message,
+    )
+    log.info("offline dump finished: %d entries", count)
+    return {"count": count, "path": str(OFFLINE_DUMP_PATH)}
+
+
+def offline_scheduler():
+    time.sleep(20)
+    while True:
+        try:
+            config = offline_load_config()
+            if config.get("enabled") and not _offline_job_state().get("running"):
+                interval = max(1, int(config.get("interval_hours") or 24)) * 3600
+                last_run = float(config.get("last_run") or 0)
+                last_attempt = float(config.get("last_attempt") or 0)
+                now = time.time()
+                if now - last_run >= interval and now - last_attempt >= 900:
+                    _offline_start("jackett", "jackett")
+                    for _ in range(1800):
+                        if not _offline_job_state().get("running"):
+                            break
+                        time.sleep(1)
+        except Exception as exc:
+            log.warning("offline scheduler: %s", exc)
+        time.sleep(60)
+
+
+def _offline_torznab_item(row):
+    published = int(row.get("registered") or 0) or int(row.get("updated") or 0)
+    pub_date = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(published))
+    size = int(row.get("size") or 0)
+    magnet = _xml_escape(row.get("magnet") or "")
+    seeders = int(row.get("seeders") or 0)
+    peers = int(row.get("leechers") or 0)
+    category = "5000" if row.get("category") == "series" else "2000"
+    return (
+        "<item>"
+        "<title>%s</title>"
+        '<guid isPermaLink="false">offline-%s</guid>'
+        "<link>%s</link>"
+        '<enclosure url="%s" length="%d" type="application/x-bittorrent" />'
+        "<pubDate>%s</pubDate>"
+        "<size>%d</size>"
+        '<torznab:attr name="seeders" value="%d" />'
+        '<torznab:attr name="peers" value="%d" />'
+        '<torznab:attr name="category" value="%s" />'
+        '<torznab:attr name="magneturl" value="%s" />'
+        '<jackettindexer id="offline">Офлайн XML</jackettindexer>'
+        "</item>"
+    ) % (
+        _cdata(row.get("title") or ""),
+        _xml_escape(row.get("id") or ""),
+        magnet, magnet, size, pub_date, size, seeders, peers, category, magnet,
+    )
+
+
+def offline_torznab(query, kind="", limit=60):
+    rows = offline_search(query, kind, limit)
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<rss version="2.0" '
+        'xmlns:torznab="http://torznab.com/schemas/2015/feed">\n'
+        "<channel>\n<title>media-offline</title>\n"
+        + "\n".join(_offline_torznab_item(row) for row in rows)
+        + "\n</channel>\n</rss>\n"
+    ).encode("utf-8")
+    return body
+
+
+def offline_results(query, kind="", limit=60):
+    now_ms = int(time.time() * 1000)
+    items = []
+    for row in offline_search(query, kind, limit):
+        published = int(row.get("registered") or 0)
+        items.append({
+            "Title": row.get("title") or "",
+            "Tracker": "Офлайн XML",
+            "Size": int(row.get("size") or 0),
+            "PublishDate": time.strftime(
+                "%Y-%m-%d %H:%M", time.localtime(published)
+            ) if published else "",
+            "PublisTime": published,
+            "Seeders": int(row.get("seeders") or 0),
+            "Peers": int(row.get("leechers") or 0),
+            "MagnetUri": row.get("magnet") or "",
+            "Link": row.get("magnet") or "",
+            "CategoryDesc": "Сериал" if row.get("category") == "series" else "Фильм",
+            "hash": row.get("info_hash") or row.get("id") or "",
+            "viewed": 0,
+            "checked_at": now_ms,
+            "source_rank": 900,
+            "offline": True,
+        })
+    return items
+
+
 _subtitle_jobs = {}
 _subtitle_failed = {}
 _subtitle_lock = threading.Lock()
@@ -5827,6 +6667,25 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("request too large")
         return self.rfile.read(length) if length else b""
 
+    def save_body(self, target):
+        """Stream an upload straight to disk without buffering it in memory."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            raise ValueError("empty upload")
+        if length > OFFLINE_UPLOAD_LIMIT:
+            raise ValueError("upload is too large")
+        target = Path(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        remaining = length
+        with open(target, "wb") as fh:
+            while remaining > 0:
+                chunk = self.rfile.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                fh.write(chunk)
+                remaining -= len(chunk)
+        return length
+
     def send_file(self, path, content_type):
         """Serve a file with byte-range support (used for HLS segments)."""
         path = Path(path)
@@ -6019,6 +6878,36 @@ class Handler(BaseHTTPRequestHandler):
             # Fast liveness check: do not touch qBittorrent or Jackett, so a
             # slow or stopped client cannot make media-api look down.
             self.send_json(200, {"ok": True})
+            return
+        if path in ("/offline", "/offline/status"):
+            if not self.require_auth():
+                return
+            self.send_json(200, {"ok": True, **offline_status()})
+            return
+        if path == "/offline/results":
+            query = urllib.parse.parse_qs(parsed.query)
+            search = (query.get("q") or [""])[0]
+            kind = (query.get("type") or [""])[0]
+            limit = int((query.get("limit") or ["60"])[0] or 60)
+            self.send_json(200, {
+                "ok": True,
+                "results": offline_results(search, kind, limit),
+            })
+            return
+        if path == "/offline/torznab":
+            query = urllib.parse.parse_qs(parsed.query)
+            search = (query.get("q") or [""])[0]
+            kind = (query.get("type") or [""])[0]
+            limit = int((query.get("limit") or ["60"])[0] or 60)
+            self.send_xml(200, offline_torznab(search, kind, limit))
+            return
+        if path == "/offline/dump":
+            if not self.require_auth():
+                return
+            if not OFFLINE_DUMP_PATH.exists():
+                self.send_json(404, {"ok": False, "error": "dump is not ready"})
+                return
+            self.send_file(OFFLINE_DUMP_PATH, "application/xml; charset=utf-8")
             return
         if path == "/probe":
             if not self.require_auth():
@@ -6588,6 +7477,78 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.handle_download()
                 return
+            if path == "/offline/config":
+                if not self.require_auth():
+                    return
+                payload = json.loads(self.body() or b"{}")
+                updates = {}
+                if "enabled" in payload:
+                    updates["enabled"] = bool(payload.get("enabled"))
+                if "interval_hours" in payload:
+                    updates["interval_hours"] = max(
+                        1, min(168, int(payload.get("interval_hours") or 24))
+                    )
+                if "pages" in payload:
+                    updates["pages"] = max(1, min(20, int(payload.get("pages") or 1)))
+                if "limit" in payload:
+                    updates["limit"] = max(20, min(500, int(payload.get("limit") or 200)))
+                offline_save_config(updates)
+                if updates.get("enabled") and not offline_load_config().get("last_run"):
+                    _offline_start("jackett", "jackett")
+                self.send_json(200, {"ok": True, **offline_status()})
+                return
+            if path == "/offline/import":
+                if not self.require_auth():
+                    return
+                content_type = (self.headers.get("Content-Type") or "").lower()
+                if "application/json" in content_type:
+                    payload = json.loads(self.body() or b"{}")
+                    source = str(payload.get("path") or payload.get("url") or "").strip()
+                    if not source:
+                        self.send_json(400, {"ok": False, "error": "path or url is required"})
+                        return
+                    if source.lower().startswith(("http://", "https://")):
+                        started = _offline_start("url", source)
+                    else:
+                        candidate = Path(source).expanduser()
+                        if not candidate.is_file():
+                            self.send_json(400, {"ok": False, "error": "file not found"})
+                            return
+                        started = _offline_start("import", str(candidate))
+                else:
+                    query = urllib.parse.parse_qs(parsed.query)
+                    name = (query.get("name") or ["upload.xml"])[0]
+                    suffix = Path(name).suffix.lower()
+                    if suffix not in (".xml", ".xz", ".gz", ".bz2"):
+                        suffix = ".xml"
+                    target = OFFLINE_DIR / ("upload-" + uuid.uuid4().hex + suffix)
+                    try:
+                        self.save_body(target)
+                    except ValueError as exc:
+                        self.send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    started = _offline_start("import", str(target), delete_after=True)
+                if not started:
+                    self.send_json(409, {"ok": False, "error": "another offline job is running"})
+                    return
+                self.send_json(202, {"ok": True, **offline_status()})
+                return
+            if path == "/offline/refresh":
+                if not self.require_auth():
+                    return
+                if not _offline_start("jackett", "jackett"):
+                    self.send_json(409, {"ok": False, "error": "another offline job is running"})
+                    return
+                self.send_json(202, {"ok": True, **offline_status()})
+                return
+            if path == "/offline/dump":
+                if not self.require_auth():
+                    return
+                if not _offline_start("dump", "dump"):
+                    self.send_json(409, {"ok": False, "error": "another offline job is running"})
+                    return
+                self.send_json(202, {"ok": True, **offline_status()})
+                return
             if path == "/organize":
                 if not self.require_auth():
                     return
@@ -6943,7 +7904,9 @@ def main():
     for path in (INCOMING, MOVIES, SERIES):
         ensure_dir(path)
     ensure_dir(INCOMING / "incomplete")
+    ensure_dir(OFFLINE_DIR)
     threading.Thread(target=organizer_loop, daemon=True).start()
+    threading.Thread(target=offline_scheduler, daemon=True).start()
     log.info("listening on %s:%s", LISTEN_HOST, LISTEN_PORT)
     ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler).serve_forever()
 

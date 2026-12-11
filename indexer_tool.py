@@ -975,7 +975,7 @@ def _captcha_prompt(client, items):
     if shown_url:
         print("  Или откройте картинку в браузере: %s" % shown_url)
     if not path and not shown_url:
-        # Jackett did not expose the captcha image at all (RuTracker does
+        # Jackett did not expose the captcha image at all (some indexers do
         # this).  Typing a code blindly cannot work, so hand over to the web
         # UI instead of asking for one.
         raise WebUIRequired(

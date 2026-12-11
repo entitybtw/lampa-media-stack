@@ -54,7 +54,7 @@ if [ "$JELLYFIN_ENABLED" = "1" ]; then
 fi
 check "TorrServer" "http://127.0.0.1:$TORRSERVER_PORT/echo"
 
-# TorrServer's built-in Rutor search is optional and off by default, so it must
+# TorrServer's built-in torrent search is optional and off by default, so it must
 # not fail the stack.  Its Torznab client is what the installer points at
 # media-api; when it is enabled it is a useful second end-to-end check.
 ts_settings=$(curl -sS --max-time 10 -X POST -H 'Content-Type: application/json' \

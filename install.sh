@@ -1989,6 +1989,7 @@ JELLYFIN_PORT="$JELLYFIN_PORT"
 TORRSERVER_BINARY="$TORRSERVER_BINARY"
 TS_PROXYURL="${TS_PROXYURL:-}"
 TS_PROXYMODE="${TS_PROXYMODE:-tracker}"
+GATEWAY_KILL_SWITCH="${GATEWAY_KILL_SWITCH:-0}"
 EOF
   chmod 600 "$ROOT/.env"
 }
@@ -2511,6 +2512,82 @@ except Exception as exc:
 PY
 ) || true
   [ -n "$_ts_out" ] && warn2 "TorrServer: $_ts_out" "TorrServer: $_ts_out"
+  return 0
+}
+
+# Point qBittorrent at the gateway dispatcher when the kill switch is on.
+# Disabling DHT/PEX/LSD/UPnP keeps connection setup on TCP so it can actually
+# be proxied; if the gateway is down, the connection fails closed instead of
+# leaking the real address.  Turning the switch off removes our proxy again.
+configure_qbt_proxy() {
+  _qbt_base="http://127.0.0.1:${QBITTORRENT_PORT:-8080}"
+  _qbt_tries=0
+  while [ "$_qbt_tries" -lt 20 ]; do
+    curl -fsS --max-time 2 "$_qbt_base/api/v2/app/version" >/dev/null 2>&1 && break
+    _qbt_tries=$((_qbt_tries + 1))
+    sleep 1
+  done
+  python3 - "$_qbt_base" "$QBT_USER" "$QBT_PASS" "$GATEWAY_KILL_SWITCH" <<'PY'
+import http.cookiejar
+import json
+import sys
+import urllib.parse
+import urllib.request
+
+base, user, password, kill = sys.argv[1:5]
+kill = str(kill).strip().lower() in ("1", "true", "yes", "on")
+jar = http.cookiejar.CookieJar()
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+
+def call(path, data=None, headers=None):
+    request = urllib.request.Request(base + path, data=data, headers=headers or {})
+    return opener.open(request, timeout=15).read()
+
+
+try:
+    body = urllib.parse.urlencode({"username": user, "password": password}).encode()
+    answer = call("/api/v2/auth/login", body, {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Referer": base,
+    })
+    if b"Fails." in answer:
+        print("login failed")
+        raise SystemExit(0)
+    prefs = json.loads(call("/api/v2/app/preferences").decode("utf-8"))
+    current_ip = str(prefs.get("proxy_ip") or "")
+    if kill:
+        wanted = {
+            "proxy_type": "HTTP",
+            "proxy_ip": "gateway-proxy",
+            "proxy_port": 8123,
+            "proxy_auth_enabled": False,
+            "proxy_peer_connections": True,
+            "proxy_bittorrent": True,
+            "proxy_misc": True,
+            "proxy_rss": True,
+            "proxy_hostname_lookup": True,
+            "dht": False,
+            "pex": False,
+            "lsd": False,
+            "upnp": False,
+        }
+    elif current_ip == "gateway-proxy":
+        wanted = {
+            "proxy_type": "None",
+            "proxy_peer_connections": False,
+        }
+    else:
+        raise SystemExit(0)
+    data = urllib.parse.urlencode({"json": json.dumps(wanted)}).encode()
+    call("/api/v2/app/setPreferences", data, {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Referer": base,
+    })
+    print("kill switch on" if kill else "gateway proxy removed")
+except Exception as exc:
+    print("qBittorrent proxy was not changed (%s)" % str(exc)[:120])
+PY
   return 0
 }
 
@@ -3632,6 +3709,7 @@ GATEWAY_HOSTS=$GATEWAY_HOSTS
 GATEWAY_UPSTREAM=$GATEWAY_UPSTREAM
 GATEWAY_CONNECT_TIMEOUT=${GATEWAY_TIMEOUT:-20}
 GATEWAY_BYPASS=$GATEWAY_BYPASS
+GATEWAY_KILL_SWITCH=${GATEWAY_KILL_SWITCH:-0}
 EOF
   chmod 600 "$_gfile"
 }
@@ -3809,6 +3887,7 @@ disable_gateway() {
   GATEWAY_PASS=""
   GATEWAY_TORRSERVER="0"
   GATEWAY_MEDIA_API="0"
+  GATEWAY_KILL_SWITCH="0"
   TS_PROXYURL=""
   TS_PROXYMODE="tracker"
   MEDIA_API_PROXY=""
@@ -3832,6 +3911,8 @@ gateway_summary() {
   kv2 "TorrServer:" "TorrServer:" "$_gw_ts"
   if [ "$GATEWAY_MEDIA_API" = "1" ]; then _gw_api=$(pick 'да' 'yes'); else _gw_api=$(pick 'нет' 'no'); fi
   kv2 "media-api:" "media-api:" "$_gw_api"
+  if [ "$GATEWAY_KILL_SWITCH" = "1" ]; then _gw_kill=$(pick 'да (при сбое gateway торрент-трафик блокируется)' 'yes (torrent traffic is blocked if the gateway is down)'); else _gw_kill=$(pick 'нет' 'no'); fi
+  kv2 "Kill switch:" "Kill switch:" "$_gw_kill"
   kv2 "Таймаут:" "Timeout:" "${GATEWAY_TIMEOUT:-20}s"
   [ -n "${GATEWAY_BYPASS:-}" ] && \
     kv2 "Напрямую:" "Direct:" "$GATEWAY_BYPASS"
@@ -4028,6 +4109,31 @@ EOF
     fi
   else
     warn2 "media-api без сторонних библиотек умеет только HTTP-прокси; для SOCKS он не настраивается." "media-api uses only the standard library and supports HTTP proxies only; SOCKS is not configured for it."
+  fi
+
+  _gw_kill_default="n"
+  [ "$GATEWAY_KILL_SWITCH" = "1" ] && _gw_kill_default="y"
+  if confirm2 \
+    "  Включить kill switch: блокировать торрент-трафик, если gateway недоступен?" \
+    "  Enable the kill switch: block torrent traffic if the gateway is down?" \
+    "$_gw_kill_default"; then
+    GATEWAY_KILL_SWITCH="1"
+    # Streaming (TorrServer) and downloads (qBittorrent) go through the local
+    # dispatcher.  It fails closed when the upstream is missing or down, so a
+    # VPN drop cannot leak the real address.
+    GATEWAY_TORRSERVER="1"
+    TS_PROXYURL="http://gateway-proxy:8123"
+    TS_PROXYMODE="full"
+    if [ "$GATEWAY_MEDIA_API" != "1" ] && [ "$GATEWAY_TYPE" = "http" ]; then
+      GATEWAY_MEDIA_API="1"
+      MEDIA_API_PROXY="$GATEWAY_UPSTREAM"
+    fi
+  else
+    GATEWAY_KILL_SWITCH="0"
+    if [ "$GATEWAY_TORRSERVER" = "1" ]; then
+      TS_PROXYURL="$GATEWAY_UPSTREAM"
+      TS_PROXYMODE="tracker"
+    fi
   fi
 
   section "Дополнительно" "Advanced"
@@ -4229,6 +4335,7 @@ load_existing_settings() {
   GATEWAY_PASS=""
   GATEWAY_TORRSERVER="0"
   GATEWAY_MEDIA_API="0"
+  GATEWAY_KILL_SWITCH="0"
   GATEWAY_TIMEOUT="${GATEWAY_TIMEOUT:-20}"
   GATEWAY_BYPASS="${GATEWAY_BYPASS:-}"
   _gfile="$ROOT/secrets/gateway.env"
@@ -4243,6 +4350,8 @@ load_existing_settings() {
       _g_timeout=$(env_get "$_gfile" GATEWAY_CONNECT_TIMEOUT)
       [ -n "$_g_timeout" ] && GATEWAY_TIMEOUT="$_g_timeout"
       GATEWAY_BYPASS=$(env_get "$_gfile" GATEWAY_BYPASS)
+      GATEWAY_KILL_SWITCH=$(env_get "$_gfile" GATEWAY_KILL_SWITCH)
+      [ -n "$GATEWAY_KILL_SWITCH" ] || GATEWAY_KILL_SWITCH="0"
       GATEWAY_TYPE=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).scheme or "http")' "$_g_upstream")
       GATEWAY_HOST=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "$_g_upstream")
       GATEWAY_PORT=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).port or "")' "$_g_upstream")
@@ -4686,6 +4795,7 @@ fresh_install() {
 
   start_media_api || true
   configure_torrserver_torznab
+  configure_qbt_proxy
 
   ensure_jackett_ready
   log2 "Проверяю стек..." "Checking the stack..."
@@ -4780,6 +4890,7 @@ existing_install() {
   fi
   start_media_api || true
   configure_torrserver_torznab
+  configure_qbt_proxy
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
   MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
@@ -4856,6 +4967,7 @@ settings_install() {
   fi
   start_media_api || true
   configure_torrserver_torznab
+  configure_qbt_proxy
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
   MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \
@@ -4959,6 +5071,7 @@ update_install() {
   fi
   start_media_api || true
   configure_torrserver_torznab
+  configure_qbt_proxy
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
   if MEDIA_ROOT="$ROOT" MEDIA_LAN_IP="$LAN_IP" JACKETT_PORT="$JACKETT_PORT" \

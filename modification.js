@@ -10822,19 +10822,166 @@
     return order.map(function (key) { return map[key]; });
   }
 
+  // ------------------------------------------------------------------
+  // Torrent source: online / offline XML dump / automatic fallback
+  // ------------------------------------------------------------------
+
+  var SOURCE_MODE_KEY = 'media_source_mode';
+  var SOURCE_MODES = ['auto', 'online', 'dump'];
+
+  function torrentSourceMode() {
+    try {
+      var mode = Lampa.Storage.get(SOURCE_MODE_KEY, 'auto');
+      if (SOURCE_MODES.indexOf(mode) >= 0) return mode;
+    } catch (e) {}
+    return 'auto';
+  }
+
+  function sourceModeTitle(mode) {
+    if (mode === 'online') return 'Источник: онлайн';
+    if (mode === 'dump') return 'Источник: офлайн-база';
+    return 'Источник: авто';
+  }
+
+  function offlineKind(params) {
+    var card = params.movie || {};
+    return (card.number_of_seasons > 0 || card.original_name) ? 'series' : 'movies';
+  }
+
+  function offlineSearchText(params) {
+    var card = params.movie || {};
+    var value = params.search;
+    if (!value) value = card.title || card.name || card.original_title || card.original_name || '';
+    return String(value).replace(/\s+/g, ' ').trim();
+  }
+
+  function fetchOfflineResults(params, oncomplete, onerror) {
+    var search = offlineSearchText(params);
+    if (!search) {
+      oncomplete({ Results: [] });
+      return;
+    }
+    var path = '/offline/results?q=' + encodeURIComponent(search) +
+      '&type=' + encodeURIComponent(offlineKind(params)) +
+      '&limit=100';
+
+    getApi(path, getToken(), function (err, data) {
+      if (err) {
+        if (onerror) onerror(err.message || 'offline');
+        else oncomplete({ Results: [] });
+        return;
+      }
+      oncomplete({ Results: (data && data.results) || [] });
+    }, 15000);
+  }
+
+  function runOnlineWithOffline(original, params, oncomplete, onerror) {
+    original.call(Lampa.Parser, params, function (data) {
+      var items = (data && data.Results) || [];
+      if (items.length) {
+        oncomplete(data);
+        return;
+      }
+      fetchOfflineResults(params, oncomplete, function (err) {
+        if (onerror) onerror(err);
+        else oncomplete({ Results: [] });
+      });
+    }, function (err) {
+      fetchOfflineResults(params, oncomplete, function (offlineError) {
+        if (onerror) onerror(err || offlineError);
+        else oncomplete({ Results: [] });
+      });
+    });
+  }
+
+  function installSourceSwitchStyles() {
+    if (document.getElementById('media-source-switch-style')) return;
+    var style = document.createElement('style');
+    style.id = 'media-source-switch-style';
+    style.textContent =
+      '.media-source-switch{display:inline-flex!important;align-items:center;' +
+      'margin-left:10px;padding:0 18px;height:38px;vertical-align:top;}' +
+      '.media-source-switch span{white-space:nowrap;font-size:.9em;opacity:.9;}' +
+      '.media-source-switch--dump span{opacity:1;font-weight:600;}';
+    document.head.appendChild(style);
+  }
+
+  function installSourceSwitch(head) {
+    if (!head || !head.length) return;
+    installSourceSwitchStyles();
+    var button = head.find('.media-source-switch');
+    if (button.length) {
+      button.find('span').text(sourceModeTitle(torrentSourceMode()));
+      button.toggleClass('media-source-switch--dump', torrentSourceMode() === 'dump');
+      return;
+    }
+
+    button = $('<div class="simple-button simple-button--filter selector media-source-switch"><span></span></div>');
+    button.find('span').text(sourceModeTitle(torrentSourceMode()));
+    button.on('hover:enter', function () {
+      var mode = torrentSourceMode();
+      var next = SOURCE_MODES[(SOURCE_MODES.indexOf(mode) + 1) % SOURCE_MODES.length];
+      try { Lampa.Storage.set(SOURCE_MODE_KEY, next); } catch (e) {}
+      button.find('span').text(sourceModeTitle(next));
+      button.toggleClass('media-source-switch--dump', next === 'dump');
+      try {
+        Lampa.Activity.replace({ page: 1 });
+      } catch (e) {}
+    });
+    head.append(button);
+  }
+
+  function installTorrentSourceSwitch() {
+    if (!window.Lampa || !Lampa.Listener || !Lampa.Activity) return;
+    if (Lampa.Listener.__mediaSourceSwitch) return;
+    Lampa.Listener.__mediaSourceSwitch = true;
+
+    function refresh() {
+      var active = null;
+      try { active = Lampa.Activity.active(); } catch (e) {}
+      if (!active || active.component !== 'torrents' || !active.activity) return;
+      var slide = active.activity.render();
+      if (!slide || !slide.find) return;
+      var head = slide.find('.explorer__files-head');
+      if (head.length) installSourceSwitch(head);
+    }
+
+    Lampa.Listener.follow('activity', function (event) {
+      if (!event || event.component !== 'torrents') return;
+      if (event.type !== 'start' && event.type !== 'create') return;
+      // The filter bar is appended while the torrent search starts; give it
+      // one tick so our switch lands after it instead of being replaced.
+      setTimeout(refresh, 60);
+    });
+  }
+
   function patchParser() {
     if (!window.Lampa || !Lampa.Parser || Lampa.Parser.__mediaPatched) return;
     var original = Lampa.Parser.get;
 
     Lampa.Parser.get = function (params, oncomplete, onerror) {
       params = params || {};
-      // A manual/global search must stay exactly as typed.
+      var mode = torrentSourceMode();
+
+      if (mode === 'dump') {
+        fetchOfflineResults(params, oncomplete, onerror);
+        return;
+      }
+
+      // A manual/global search must stay exactly as typed: no extra title
+      // variants.  The offline dump is still a safe fallback in auto mode.
       if (params.from_search || params.global || params.__mediaNoExpand) {
-        return original.apply(this, arguments);
+        if (mode === 'online') return original.apply(this, arguments);
+        runOnlineWithOffline(original, params, oncomplete, onerror);
+        return;
       }
 
       var queries = searchQueries(params);
-      if (queries.length < 2) return original.apply(this, arguments);
+      if (queries.length < 2) {
+        if (mode === 'online') return original.apply(this, arguments);
+        runOnlineWithOffline(original, params, oncomplete, onerror);
+        return;
+      }
 
       var groups = [];
       var finished = false;
@@ -10865,8 +11012,18 @@
           } catch (e) {}
         }
 
-        if (merged.length) oncomplete({ Results: merged });
-        else if (onerror) onerror(firstError || '');
+        if (merged.length) {
+          oncomplete({ Results: merged });
+          return;
+        }
+        if (mode === 'auto') {
+          fetchOfflineResults(params, oncomplete, function (err) {
+            if (onerror) onerror(firstError || err);
+            else oncomplete({ Results: [] });
+          });
+          return;
+        }
+        if (onerror) onerror(firstError || '');
         else oncomplete({ Results: [] });
       }
 
@@ -11677,6 +11834,7 @@
     patchController();
     patchSelect();
     patchParser();
+    installTorrentSourceSwitch();
     patchTorserverParse();
     enableTranscoding();
     bindLocalFullCard();
