@@ -4248,6 +4248,7 @@ EOF
         >/etc/systemd/system/media-killswitch-route.timer
     fi
     systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable media-killswitch-route.service >/dev/null 2>&1 || true
     systemctl enable --now media-killswitch-route.timer >/dev/null 2>&1 || true
   fi
 
@@ -4259,6 +4260,7 @@ EOF
 disable_killswitch_route() {
   if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
     systemctl disable --now media-killswitch-route.timer >/dev/null 2>&1 || true
+    systemctl disable --now media-killswitch-route.service >/dev/null 2>&1 || true
     systemctl stop media-killswitch-route.service >/dev/null 2>&1 || true
   fi
   if [ -x "$ROOT/scripts/killswitch_route.sh" ]; then

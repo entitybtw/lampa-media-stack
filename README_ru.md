@@ -754,9 +754,10 @@ KILLSWITCH_LAN_SUBNET=192.168.2.0/24
 KILLSWITCH_PEER_PORT=6881
 ```
 
-Скрипт читает `secrets/killswitch-route.env` (права 600), а
-`media-killswitch-route.timer` переприменяет правила каждые пять минут,
-поэтому перезагрузка или смена сети не снимает защиту незаметно.
+Скрипт читает `secrets/killswitch-route.env` (права 600).  Systemd-служба
+применяет правила до запуска Docker, а `media-killswitch-route.timer`
+переприменяет их каждые пять минут, поэтому перезагрузка или смена сети не
+снимает защиту незаметно.
 
 * Трафик из `TORRENT_SUBNET` уходит в таблицу `100` (`default via
   KILLSWITCH_GATEWAY`).  Blackhole в таблице `101` ловит всё остальное,

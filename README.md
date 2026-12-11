@@ -737,8 +737,9 @@ KILLSWITCH_LAN_SUBNET=192.168.2.0/24
 KILLSWITCH_PEER_PORT=6881
 ```
 
-The installed script reads `secrets/killswitch-route.env` (mode 600) and is
-re-applied by `media-killswitch-route.timer` every five minutes, so a reboot
+The installed script reads `secrets/killswitch-route.env` (mode 600).  The
+systemd service applies it before Docker starts, and
+`media-killswitch-route.timer` re-applies it every five minutes, so a reboot
 or a network change cannot silently drop the rules.
 
 * Traffic from `TORRENT_SUBNET` goes to table `100` (`default via

@@ -1,10 +1,14 @@
 [Unit]
 Description=Route torrent containers through the gateway (kill switch)
 Documentation=file:///opt/media/README.md
-After=network-online.target docker.service
+After=network-online.target
+Before=docker.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 EnvironmentFile=-/opt/media/secrets/killswitch-route.env
 ExecStart=/opt/media/scripts/killswitch_route.sh apply
+
+[Install]
+WantedBy=multi-user.target
