@@ -6,10 +6,17 @@ Environment:
   MEDIA_LAN_IP            host address reachable from the TV/browser (required)
   MEDIA_EXTERNAL_ADDRESSES
                           comma-separated external hosts, optionally with the
-                          Lampa web port (``host`` or ``host:port``).  Each
-                          host gets its own entry in setup.js, so opening
-                          Lampa through a DDNS name uses that name for the
-                          API, TorrServer and Jackett instead of the LAN IP.
+                          Lampa web port (``host`` or ``host:port``).
+
+The generated setup.js also reads ``location.hostname`` at runtime.  Any
+dotted name the page is opened through is used for media-api, TorrServer and
+Jackett automatically, so a DDNS/tunnel name that publishes the same service
+ports works even when it is not listed here.  Known names and per-name service
+ports come from ``<root>/secrets/external-addresses.conf`` (written by the
+installer) or from the CLI:
+
+  prepare-lampa.py --external lampa.example.org \\
+      --external-service lampa.example.org=8099,8090,9117
 
 The script reads the API key from Jackett's ServerConfig.json, so the key is
 never hard-coded in this repository.
@@ -26,6 +33,7 @@ ROOT = Path(os.environ.get("MEDIA_ROOT", "/opt/media"))
 HTML = ROOT / "lampa" / "html"
 INDEX = HTML / "index.html"
 SETUP = HTML / "setup.js"
+EXTERNAL_CONF = ROOT / "secrets" / "external-addresses.conf"
 JACKETT_CONFIG = ROOT / "jackett" / "config" / "Jackett" / "ServerConfig.json"
 LAN_IP = os.environ.get("MEDIA_LAN_IP", "").strip()
 EXTERNAL_ADDRESSES = os.environ.get("MEDIA_EXTERNAL_ADDRESSES", "").strip()
@@ -64,25 +72,116 @@ def parse_address(value, default_port=80):
     return host, port
 
 
-def build_hosts():
-    """Map every known hostname to the ports Lampa must use there."""
+def default_service_ports():
+    return int(MEDIA_API_PORT), int(TORRSERVER_PORT), int(JACKETT_PORT)
+
+
+def parse_service_ports(value):
+    """Accept ``api,torrserver,jackett`` in any of , ; : / space form."""
+    parts = [part for part in re.split(r"[,;:/\s]+", str(value or "").strip()) if part]
+    if not parts:
+        return None
+    if len(parts) != 3:
+        return None
+    try:
+        ports = tuple(int(part) for part in parts)
+    except ValueError:
+        return None
+    if any(port < 1 or port > 65535 for port in ports):
+        return None
+    return ports
+
+
+def read_external_conf():
+    """Read enabled records from secrets/external-addresses.conf.
+
+    The file is written by install.sh as ``host|web_port|forwarded|enabled``
+    or, when a name publishes the services on different ports,
+    ``host|web_port|forwarded|enabled|api_port|torrserver_port|jackett_port``.
+    """
+    records = {}
+    if not EXTERNAL_CONF.exists():
+        return records
+    try:
+        lines = EXTERNAL_CONF.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return records
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) not in (4, 7):
+            continue
+        host = parts[0].lower()
+        if not valid_host(host):
+            continue
+        if parts[3] != "1":
+            continue
+        try:
+            web_port = int(parts[1]) if parts[1] else 80
+        except ValueError:
+            continue
+        if not 1 <= web_port <= 65535:
+            continue
+        ports = parse_service_ports(",".join(parts[4:7])) if len(parts) == 7 else None
+        if ports is None:
+            ports = default_service_ports()
+        records[host] = {"web_port": web_port, "ports": ports}
+    return records
+
+
+def build_hosts(cli_external=None, cli_services=None):
+    """Map every known hostname to the ports Lampa must use there.
+
+    The file written by the installer wins for its hosts, so an address with
+    custom service ports keeps them.  Environment and CLI values only add
+    hosts or update the web port.
+    """
     hosts = {}
 
-    def add(value, default_port=80):
-        parsed = parse_address(value, default_port)
+    def add(host, web_port, ports):
+        hosts[host] = {
+            "lampa_port": web_port,
+            "api_port": ports[0],
+            "torrserver_port": ports[1],
+            "jackett_port": ports[2],
+        }
+
+    for host, meta in read_external_conf().items():
+        add(host, meta["web_port"], meta["ports"])
+
+    def add_value(value):
+        parsed = parse_address(value, 80)
         if not parsed:
             return
         host, web_port = parsed
-        hosts[host] = {
-            "lampa_port": web_port,
-            "jackett_port": int(JACKETT_PORT),
-            "torrserver_port": int(TORRSERVER_PORT),
-            "api_port": int(MEDIA_API_PORT),
-        }
+        current = hosts.get(host)
+        if current:
+            ports = (
+                current["api_port"],
+                current["torrserver_port"],
+                current["jackett_port"],
+            )
+        else:
+            ports = default_service_ports()
+        add(host, web_port, ports)
 
-    add(LAN_IP)
+    add_value(LAN_IP)
     for item in re.split(r"[,;\s]+", EXTERNAL_ADDRESSES):
-        add(item)
+        add_value(item)
+    for item in cli_external or []:
+        add_value(item)
+
+    for item in cli_services or []:
+        host, _, value = str(item).partition("=")
+        host = host.strip().lower()
+        ports = parse_service_ports(value)
+        if not valid_host(host) or not ports:
+            continue
+        current = hosts.get(host)
+        web_port = current["lampa_port"] if current else 80
+        add(host, web_port, ports)
     return hosts
 
 
@@ -136,6 +235,10 @@ CRITICAL_KEYS = (
 
 def config_version(values, hosts):
     payload = {
+        # Bump when the generated runtime logic changes.  It forces one
+        # refresh of the critical keys in browsers that already stored the
+        # previous (LAN-only) values.
+        "schema": 2,
         "critical": {key: values.get(key, "") for key in CRITICAL_KEYS},
         "hosts": hosts,
     }
@@ -143,7 +246,7 @@ def config_version(values, hosts):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def write_setup(key):
+def write_setup(key, hosts=None):
     if not LAN_IP:
         raise SystemExit("set MEDIA_LAN_IP to the host address, e.g. YOUR_LAN_IP")
     values = {
@@ -161,7 +264,9 @@ def write_setup(key):
         "media_api_host": LAN_IP,
         "media_api_port": MEDIA_API_PORT,
     }
-    hosts = build_hosts()
+    if hosts is None:
+        hosts = build_hosts()
+    api_port, torrserver_port, jackett_port = default_service_ports()
     body = json.dumps(values, ensure_ascii=False, indent=2)
     hosts_body = json.dumps(hosts, ensure_ascii=False, indent=2, sort_keys=True)
     critical = json.dumps(CRITICAL_KEYS, ensure_ascii=False)
@@ -173,16 +278,29 @@ def write_setup(key):
   var defaults = %s;
   var hosts = %s;
   var critical = %s;
+  var defaultPorts = { api: %d, torrserver: %d, jackett: %d };
   var here = "";
   try {
     here = String(window.location.hostname || "").toLowerCase();
   } catch (e) {}
   var host = here && Object.prototype.hasOwnProperty.call(hosts, here) ? hosts[here] : null;
+  // Use the address the page was opened through.  A DDNS/tunnel name that
+  // publishes the same service ports then works without re-running the
+  // installer.  Single-label LAN names keep using MEDIA_LAN_IP.
+  var dynamicHost = here &&
+    (here.indexOf(".") !== -1 || here.indexOf(":") !== -1) &&
+    here !== "localhost" && here !== "127.0.0.1" &&
+    here !== "::1" && here !== "[::1]";
   if (host) {
     defaults.jackett_url = here + ":" + host.jackett_port;
     defaults.torrserver_url = here + ":" + host.torrserver_port;
     defaults.media_api_host = here;
     defaults.media_api_port = String(host.api_port);
+  } else if (dynamicHost) {
+    defaults.jackett_url = here + ":" + defaultPorts.jackett;
+    defaults.torrserver_url = here + ":" + defaultPorts.torrserver;
+    defaults.media_api_host = here;
+    defaults.media_api_port = String(defaultPorts.api);
   }
   try {
     var force = window.localStorage.getItem(versionKey) !== configVersion;
@@ -196,7 +314,7 @@ def write_setup(key):
     }
   } catch (e) {}
 })();
-""" % (version, body, hosts_body, critical)
+""" % (version, body, hosts_body, critical, api_port, torrserver_port, jackett_port)
     SETUP.write_text(content, encoding="utf-8")
     os.chmod(SETUP, 0o644)
     print("setup.js written: %s" % SETUP)
@@ -207,9 +325,34 @@ def write_setup(key):
 
 
 def main():
+    global MEDIA_API_PORT, TORRSERVER_PORT, JACKETT_PORT
     parser = argparse.ArgumentParser()
     parser.add_argument("--ensure-script-only", action="store_true")
+    parser.add_argument(
+        "--external",
+        action="append",
+        default=[],
+        metavar="HOST[:WEB_PORT]",
+        help="extra external Lampa address (repeatable)",
+    )
+    parser.add_argument(
+        "--external-service",
+        action="append",
+        default=[],
+        metavar="HOST=API,TORRSERVER,JACKETT",
+        help="service ports published under an external host (repeatable)",
+    )
+    parser.add_argument("--api-port", type=int, help="media-api port")
+    parser.add_argument("--torrserver-port", type=int, help="TorrServer port")
+    parser.add_argument("--jackett-port", type=int, help="Jackett port")
     args = parser.parse_args()
+
+    if args.api_port:
+        MEDIA_API_PORT = str(args.api_port)
+    if args.torrserver_port:
+        TORRSERVER_PORT = str(args.torrserver_port)
+    if args.jackett_port:
+        JACKETT_PORT = str(args.jackett_port)
 
     ensure_loader()
     if args.ensure_script_only:
@@ -217,10 +360,12 @@ def main():
             write_setup("")
         return
 
-    write_setup(read_api_key())
+    hosts = build_hosts(args.external, args.external_service)
+    write_setup(read_api_key(), hosts)
     print("Lampa preconfigured for %s" % LAN_IP)
-    if EXTERNAL_ADDRESSES:
-        print("External addresses: %s" % EXTERNAL_ADDRESSES)
+    external = sorted(host for host in hosts if host != LAN_IP)
+    if external:
+        print("External addresses: %s" % ", ".join(external))
 
 
 if __name__ == "__main__":

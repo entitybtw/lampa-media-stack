@@ -874,10 +874,27 @@ MEDIA_ROOT=/opt/media MEDIA_LAN_IP=YOUR_SERVER_IP \
 ```
 
 Установщик сохраняет их в `/opt/media/secrets/external-addresses.conf`, а
-`setup.js` получает отдельную запись для каждого имени. Когда страница
-открыта через такое имя, браузер обращается к media-api, TorrServer и
-Jackett по этому же имени; для локального адреса остаётся `MEDIA_LAN_IP`.
-Имя может содержать свой веб-порт (`host:8080`).
+`setup.js` получает отдельную запись для каждого имени. Имя может содержать
+свой веб-порт (`host:8080`).
+
+`setup.js` также читает `location.hostname` при загрузке. Любое имя с точкой,
+через которое открыта страница, автоматически используется для media-api,
+TorrServer и Jackett, поэтому DDNS/туннель, публикующий те же порты сервисов,
+работает даже без отдельной записи. Односоставные локальные имена продолжают
+использовать `MEDIA_LAN_IP`.
+
+Если имя публикует сервисы на других портах, их можно задать для адреса:
+установщик спрашивает `media-api, TorrServer, Jackett` для нового адреса,
+либо отредактируйте запись в `external-addresses.conf`:
+`host|web_port|forwarded|enabled|api_port|torrserver_port|jackett_port`.
+Для ручного запуска:
+
+```bash
+MEDIA_ROOT=/opt/media MEDIA_LAN_IP=YOUR_SERVER_IP \
+  python3 /opt/media/scripts/prepare-lampa.py \
+  --external lampa.example.org \
+  --external-service lampa.example.org=8099,8090,9117
+```
 
 Установщик не настраивает роутер. Пробросьте TCP **80** (или `LAMPA_PORT`),
 **8099** (`MEDIA_API_PORT`) и **8090** (`TORRSERVER_PORT`); порты Jackett и

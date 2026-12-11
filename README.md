@@ -882,10 +882,27 @@ MEDIA_ROOT=/opt/media MEDIA_LAN_IP=YOUR_SERVER_IP \
 ```
 
 The installer stores them in `/opt/media/secrets/external-addresses.conf` and
-gives every name its own entry in `setup.js`. When the page is opened through
-one of those names, the browser uses that same hostname for media-api,
-TorrServer and Jackett; a LAN address keeps using `MEDIA_LAN_IP`. A name may
-carry its own web port (`host:8080`).
+gives every name its own entry in `setup.js`. A name may carry its own web port
+(`host:8080`).
+
+`setup.js` also reads `location.hostname` at runtime. Any dotted name the page
+is opened through is used for media-api, TorrServer and Jackett automatically,
+so a DDNS/tunnel name that publishes the same service ports works even when it
+was not listed during installation. Single-label LAN names keep using
+`MEDIA_LAN_IP`.
+
+If a name publishes the services on different ports, set them per address:
+the installer asks for `media-api, TorrServer, Jackett` when the address is
+new, or edit the record in `external-addresses.conf` as
+`host|web_port|forwarded|enabled|api_port|torrserver_port|jackett_port`.
+For a manual run:
+
+```bash
+MEDIA_ROOT=/opt/media MEDIA_LAN_IP=YOUR_SERVER_IP \
+  python3 /opt/media/scripts/prepare-lampa.py \
+  --external lampa.example.org \
+  --external-service lampa.example.org=8099,8090,9117
+```
 
 The installer does not configure the router. Forward TCP **80** (or
 `LAMPA_PORT`), **8099** (`MEDIA_API_PORT`) and **8090** (`TORRSERVER_PORT`);

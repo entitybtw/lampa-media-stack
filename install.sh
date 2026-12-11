@@ -2534,15 +2534,26 @@ configure_qbt_proxy() {
     _qbt_tries=$((_qbt_tries + 1))
     sleep 1
   done
-  python3 - "$_qbt_base" "$QBT_USER" "$QBT_PASS" "$GATEWAY_KILL_SWITCH" <<'PY'
+  python3 - "$_qbt_base" "$QBT_USER" "$QBT_PASS" "$GATEWAY_KILL_SWITCH" "$ROOT" <<'PY'
 import http.cookiejar
 import json
+import os
 import sys
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
-base, user, password, kill = sys.argv[1:5]
+base, user, password, kill, root = sys.argv[1:6]
 kill = str(kill).strip().lower() in ("1", "true", "yes", "on")
+backup_path = Path(root) / "secrets" / "qbt-proxy-backup.json"
+# Preferences the kill switch changes: snapshot them before the first change
+# and restore them when the switch is turned off again.
+BACKUP_KEYS = (
+    "proxy_type", "proxy_ip", "proxy_port", "proxy_auth_enabled",
+    "proxy_username", "proxy_password", "proxy_peer_connections",
+    "proxy_bittorrent", "proxy_misc", "proxy_rss",
+    "proxy_hostname_lookup", "dht", "pex", "lsd", "upnp",
+)
 jar = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 
@@ -2564,6 +2575,17 @@ try:
     prefs = json.loads(call("/api/v2/app/preferences").decode("utf-8"))
     current_ip = str(prefs.get("proxy_ip") or "")
     if kill:
+        if current_ip != "gateway-proxy":
+            snapshot = {key: prefs[key] for key in BACKUP_KEYS if key in prefs}
+            backup_path.parent.mkdir(parents=True, exist_ok=True)
+            backup_path.write_text(
+                json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            try:
+                os.chmod(backup_path, 0o600)
+            except OSError:
+                pass
         wanted = {
             "proxy_type": "HTTP",
             "proxy_ip": "gateway-proxy",
@@ -2580,10 +2602,27 @@ try:
             "upnp": False,
         }
     elif current_ip == "gateway-proxy":
-        wanted = {
-            "proxy_type": "None",
-            "proxy_peer_connections": False,
-        }
+        wanted = None
+        if backup_path.exists():
+            try:
+                saved = json.loads(backup_path.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and saved:
+                    wanted = {key: saved[key] for key in BACKUP_KEYS if key in saved}
+            except (OSError, ValueError):
+                wanted = None
+        if not wanted:
+            wanted = {
+                "proxy_type": "None",
+                "proxy_peer_connections": False,
+                "dht": True,
+                "pex": True,
+                "lsd": True,
+                "upnp": True,
+            }
+        if str(wanted.get("proxy_ip") or "") == "gateway-proxy":
+            wanted["proxy_type"] = "None"
+            wanted.pop("proxy_ip", None)
+            wanted.pop("proxy_port", None)
     else:
         raise SystemExit(0)
     data = urllib.parse.urlencode({"json": json.dumps(wanted)}).encode()
@@ -2591,6 +2630,11 @@ try:
         "Content-Type": "application/x-www-form-urlencoded",
         "Referer": base,
     })
+    if not kill and backup_path.exists():
+        try:
+            backup_path.unlink()
+        except OSError:
+            pass
     print("kill switch on" if kill else "gateway proxy removed")
 except Exception as exc:
     print("qBittorrent proxy was not changed (%s)" % str(exc)[:120])
@@ -3610,9 +3654,12 @@ ask_server_ip() {
 #
 # A stack can be opened through a LAN address and one or more DDNS names
 # (DuckDNS, keenDNS, a personal domain, ...).  Every address is stored in
-# <root>/secrets/external-addresses.conf as "host|web_port|forwarded|enabled".
+# <root>/secrets/external-addresses.conf as "host|web_port|forwarded|enabled"
+# or, when the name publishes the services on other ports,
+# "host|web_port|forwarded|enabled|api_port|torrserver_port|jackett_port".
 # prepare-lampa.py turns the enabled records into per-host setup.js entries,
-# so the browser talks to the API/TorrServer through the hostname it used.
+# and setup.js also falls back to location.hostname, so any dotted name the
+# page is opened through is used for the API/TorrServer/Jackett.
 # --------------------------------------------------------------------------
 
 external_addresses_file() {
@@ -3625,12 +3672,20 @@ load_external_addresses() {
   [ -f "$_lea_file" ] || return 0
   EXTERNAL_RECORDS=$(awk -F'|' '!/^[[:space:]]*#/ && NF {
     sub(/[[:space:]]+$/, "");
-    if (NF != 4) next;
+    if (NF != 4 && NF != 7) next;
     host = tolower($1); port = $2; fwd = $3; enabled = $4;
     if (host !~ /^[a-z0-9._-]+$/ || host ~ /\.\./) next;
     if (port !~ /^[0-9]+$/ || port + 0 < 1 || port + 0 > 65535) next;
     if (fwd !~ /^[01]$/ || enabled !~ /^[01]$/) next;
-    print host "|" port "|" fwd "|" enabled
+    if (NF == 7) {
+      if ($5 !~ /^[0-9]+$/ || $6 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/) next;
+      if ($5 + 0 < 1 || $5 + 0 > 65535) next;
+      if ($6 + 0 < 1 || $6 + 0 > 65535) next;
+      if ($7 + 0 < 1 || $7 + 0 > 65535) next;
+      printf "%s|%s|%s|%s|%d|%d|%d\n", host, port, fwd, enabled, $5, $6, $7
+    } else {
+      print host "|" port "|" fwd "|" enabled
+    }
   }' "$_lea_file")
 }
 
@@ -3638,7 +3693,7 @@ save_external_addresses() {
   _sea_file=$(external_addresses_file)
   [ -d "$(dirname "$_sea_file")" ] || return 0
   {
-    printf '# host|web_port|forwarded|enabled\n'
+    printf '# host|web_port|forwarded|enabled[|api_port|torrserver_port|jackett_port]\n'
     if [ -n "$EXTERNAL_RECORDS" ]; then
       printf '%s\n' "$EXTERNAL_RECORDS"
     fi
@@ -3678,6 +3733,40 @@ parse_external_address() {
 external_record_flags() {
   [ -n "$EXTERNAL_RECORDS" ] || return 0
   printf '%s\n' "$EXTERNAL_RECORDS" | awk -F'|' -v h="${1:-}" '$1 == h {print $3 "|" $4; exit}'
+}
+
+# Service ports published under an external host: "api|torrserver|jackett".
+# Older four-field records fall back to the local service ports.
+external_record_ports() {
+  _erp_default="${MEDIA_API_PORT:-8099}|${TORRSERVER_PORT:-8090}|${JACKETT_PORT:-9117}"
+  if [ -z "$EXTERNAL_RECORDS" ]; then
+    printf '%s\n' "$_erp_default"
+    return 0
+  fi
+  printf '%s\n' "$EXTERNAL_RECORDS" | awk -F'|' \
+    -v h="${1:-}" -v d="$_erp_default" '
+      $1 == h {
+        if (NF >= 7) print $5 "|" $6 "|" $7; else print d;
+        found = 1;
+        exit
+      }
+      END { if (!found) print d }
+    '
+}
+
+# Parse "api,torrserver,jackett" (also ; : / or spaces) into "api|ts|jackett".
+parse_external_service_ports() {
+  _pesp=$(printf '%s' "${1:-}" | tr ',;:/' '    ' | tr -s ' ' | sed 's/^ *//; s/ *$//')
+  # shellcheck disable=SC2086
+  set -- $_pesp
+  [ "$#" -eq 3 ] || return 1
+  for _pesp_one in "$@"; do
+    case "$_pesp_one" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_pesp_one" -ge 1 ] && [ "$_pesp_one" -le 65535 ] || return 1
+  done
+  printf '%s|%s|%s\n' "$1" "$2" "$3"
 }
 
 external_addresses_csv() {
@@ -3791,8 +3880,30 @@ $_axa_parsed|1|1"
         _axa_fwd="0"
       fi
     fi
+
+    _axa_ports=$(external_record_ports "$_axa_host")
+    _axa_api=${_axa_ports%%|*}
+    _axa_rest=${_axa_ports#*|}
+    _axa_ts=${_axa_rest%%|*}
+    _axa_jackett=${_axa_rest##*|}
+    if [ -z "$_axa_flags" ]; then
+      ask2 "  Порты media-api, TorrServer, Jackett [${_axa_api},${_axa_ts},${_axa_jackett}]: " \
+        "  media-api, TorrServer, Jackett ports [${_axa_api},${_axa_ts},${_axa_jackett}]: " \
+        "${_axa_api},${_axa_ts},${_axa_jackett}"
+      _axa_service_parsed=$(parse_external_service_ports "$ANSWER" 2>/dev/null || true)
+      if [ -n "$_axa_service_parsed" ]; then
+        _axa_api=${_axa_service_parsed%%|*}
+        _axa_rest=${_axa_service_parsed#*|}
+        _axa_ts=${_axa_rest%%|*}
+        _axa_jackett=${_axa_rest##*|}
+      else
+        warn2 "  Оставляю стандартные порты сервисов." \
+          "  Keeping the default service ports."
+      fi
+    fi
+
     [ "$_axa_fwd" = "1" ] && _axa_any_forwarded="1"
-    _axa_record="$_axa_host|$_axa_port|$_axa_fwd|1"
+    _axa_record="$_axa_host|$_axa_port|$_axa_fwd|1|$_axa_api|$_axa_ts|$_axa_jackett"
     if [ -n "$_axa_new" ]; then
       _axa_new="$_axa_new
 $_axa_record"
