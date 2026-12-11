@@ -5605,6 +5605,9 @@ OFFLINE_DIR = BASE / "api" / "offline"
 OFFLINE_DB = OFFLINE_DIR / "index.db"
 OFFLINE_CONFIG_PATH = OFFLINE_DIR / "config.json"
 OFFLINE_DUMP_PATH = OFFLINE_DIR / "dump.xml"
+OFFLINE_QUERY_CACHE = OFFLINE_DIR / "queries.json"
+OFFLINE_QUERY_CACHE_TTL = int(os.environ.get("OFFLINE_QUERY_CACHE_TTL", str(24 * 3600)))
+TMDB_BASE = (os.environ.get("TMDB_BASE") or "https://api.themoviedb.org/3").rstrip("/")
 OFFLINE_UPLOAD_LIMIT = int(os.environ.get("OFFLINE_UPLOAD_LIMIT", str(8 * 1024 ** 3)))
 OFFLINE_LOCK = threading.Lock()
 OFFLINE_CONFIG_LOCK = threading.Lock()
@@ -5623,6 +5626,13 @@ OFFLINE_JOBS = {
 OFFLINE_DEFAULT_CONFIG = {
     "enabled": False,
     "interval_hours": 24,
+    # "harvest" searches a rotating pool of real titles (curated + library),
+    # "category" sweeps the latest releases of the movie/series categories.
+    "mode": "harvest",
+    "queries": "",
+    "queries_per_run": 12,
+    "auto_dump": True,
+    "query_index": 0,
     "pages": 1,
     "limit": 200,
     "last_run": 0.0,
@@ -5639,17 +5649,52 @@ def _offline_category(forum_name="", category_code="", title=""):
 
     Anything else (games, programs, music, books, ...) returns an empty string
     and is deliberately dropped: the offline index is only for video.
+
+    Jackett adds its own six-digit category ids (``100467``) next to the
+    standard Newznab ones (``2000``).  Those internal ids must be ignored:
+    otherwise they look like the ``1xxx`` console category and a perfectly
+    valid movie can be thrown away depending on attribute order.
     """
     code = str(category_code or "").strip()
+    numeric = []
     for part in re.split(r"[,/\s]+", code):
         if not part.isdigit():
             continue
-        if part.startswith("2"):
+        if len(part) == 6 and part.startswith("100"):
+            continue  # Jackett-internal id, not a Newznab category
+        numeric.append(part)
+    if numeric:
+        has_movie = any(part.startswith("2") for part in numeric)
+        has_series = any(part.startswith("5") for part in numeric)
+        if has_movie and has_series:
+            # A single release is sometimes tagged with both categories.
+            # Decide by the title: a season/episode marker means series,
+            # otherwise a movie (series packs normally carry only 5xxx).
+            text = _offline_norm(title)
+            if re.search(
+                r"\bs\d{1,2}(?:e\d{1,3})?\b|\bseason\b|\bсезон\b|"
+                r"\bstagion[ei]\b|\btemporada\b|\bsaison\b|\bstaffel\b|"
+                r"\bseizoen\b|\bepisode|\bсери[яий]\b|\bсерии\b",
+                text,
+            ):
+                return "series"
             return "movies"
-        if part.startswith("5"):
+        if has_movie:
+            return "movies"
+        if has_series:
             return "series"
-        if part.startswith(("1", "3", "4", "6", "7", "8", "9")):
-            return ""
+        return ""
+
+    forum = _offline_norm(forum_name)
+    # A dedicated games/software/music/book forum is never video, even when
+    # the release title happens to contain a word such as "movie".
+    if re.match(
+        r"^(игр|игров|софт|програм|музык|книг|литератур|"
+        r"game|games|software|music|book|books|ebook)",
+        forum,
+    ):
+        return ""
+
     text = "%s %s" % (forum_name or "", title or "")
     text = text.lower().replace("ё", "е")
     if re.search(r"сериал|series|телесериал|tv[ -]?show|мультсериал", text):
@@ -5722,17 +5767,35 @@ def _offline_conn():
                     leechers INTEGER DEFAULT 0,
                     downloads INTEGER DEFAULT 0,
                     registered INTEGER DEFAULT 0,
+                    popularity REAL DEFAULT 0,
                     source TEXT,
                     updated INTEGER
                 )
                 """
             )
+            # Older databases predate the popularity column.  Migration runs
+            # once per process, next to the table creation.
+            try:
+                columns = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(releases)")
+                }
+            except Exception:
+                columns = set()
+            if "popularity" not in columns:
+                conn.execute(
+                    "ALTER TABLE releases ADD COLUMN popularity REAL DEFAULT 0"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS releases_norm ON releases(title_norm)"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS releases_popular "
                 "ON releases(category, seeders DESC, downloads DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS releases_rank "
+                "ON releases(category, popularity DESC, seeders DESC)"
             )
             conn.commit()
             _offline_schema_ready = True
@@ -5811,6 +5874,7 @@ def _offline_upsert(conn, entries):
             int(entry.get("leechers") or 0),
             int(entry.get("downloads") or 0),
             int(entry.get("registered") or 0),
+            float(entry.get("popularity") or 0),
             str(entry.get("source") or ""),
             now,
         ))
@@ -5820,9 +5884,9 @@ def _offline_upsert(conn, entries):
         """
         INSERT INTO releases (
             id, title, title_norm, info_hash, magnet, forum_id, forum_name,
-            category, size, seeders, leechers, downloads, registered, source,
-            updated
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            category, size, seeders, leechers, downloads, registered,
+            popularity, source, updated
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             title=excluded.title,
             title_norm=excluded.title_norm,
@@ -5836,6 +5900,7 @@ def _offline_upsert(conn, entries):
             leechers=CASE WHEN excluded.leechers > 0 THEN excluded.leechers ELSE releases.leechers END,
             downloads=CASE WHEN excluded.downloads > releases.downloads THEN excluded.downloads ELSE releases.downloads END,
             registered=CASE WHEN excluded.registered > 0 THEN excluded.registered ELSE releases.registered END,
+            popularity=CASE WHEN excluded.popularity > releases.popularity THEN excluded.popularity ELSE releases.popularity END,
             source=CASE WHEN excluded.source != '' THEN excluded.source ELSE releases.source END,
             updated=excluded.updated
         """,
@@ -6096,6 +6161,443 @@ def _offline_parse_torznab(blocks, forced_category=""):
     return entries
 
 
+# Popular titles are discovered from TMDB instead of being embedded here.
+# TMDB is only asked for its public catalogue; the project does not depend on
+# a tracker or its API.  Results are cached on disk, so an offline run keeps
+# working and the catalogue is refreshed at most once a day.
+_tmdb_key_state = {"value": "", "at": 0.0}
+
+
+def _tmdb_api_key():
+    """Find a TMDB API key without storing one in the repository.
+
+    Order: ``TMDB_API_KEY`` from the environment, then the key bundled with
+    the installed Lampa player.  The player is already the metadata source
+    for the UI, so reusing its key keeps the installer free of secrets.
+    """
+    env_key = (os.environ.get("TMDB_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    now = time.time()
+    if _tmdb_key_state["value"] and now - _tmdb_key_state["at"] < 3600:
+        return _tmdb_key_state["value"]
+    key = ""
+    candidates = [
+        BASE / "lampa" / "html" / "app.min.js",
+        BASE / "lampa" / "html" / "plugins" / "modification.js",
+    ]
+    for path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        # Lampa keeps `function key() { return '<32 hex>'; }` in its bundle.
+        match = re.search(
+            r"function\s+key\s*\(\s*\)\s*\{\s*return\s+['\"]([0-9a-f]{32})['\"]",
+            text,
+        )
+        if not match:
+            match = re.search(
+                r"TMDB[\w$]*\.key\s*=\s*function\s*\(\s*\)\s*\{\s*return\s+"
+                r"['\"]([0-9a-f]{32})['\"]",
+                text,
+            )
+        if match:
+            key = match.group(1)
+            break
+    _tmdb_key_state["value"] = key
+    _tmdb_key_state["at"] = now
+    if key:
+        log.info("offline: using the TMDB key bundled with Lampa")
+    return key
+
+
+def _tmdb_get(path, params=None):
+    key = _tmdb_api_key()
+    if not key:
+        raise RuntimeError("TMDB API key is not configured")
+    query = {"api_key": key, "language": "ru-RU"}
+    query.update(params or {})
+    url = "%s/%s?%s" % (TMDB_BASE, path.lstrip("/"), urllib.parse.urlencode(query))
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "media-offline/1.0"}
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        return json.loads(response.read().decode("utf-8", "replace"))
+
+
+_OFFLINE_TMDB_SKIP_TV_GENRES = {10763, 10764, 10766, 10767}  # news/reality/soap/talk
+
+
+def _offline_tmdb_keep(row, kind):
+    """Reject entries that are technically popular but useless as releases."""
+    if not isinstance(row, dict) or row.get("adult"):
+        return False
+    if int(row.get("vote_count") or 0) < 50:
+        return False
+    today = time.strftime("%Y-%m-%d")
+    release = str(row.get("release_date") or row.get("first_air_date") or "")
+    if len(release) >= 10 and release > today:
+        # Not released yet: no point searching trackers for it now.
+        return False
+    if kind == "series":
+        genres = row.get("genre_ids") or []
+        if any(
+            str(value).isdigit() and int(value) in _OFFLINE_TMDB_SKIP_TV_GENRES
+            for value in genres
+        ):
+            return False
+    return True
+
+
+def _offline_tmdb_page(path, kind, page=1):
+    data = _tmdb_get(path, {"page": page})
+    items = []
+    for row in data.get("results") or []:
+        if not _offline_tmdb_keep(row, kind):
+            continue
+        titles = []
+        if kind == "series":
+            titles = [row.get("name"), row.get("original_name")]
+        else:
+            titles = [row.get("title"), row.get("original_title")]
+        popularity = float(row.get("popularity") or 0)
+        if popularity <= 0:
+            continue
+        for title in titles:
+            title = str(title or "").strip()
+            if not _offline_norm(title):
+                continue
+            if title not in [item["query"] for item in items]:
+                items.append({
+                    "query": title,
+                    "kind": kind,
+                    "popularity": popularity,
+                })
+    return items
+
+
+def offline_tmdb_queries(force=False, discover=True):
+    """Return popular movie/series titles from TMDB, cached for a day."""
+    now = time.time()
+    cached = None
+    try:
+        data = json.loads(OFFLINE_QUERY_CACHE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            cached = data
+    except Exception:
+        cached = None
+    if not discover:
+        return (cached or {}).get("items") or []
+    if not force and cached and now - float(cached.get("fetched") or 0) < OFFLINE_QUERY_CACHE_TTL:
+        return cached.get("items") or []
+    if not _tmdb_api_key():
+        return (cached or {}).get("items") or []
+
+    endpoints = (
+        ("movie/popular", "movies"),
+        ("tv/popular", "series"),
+        ("movie/top_rated", "movies"),
+        ("tv/top_rated", "series"),
+        ("trending/all/week", ""),
+    )
+    discovered = []
+    seen = set()
+    problems = []
+    for path, kind in endpoints:
+        pages = 2 if path != "trending/all/week" else 1
+        for page in range(1, pages + 1):
+            try:
+                if path == "trending/all/week":
+                    data = _tmdb_get(path, {"page": page})
+                    rows = data.get("results") or []
+                    batch = []
+                    for row in rows:
+                        if row.get("media_type") not in ("movie", "tv"):
+                            continue
+                        row_kind = "series" if row.get("media_type") == "tv" else "movies"
+                        if not _offline_tmdb_keep(row, row_kind):
+                            continue
+                        titles = (
+                            [row.get("name"), row.get("original_name")]
+                            if row_kind == "series"
+                            else [row.get("title"), row.get("original_title")]
+                        )
+                        popularity = float(row.get("popularity") or 0)
+                        if popularity <= 0:
+                            continue
+                        for title in titles:
+                            title = str(title or "").strip()
+                            if _offline_norm(title):
+                                batch.append({
+                                    "query": title,
+                                    "kind": row_kind,
+                                    "popularity": popularity,
+                                })
+                else:
+                    batch = _offline_tmdb_page(path, kind, page)
+            except Exception as exc:
+                problems.append("%s: %s" % (path, str(exc)[:80]))
+                log.warning("offline TMDB %s failed: %s", path, exc)
+                continue
+            for item in batch:
+                key = item["kind"] + "|" + _offline_norm(item["query"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                discovered.append(item)
+    if not discovered:
+        # Keep the previous catalogue when TMDB is unreachable.
+        return (cached or {}).get("items") or []
+    discovered.sort(key=lambda item: float(item.get("popularity") or 0), reverse=True)
+    OFFLINE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = OFFLINE_QUERY_CACHE.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps(
+            {"fetched": now, "items": discovered},
+            ensure_ascii=False,
+            indent=0,
+        ),
+        encoding="utf-8",
+    )
+    os.replace(tmp, OFFLINE_QUERY_CACHE)
+    log.info(
+        "offline TMDB catalogue: %d titles (%d problems)",
+        len(discovered), len(problems),
+    )
+    return discovered
+
+
+def _offline_clean_query(text):
+    """Turn a library folder name into a usable search query."""
+    value = str(text or "")
+    value = re.sub(r"[\[\(][^\]\)]*[\]\)]", " ", value)
+    # Release names often use dots/underscores as separators
+    # ("Mr.Robot.WEB-DL.1080p"), while real titles may contain them
+    # ("Steins;Gate").  Only the plain separators are normalised.
+    value = value.replace(".", " ").replace("_", " ")
+    value = re.sub(r"\b(?:19|20)\d{2}\b", " ", value)
+    value = re.sub(
+        r"(?i)\b(?:2160p|1080p|720p|480p|web[- ]?dl(?:rip)?|webrip|"
+        r"bdrip|brrip|bluray|bdremux|remux|hdtv(?:rip)?|x264|x265|"
+        r"h\.?264|h\.?265|hevc|avc|hdr10?|dv|ddp?\d?(?:\.\d)?|aac|"
+        r"ac3|dts|truehd|atmos)\b",
+        " ",
+        value,
+    )
+    # A series folder may add season/episode markers after the title.
+    value = re.split(
+        r"(?i)\b(?:сезон|season|s\d{1,2}(?:e\d{1,3})?)\b", value
+    )[0]
+    value = re.sub(r"\s+", " ", value).strip(" -_.,:/")
+    return value[:120]
+
+
+def _offline_library_queries():
+    """Names of the local library folders, used as refresh queries."""
+    queries = []
+    for base in (MOVIES, SERIES):
+        try:
+            entries = sorted(base.iterdir())
+        except OSError:
+            continue
+        for item in entries:
+            if not item.is_dir() or item.name.startswith("."):
+                continue
+            cleaned = _offline_clean_query(item.name)
+            if cleaned and _offline_norm(cleaned):
+                queries.append(cleaned)
+    return queries
+
+
+def offline_query_pool(config=None, discover=True):
+    """Custom queries first, then TMDB popularity, then the local library."""
+    config = config or offline_load_config()
+    custom = [
+        part.strip()
+        for part in re.split(r"[,;\n]+", str(config.get("queries") or ""))
+        if part.strip()
+    ]
+    pool = []
+    seen = set()
+
+    def add(query, kind="", popularity=0.0):
+        key = (kind or "") + "|" + _offline_norm(query)
+        if not _offline_norm(query) or key in seen:
+            return
+        seen.add(key)
+        pool.append({
+            "query": query,
+            "kind": kind,
+            "popularity": float(popularity or 0),
+        })
+
+    for value in custom:
+        add(value)
+    try:
+        tmdb_items = offline_tmdb_queries(discover=discover)
+        movies = [item for item in tmdb_items if (item.get("kind") or "") == "movies"]
+        series = [item for item in tmdb_items if (item.get("kind") or "") == "series"]
+        others = [
+            item for item in tmdb_items
+            if (item.get("kind") or "") not in ("movies", "series")
+        ]
+        # Interleave movies and series so an early run is not a wall of TV
+        # shows just because TMDB's series popularity numbers are higher.
+        for index in range(max(len(movies), len(series))):
+            if index < len(movies):
+                item = movies[index]
+                add(item.get("query"), item.get("kind") or "", item.get("popularity") or 0)
+            if index < len(series):
+                item = series[index]
+                add(item.get("query"), item.get("kind") or "", item.get("popularity") or 0)
+        for item in others:
+            add(item.get("query"), item.get("kind") or "", item.get("popularity") or 0)
+    except Exception as exc:
+        log.warning("offline TMDB catalogue failed: %s", exc)
+    for value in _offline_library_queries():
+        add(value)
+    return pool
+
+
+def _offline_title_matches(title, query):
+    """True when a release title looks like the searched title.
+
+    Only used to attach a TMDB popularity score: a search for "Дюна" also
+    returns unrelated releases, and those must not inherit its rank.
+    """
+    have = _offline_norm(title).split()
+    need = [token for token in _offline_norm(query).split() if len(token) >= 2]
+    if not need or not have:
+        return False
+    for token in need:
+        if token in have:
+            continue
+        hit = False
+        for word in have:
+            if (len(token) >= 4 and len(word) >= 4 and
+                    (word.startswith(token[:4]) or token.startswith(word[:4]))):
+                hit = True
+                break
+        if not hit:
+            return False
+    return True
+
+
+def offline_harvest():
+    """Build our own offline dump by searching a rotating set of titles.
+
+    Unlike :func:`offline_refresh_from_jackett`, which sweeps the latest
+    releases of two categories, this walks through real movie/series titles.
+    The cursor in ``query_index`` makes every run continue where the previous
+    one stopped, so the whole pool is covered over time without hammering the
+    indexers with the same queries.
+    """
+    key = jackett_api_key()
+    if not key:
+        raise RuntimeError("Jackett API key is not configured")
+    config = offline_load_config()
+    pool = offline_query_pool(config)
+    started = time.time()
+    offline_save_config({"last_attempt": started})
+    _offline_job_update(
+        running=True, phase="harvest", source="harvest", processed=0,
+        imported=0, skipped=0, started=started, finished=0.0, error="",
+        result="",
+    )
+    log.info("offline harvest started")
+    if not pool:
+        # Nothing to search: fall back to the category sweep.
+        return offline_refresh_from_jackett()
+
+    per_run = max(1, min(60, int(config.get("queries_per_run") or 12)))
+    start = int(config.get("query_index") or 0) % len(pool)
+    chosen = [pool[(start + i) % len(pool)] for i in range(min(per_run, len(pool)))]
+    limit = max(20, min(500, int(config.get("limit") or 200)))
+    total = 0
+    processed = 0
+    problems = []
+    conn = _offline_conn()
+    try:
+        for item in chosen:
+            query = item["query"]
+            popularity = float(item.get("popularity") or 0)
+            url = (
+                "%s/api/v2.0/indexers/all/results/torznab/api?" % JACKETT_BASE
+            ) + urllib.parse.urlencode({
+                "apikey": key,
+                "t": "search",
+                "q": query,
+                "cat": "2000,5000",
+                "limit": limit,
+            })
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "media-offline/1.0"}
+            )
+            _offline_job_update(source=query)
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    text = response.read().decode("utf-8", "replace")
+            except Exception as exc:
+                # One bad query must not abort the whole run.
+                problems.append("%s: %s" % (query, str(exc)[:100]))
+                log.warning("offline harvest %r failed: %s", query, exc)
+                continue
+            blocks = TORZNAB_ITEM_RE.findall(text)
+            processed += len(blocks)
+            entries = _offline_parse_torznab(blocks)
+            kind = item.get("kind") or ""
+            if popularity > 0 or kind in ("movies", "series"):
+                for entry in entries:
+                    if not _offline_title_matches(entry.get("title"), query):
+                        continue
+                    if popularity > 0:
+                        entry["popularity"] = popularity
+                    # The TMDB query knows whether the title is a movie or a
+                    # series; some indexers tag a release with both 2xxx and
+                    # 5xxx, so trust the catalogue over the ambiguous tags.
+                    if kind in ("movies", "series"):
+                        entry["category"] = kind
+            total += _offline_upsert(conn, entries)
+            _offline_job_update(
+                processed=processed, imported=total,
+                skipped=max(0, processed - total),
+            )
+            # Be gentle with the indexers between queries.
+            time.sleep(0.2)
+    finally:
+        conn.close()
+
+    next_index = (start + len(chosen)) % len(pool)
+    message = "Своя база: %d запросов, добавлено/обновлено %d" % (
+        len(chosen), total,
+    )
+    if problems:
+        message += " (ошибок: %d)" % len(problems)
+    offline_save_config({
+        "last_run": time.time(),
+        "last_attempt": time.time(),
+        "last_result": message,
+        "query_index": next_index,
+    })
+    if config.get("auto_dump"):
+        try:
+            offline_dump()
+        except Exception as exc:
+            log.warning("offline harvest dump failed: %s", exc)
+            problems.append("dump: %s" % str(exc)[:100])
+    _offline_job_update(
+        running=False, phase="done", source="harvest",
+        processed=processed, imported=total,
+        skipped=max(0, processed - total),
+        finished=time.time(), result=message,
+        error="; ".join(problems[:3]),
+    )
+    log.info("offline harvest finished: %d queries, %d entries", len(chosen), total)
+    return {"queries": len(chosen), "processed": processed, "imported": total,
+            "problems": problems}
+
+
 def offline_refresh_from_jackett():
     """Pull popular movie/series releases from Jackett into the offline index."""
     key = jackett_api_key()
@@ -6198,7 +6700,9 @@ def _offline_start(phase, target, *args, **kwargs):
 
     def worker():
         try:
-            if phase == "jackett":
+            if phase == "harvest":
+                offline_harvest()
+            elif phase == "jackett":
                 offline_refresh_from_jackett()
             elif phase == "dump":
                 offline_dump()
@@ -6229,7 +6733,7 @@ def offline_search(query, kind="", limit=60):
     )
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY seeders DESC, downloads DESC, registered DESC, title LIMIT ?"
+    sql += " ORDER BY popularity DESC, seeders DESC, downloads DESC, registered DESC, title LIMIT ?"
     params.append(max(1, min(500, int(limit or 60))))
     conn = _offline_conn()
     try:
@@ -6261,9 +6765,29 @@ def offline_status():
     interval = max(1, int(config.get("interval_hours") or 24))
     last_run = float(config.get("last_run") or 0)
     next_run = (last_run + interval * 3600) if last_run else 0
+    pool = offline_query_pool(config, discover=False)
+    tmdb_items = offline_tmdb_queries(discover=False)
+    tmdb_updated = 0
+    try:
+        cache = json.loads(OFFLINE_QUERY_CACHE.read_text(encoding="utf-8"))
+        tmdb_updated = float(cache.get("fetched") or 0)
+    except Exception:
+        pass
     return {
         "enabled": bool(config.get("enabled")),
         "interval_hours": interval,
+        "mode": str(config.get("mode") or "harvest"),
+        "queries_per_run": int(config.get("queries_per_run") or 12),
+        "auto_dump": bool(config.get("auto_dump")),
+        "query_index": int(config.get("query_index") or 0),
+        "query_pool": len(pool),
+        "tmdb_queries": len(tmdb_items),
+        "tmdb_updated": tmdb_updated,
+        "custom_queries": len([
+            part for part in re.split(
+                r"[,;\n]+", str(config.get("queries") or "")
+            ) if part.strip()
+        ]),
         "pages": int(config.get("pages") or 1),
         "limit": int(config.get("limit") or 200),
         "total": total,
@@ -6296,9 +6820,10 @@ def offline_dump():
     try:
         rows = conn.execute(
             "SELECT id, title, info_hash, forum_id, forum_name, category, size, "
-            "seeders, leechers, downloads, registered FROM releases "
+            "seeders, leechers, downloads, registered, popularity FROM releases "
             "WHERE category IN ('movies', 'series') "
-            "ORDER BY seeders DESC, downloads DESC, registered DESC, title"
+            "ORDER BY popularity DESC, seeders DESC, downloads DESC, "
+            "registered DESC, title"
         )
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write('<?xml version="1.0" encoding="UTF-8"?>\n<torrents>\n')
@@ -6354,7 +6879,12 @@ def offline_scheduler():
                 last_attempt = float(config.get("last_attempt") or 0)
                 now = time.time()
                 if now - last_run >= interval and now - last_attempt >= 900:
-                    _offline_start("jackett", "jackett")
+                    phase = (
+                        "jackett"
+                        if str(config.get("mode") or "harvest") == "category"
+                        else "harvest"
+                    )
+                    _offline_start(phase, phase)
                     for _ in range(1800):
                         if not _offline_job_state().get("running"):
                             break
@@ -7520,13 +8050,34 @@ class Handler(BaseHTTPRequestHandler):
                     updates["interval_hours"] = max(
                         1, min(168, int(payload.get("interval_hours") or 24))
                     )
+                if "mode" in payload:
+                    mode = str(payload.get("mode") or "").strip().lower()
+                    if mode in ("harvest", "category"):
+                        updates["mode"] = mode
+                if "queries" in payload:
+                    updates["queries"] = str(payload.get("queries") or "")[:4000]
+                if "queries_per_run" in payload:
+                    updates["queries_per_run"] = max(
+                        1, min(60, int(payload.get("queries_per_run") or 12))
+                    )
+                if "query_index" in payload:
+                    updates["query_index"] = max(
+                        0, int(payload.get("query_index") or 0)
+                    )
+                if "auto_dump" in payload:
+                    updates["auto_dump"] = bool(payload.get("auto_dump"))
                 if "pages" in payload:
                     updates["pages"] = max(1, min(20, int(payload.get("pages") or 1)))
                 if "limit" in payload:
                     updates["limit"] = max(20, min(500, int(payload.get("limit") or 200)))
                 offline_save_config(updates)
                 if updates.get("enabled") and not offline_load_config().get("last_run"):
-                    _offline_start("jackett", "jackett")
+                    phase = (
+                        "jackett"
+                        if offline_load_config().get("mode") == "category"
+                        else "harvest"
+                    )
+                    _offline_start(phase, phase)
                 self.send_json(200, {"ok": True, **offline_status()})
                 return
             if path == "/offline/import":
@@ -7568,10 +8119,36 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/offline/refresh":
                 if not self.require_auth():
                     return
-                if not _offline_start("jackett", "jackett"):
+                # Default to the query-driven harvest; an explicit mode in the
+                # body or the query string can ask for the category sweep or
+                # a plain dump instead.
+                requested = (
+                    urllib.parse.parse_qs(
+                        urllib.parse.urlparse(self.path).query
+                    ).get("mode") or [""]
+                )[0]
+                try:
+                    payload = json.loads(self.body() or b"{}")
+                except Exception:
+                    payload = {}
+                if isinstance(payload, dict) and payload.get("mode"):
+                    requested = str(payload.get("mode"))
+                requested = requested.strip().lower()
+                if requested not in ("harvest", "category", "dump"):
+                    requested = (
+                        "category"
+                        if str(offline_load_config().get("mode") or "") == "category"
+                        else "harvest"
+                    )
+                phase = {
+                    "harvest": "harvest",
+                    "category": "jackett",
+                    "dump": "dump",
+                }[requested]
+                if not _offline_start(phase, phase):
                     self.send_json(409, {"ok": False, "error": "another offline job is running"})
                     return
-                self.send_json(202, {"ok": True, **offline_status()})
+                self.send_json(202, {"ok": True, **offline_status(), "mode": requested})
                 return
             if path == "/offline/dump":
                 if not self.require_auth():

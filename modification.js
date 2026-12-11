@@ -8400,28 +8400,43 @@
     }
     var key = localHistoryTitleKey(entry.kind, entry.title, entry.year);
     var loose = localHistoryLooseKey(entry.kind, entry.title);
+    var originalLoose = localHistoryLooseKey(
+      entry.kind, entry.original_title
+    );
     var exact = null;
     var looseMatches = [];
     for (var i = 0; i < cards.length; i++) {
       var card = cards[i];
       if (!localHistoryIsCanonical(card)) continue;
-      if (key && localHistoryTitleKey(
-        entry.kind,
+      var names = [
         card.title || card.name,
-        libraryTmdbItemYear(card)
-      ) === key) {
-        exact = card;
-        break;
+        card.original_title || card.original_name
+      ];
+      var year = libraryTmdbItemYear(card);
+      for (var n = 0; n < names.length; n++) {
+        var name = names[n];
+        if (!name) continue;
+        if (key && localHistoryTitleKey(entry.kind, name, year) === key) {
+          exact = card;
+          break;
+        }
+        var looseName = localHistoryLooseKey(entry.kind, name);
+        if ((loose && looseName === loose) ||
+            (originalLoose && looseName === originalLoose)) {
+          looseMatches.push(card);
+          break;
+        }
       }
-      if (loose && localHistoryLooseKey(
-        entry.kind,
-        card.title || card.name
-      ) === loose) {
-        looseMatches.push(card);
-      }
+      if (exact) break;
     }
     if (exact) return exact;
-    return looseMatches.length === 1 ? looseMatches[0] : null;
+    // Several same-name canonical cards mean a remake or a duplicate source;
+    // do not guess in that case.
+    var unique = [];
+    for (var m = 0; m < looseMatches.length; m++) {
+      if (unique.indexOf(looseMatches[m]) < 0) unique.push(looseMatches[m]);
+    }
+    return unique.length === 1 ? unique[0] : null;
   }
 
   // Remove a local-only history card and replace it with the canonical card.
@@ -8526,6 +8541,71 @@
     localHistoryCleanupTimer = setTimeout(localHistoryCleanup, delay || 1200);
   }
 
+  // The same title can enter history twice from two metadata sources with two
+  // numeric ids (for example a TMDB card and a provider card).  Both look
+  // canonical, so the local-card cleanup never touched them.  Keep one card
+  // per title/year, preferring the TMDB card.
+  function localHistoryDedupeCanonical(cards) {
+    var seen = {};
+    var dropped = [];
+    var kept = [];
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      if (!localHistoryIsCanonical(card)) {
+        kept.push(card);
+        continue;
+      }
+      var kind = (card.media_type === 'tv' || card.media_type === 'series' ||
+        card.name) ? 'series' : 'movies';
+      var year = String(libraryTmdbItemYear(card) || '').slice(0, 4);
+      var names = [
+        card.title || card.name,
+        card.original_title || card.original_name
+      ];
+      var keys = [];
+      for (var n = 0; n < names.length; n++) {
+        var name = libraryTmdbNormalize(names[n] || '');
+        if (name && year) keys.push(kind + '|' + year + '|' + name);
+      }
+      if (!keys.length) {
+        kept.push(card);
+        continue;
+      }
+      var previous = null;
+      for (var k = 0; k < keys.length; k++) {
+        if (seen[keys[k]]) {
+          previous = seen[keys[k]];
+          break;
+        }
+      }
+      if (previous) {
+        var preferNew = String(card.source || '') === 'tmdb' &&
+          String(previous.source || '') !== 'tmdb';
+        var keep = preferNew ? card : previous;
+        var drop = preferNew ? previous : card;
+        var index = kept.indexOf(previous);
+        if (index >= 0) kept.splice(index, 1);
+        if (keep === card) kept.push(card);
+        else if (kept.indexOf(keep) < 0) kept.push(keep);
+        for (var d = 0; d < keys.length; d++) seen[keys[d]] = keep;
+        dropped.push(drop);
+        continue;
+      }
+      for (var s = 0; s < keys.length; s++) seen[keys[s]] = card;
+      kept.push(card);
+    }
+    for (var r = 0; r < dropped.length; r++) {
+      var id = String(dropped[r].id || '');
+      if (!id) continue;
+      if (window.Lampa && Lampa.Favorite && Lampa.Favorite.remove) {
+        localHistoryMutating++;
+        try { Lampa.Favorite.remove('history', { id: id }); } catch (e) {
+        } finally { localHistoryMutating--; }
+      }
+    }
+    return kept;
+  }
+
   function localHistoryCleanup() {
     if (!window.Lampa || !Lampa.Favorite || !Lampa.Favorite.get) return;
     if (localHistoryCleanupRunning) {
@@ -8543,6 +8623,7 @@
       return;
     }
     var canonical = [];
+    cards = localHistoryDedupeCanonical(cards);
     for (var i = 0; i < cards.length; i++) {
       if (localHistoryIsCanonical(cards[i])) canonical.push(cards[i]);
     }
@@ -8930,6 +9011,7 @@
     // the first paint and again later, when a slow sync has filled history.
     setTimeout(localHistoryCleanup, 4000);
     setTimeout(localHistoryCleanup, 15000);
+    setTimeout(localHistoryCleanup, 45000);
   }
 
   // ------------------------------------------------------------------

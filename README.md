@@ -122,8 +122,10 @@ to their respective rights holders and are shown for illustration only.*
   Automatic uses the online indexers first and switches to the offline base
   when the trackers are unreachable or return nothing; the other two modes
   force one source. Only movies and series are kept — games, programs, music
-  and books are discarded — and the XML dump is ordered by seeders, downloads
-  and registration date.
+  and books are discarded — and the XML dump is ordered by popularity
+  (TMDB), then seeders and downloads. In the default `harvest` mode the base
+  grows itself: popular movie/series titles are taken from TMDB, cached, and
+  searched in a rotating order, so no title list is baked into the code.
 
 ### Downloads
 
@@ -1050,6 +1052,8 @@ file. The plugin’s Library screen and direct playback do not depend on it.
 | `INDEXER_TIMEOUTS` | empty | Per-indexer timeouts, e.g. `id1=4,id2=6` |
 | `META_SEARCH_BASE` | empty | Optional public meta-search URL (empty = off) |
 | `META_SEARCH_TIMEOUT` | `5` | Meta-search timeout, seconds |
+| `TMDB_API_KEY` | empty | TMDB key for the offline harvest; empty = reuse the key bundled with Lampa |
+| `OFFLINE_QUERY_CACHE_TTL` | `86400` | How long the TMDB title catalogue stays cached, seconds |
 
 Additional tuning variables exist in `media_api.py`
 (`INDEXER_FAIL_COOLDOWN`, `INDEXER_FAIL_THRESHOLD`, `TORZNAB_CACHE_TTL`,
@@ -1400,15 +1404,26 @@ Authorization: Bearer <token>
 
 | Method | Path | Body / query |
 |---|---|---|
-| `GET` | `/offline` | status: counts, sizes, last run, next run |
-| `POST` | `/offline/config` | `enabled`, `interval_hours`, `pages`, `limit` |
+| `GET` | `/offline` | status: counts, sizes, last run, next run, TMDB catalogue age |
+| `POST` | `/offline/config` | `enabled`, `interval_hours`, `mode`, `queries`, `queries_per_run`, `auto_dump`, `pages`, `limit` |
 | `POST` | `/offline/import` | `{"path":"…"}` or `{"url":"…"}` |
-| `POST` | `/offline/refresh` | rebuild from the configured indexer |
+| `POST` | `/offline/refresh` | `{"mode":"harvest\|category\|dump"}`; defaults to the configured mode |
 | `POST` | `/offline/dump` | write the popularity-ordered XML snapshot |
 | `GET` | `/offline/dump` | download the current XML snapshot |
 
 Imports accept plain XML and `.gz`, `.xz`, `.bz2` archives. The scheduler
 checks every minute and refreshes the base when `interval_hours` has passed.
+
+The default `harvest` mode builds its own catalogue: it reads popular movie
+and series titles from TMDB (the key bundled with the installed Lampa player
+is reused, or set `TMDB_API_KEY`), caches them in `api/offline/queries.json`
+for a day, and searches a rotating slice of that list through Jackett. Titles
+already present in the local library and optional `queries` are added to the
+rotation. Each run advances `query_index`, so the whole catalogue is covered
+over several runs without repeating the same searches. `category` mode keeps
+the older behaviour of sweeping the latest releases in the movie/series
+categories. The XML snapshot is ordered by TMDB popularity, then seeders and
+downloads.
 
 ### Downloads
 
