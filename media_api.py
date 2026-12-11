@@ -3587,6 +3587,11 @@ STREAM_TYPES = {
 # --------------------------------------------------------------------------
 
 TRANSCODE_DIR = Path(os.environ.get("MEDIA_TRANSCODE_DIR", str(BASE / "cache" / "transcode")))
+# Extracted subtitle tracks are tiny, but producing one means scanning the
+# whole source file.  Keep them outside the HLS cache: the transcode GC must
+# not throw away a track that took minutes to extract together with an old
+# playback session.
+SUBTITLE_DIR = Path(os.environ.get("MEDIA_SUBTITLE_DIR", str(BASE / "cache" / "subtitles")))
 TRANSCODE_WIDTH = int(os.environ.get("MEDIA_TRANSCODE_WIDTH", "1920"))
 TRANSCODE_CRF = int(os.environ.get("MEDIA_TRANSCODE_CRF", "24"))
 TRANSCODE_SEGMENT = int(os.environ.get("MEDIA_TRANSCODE_SEGMENT", "4"))
@@ -3603,6 +3608,11 @@ VOD_JOB_SEGMENTS = int(os.environ.get("MEDIA_HLS_VOD_JOB_SEGMENTS", "30"))
 VOD_JOB_AHEAD = int(os.environ.get("MEDIA_HLS_VOD_JOB_AHEAD", "8"))
 FFMPEG = os.environ.get("MEDIA_FFMPEG", "/usr/bin/ffmpeg")
 FFPROBE = os.environ.get("MEDIA_FFPROBE", "/usr/bin/ffprobe")
+# Optional: mkvmerge/mkvextract read Matroska subtitle tracks about twice as
+# fast as a full ffmpeg demux.  They are used only when present; ffmpeg stays
+# the fallback for every other container.
+MKVEXTRACT = shutil.which("mkvextract")
+MKVMERGE = shutil.which("mkvmerge")
 PLAYER_HTML = Path(
     os.environ.get("MEDIA_PLAYER_HTML", str(Path(__file__).resolve().parent / "player.html"))
 )
@@ -3823,9 +3833,10 @@ def probe_media(path):
     """Return the streams that matter for browser playback."""
     path = Path(path)
     size, mtime = _file_stamp(path)
-    # ``p3`` invalidates cache entries written before the last-video-end
-    # fallback was recorded, so those files are probed once more.
-    cache_key = "%s|%d|%d|p3" % (str(path), size, mtime)
+    # ``p5`` also lists forced tracks.  They are kept out of automatic
+    # selection (a forced track only translates signs/foreign dialogue), but
+    # a file that has nothing else must still offer them in the menu.
+    cache_key = "%s|%d|%d|p5" % (str(path), size, mtime)
     _load_probe_cache()
     with _probe_lock:
         cached = _probe_cache.get(cache_key)
@@ -3894,17 +3905,24 @@ def probe_media(path):
         }
         for audio in audios
     ]
-    info["subtitles"] = [
-        {
+    info["subtitles"] = []
+    for subtitle in streams:
+        if subtitle.get("codec_type") != "subtitle":
+            continue
+        title = (subtitle.get("tags") or {}).get("title") or ""
+        forced = bool((subtitle.get("disposition") or {}).get("forced"))
+        # Many remuxes describe a signs-only track only in its title and
+        # leave the Matroska forced flag unset.  Treat it as forced so the
+        # auto-picker does not choose it for a Russian dub.
+        if not forced and re.search(r"(?i)\b(?:forced|signs?|надпис\w*)\b", title):
+            forced = True
+        info["subtitles"].append({
             "index": subtitle.get("index"),
             "codec": str(subtitle.get("codec_name") or "").lower(),
             "language": str((subtitle.get("tags") or {}).get("language") or "").lower(),
-            "title": (subtitle.get("tags") or {}).get("title") or "",
-        }
-        for subtitle in streams
-        if subtitle.get("codec_type") == "subtitle"
-        and not (subtitle.get("disposition") or {}).get("forced")
-    ]
+            "title": title,
+            "forced": forced,
+        })
     try:
         info["duration"] = float((data.get("format") or {}).get("duration") or 0)
     except (TypeError, ValueError):
@@ -3934,6 +3952,7 @@ def media_compatibility(path):
         "reasons": [],
         "video": info.get("video"),
         "audio": info.get("audio") or [],
+        "subtitles": info.get("subtitles") or [],
         "duration": info.get("duration") or 0.0,
     }
     if not info.get("ok"):
@@ -5538,7 +5557,9 @@ def aggregate_torznab(query):
 
 
 _subtitle_jobs = {}
+_subtitle_failed = {}
 _subtitle_lock = threading.Lock()
+_mkv_track_cache = {}
 
 
 def _subtitle_format(stream):
@@ -5578,7 +5599,7 @@ def subtitle_cache_key(path):
 
 
 def _subtitle_target(key, index, ext):
-    return _hls_dir(key) / ("sub_%d.%s" % (int(index), ext))
+    return SUBTITLE_DIR / key / ("sub_%d.%s" % (int(index), ext))
 
 
 def _subtitle_ready(target):
@@ -5588,22 +5609,112 @@ def _subtitle_ready(target):
         return False
 
 
+def _subtitle_env():
+    """mkvextract aborts on hosts with an unset or invalid locale."""
+    env = dict(os.environ)
+    env["LC_ALL"] = "C.UTF-8"
+    env["LANG"] = "C.UTF-8"
+    return env
+
+
+def _subtitle_priority(command):
+    """Keep a long subtitle scan from competing with playback transcoding."""
+    ionice = shutil.which("ionice")
+    nice = shutil.which("nice")
+    if ionice:
+        command = [ionice, "-c", "2", "-n", "7"] + command
+    if nice:
+        command = [nice, "-n", "19"] + command
+    return command
+
+
+def _mkv_track_id(source, stream):
+    """Map ffprobe's stream index to the track id mkvextract expects.
+
+    ffprobe numbers all streams in container order, while mkvextract uses the
+    Matroska track id.  mkvmerge reports both in the same order, so the
+    position in its track list is the mapping.  Anything unexpected returns
+    None and the caller falls back to ffmpeg.
+    """
+    if not (MKVEXTRACT and MKVMERGE):
+        return None
+    source = Path(source)
+    if source.suffix.lower() not in (".mkv", ".mka", ".mks"):
+        return None
+    index = int(stream.get("index"))
+    try:
+        size, mtime = _file_stamp(source)
+    except OSError:
+        return None
+    cache_key = (str(source), size, mtime)
+    with _subtitle_lock:
+        cached = _mkv_track_cache.get(cache_key)
+    if cached is not None:
+        return cached.get(index)
+    mapping = {}
+    try:
+        proc = subprocess.run(
+            [MKVMERGE, "-J", str(source)],
+            capture_output=True, text=True, timeout=30, env=_subtitle_env(),
+        )
+        data = json.loads(proc.stdout or "{}")
+        for position, track in enumerate(data.get("tracks") or []):
+            try:
+                mapping[position] = int(track.get("id"))
+            except (TypeError, ValueError):
+                continue
+    except Exception as exc:
+        log.debug("mkv track mapping failed for %s: %s", source, exc)
+        mapping = {}
+    with _subtitle_lock:
+        if len(_mkv_track_cache) > 128:
+            _mkv_track_cache.clear()
+        _mkv_track_cache[cache_key] = mapping
+    return mapping.get(index)
+
+
 def _subtitle_worker(key, source, stream, target, fmt):
     index = int(stream.get("index"))
-    part = target.with_name(target.name + ".part")
-    command = [
+    part = target.with_name(target.stem + ".part" + target.suffix)
+    commands = []
+    track_id = _mkv_track_id(source, stream)
+    if track_id is not None and fmt in ("srt", "ass"):
+        # mkvextract needs the destination extension to match the codec.
+        commands.append([
+            MKVEXTRACT, "tracks", str(source), "%d:%s" % (track_id, str(part)),
+        ])
+    commands.append([
         FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
         "-i", str(source), "-map", "0:%d" % index, "-f", fmt, str(part),
-    ]
+    ])
+    success = False
     try:
-        subprocess.run(command, capture_output=True, text=True, timeout=1200)
-        if part.is_file() and part.stat().st_size > 0:
-            os.replace(part, target)
-            log.info("subtitle: extracted %s track %s", key, index)
-        else:
-            log.warning("subtitle: no data for %s track %s", key, index)
-    except Exception as exc:
-        log.warning("subtitle extract %s:%s failed: %s", key, index, exc)
+        for number, command in enumerate(commands):
+            try:
+                if part.exists():
+                    part.unlink()
+            except OSError:
+                pass
+            try:
+                result = subprocess.run(
+                    _subtitle_priority(command),
+                    capture_output=True, text=True, timeout=1200,
+                    env=_subtitle_env(),
+                )
+            except Exception as exc:
+                result = None
+                log.debug("subtitle extractor %s failed: %s", number, exc)
+            if (result is not None and result.returncode == 0 and
+                    part.is_file() and part.stat().st_size > 0):
+                os.replace(part, target)
+                success = True
+                log.info("subtitle: extracted %s track %s", key, index)
+                return
+            log.debug(
+                "subtitle: extractor %s produced no data for %s track %s",
+                number, key, index,
+            )
+        log.warning("subtitle: no data for %s track %s", key, index)
     finally:
         try:
             if part.exists():
@@ -5611,7 +5722,14 @@ def _subtitle_worker(key, source, stream, target, fmt):
         except OSError:
             pass
         with _subtitle_lock:
-            _subtitle_jobs.pop((key, index), None)
+            job_key = (key, index)
+            _subtitle_jobs.pop(job_key, None)
+            if success:
+                _subtitle_failed.pop(job_key, None)
+            else:
+                # Do not launch another full scan on every 4-second poll when
+                # the track genuinely cannot be extracted.
+                _subtitle_failed[job_key] = time.time()
 
 
 def start_subtitle_extract(key, source, stream):
@@ -5627,7 +5745,7 @@ def start_subtitle_extract(key, source, stream):
     ext, fmt, _content_type = spec
     cache = subtitle_cache_key(source)
     try:
-        _hls_dir(cache).mkdir(parents=True, exist_ok=True)
+        _subtitle_target(cache, 0, ext).parent.mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
     target = _subtitle_target(cache, stream.get("index"), ext)
@@ -5636,6 +5754,9 @@ def start_subtitle_extract(key, source, stream):
     job_key = (cache, int(stream.get("index")))
     with _subtitle_lock:
         if job_key in _subtitle_jobs:
+            return target
+        failed_at = _subtitle_failed.get(job_key)
+        if failed_at and time.time() - failed_at < 600:
             return target
         _subtitle_jobs[job_key] = True
     threading.Thread(
@@ -5647,8 +5768,10 @@ def start_subtitle_extract(key, source, stream):
     return target
 
 
-def wait_subtitle(key, source, stream, timeout=24.0):
-    """Wait for a background extraction, but stay inside Lampa's 30s timeout."""
+def wait_subtitle(key, source, stream, timeout=8.0):
+    """Start a background extraction and wait only for the common small-file
+    case.  A 4K remux can take minutes, so the player polls /subtitle?warm=1
+    instead of holding a request open past its own timeout."""
     target = start_subtitle_extract(key, source, stream)
     if not target:
         return None
@@ -5663,32 +5786,6 @@ def wait_subtitle(key, source, stream, timeout=24.0):
             break
         time.sleep(0.5)
     return target if _subtitle_ready(target) else None
-
-
-def prewarm_subtitles(key, meta):
-    """Extract the most useful embedded track while the user is still opening
-    the player.  MKV subtitle extraction scans the whole file, so the first
-    request must not be the one that pays for it."""
-    source = Path(meta.get("source") or "")
-    if not source.is_file():
-        return
-    streams = meta.get("subtitles") or []
-
-    def score(stream):
-        lang = str(stream.get("language") or "").lower()
-        if lang in ("rus", "ru"):
-            return 0
-        if lang in ("ukr", "uk"):
-            return 1
-        if lang in ("eng", "en"):
-            return 2
-        return 3
-
-    for stream in sorted(streams, key=score)[:1]:
-        try:
-            start_subtitle_extract(key, source, stream)
-        except Exception:
-            pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -6214,7 +6311,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(404, {"ok": False, "error": "not found"})
                 return
             _ext, _fmt, content_type = spec
-            target = wait_subtitle(key, source, stream, timeout=24.0)
+            target = wait_subtitle(key, source, stream, timeout=8.0)
             try:
                 if not target:
                     raise ValueError("not found")
@@ -6271,9 +6368,15 @@ class Handler(BaseHTTPRequestHandler):
             if warm:
                 start_subtitle_extract(key, target, stream)
                 out = _subtitle_target(key, index, spec[0])
-                self.send_json(200, {"ok": True, "ready": _subtitle_ready(out)})
+                with _subtitle_lock:
+                    failed_at = _subtitle_failed.get((key, index))
+                self.send_json(200, {
+                    "ok": True,
+                    "ready": _subtitle_ready(out),
+                    "failed": bool(failed_at and time.time() - failed_at < 600),
+                })
                 return
-            out = wait_subtitle(key, target, stream, timeout=24.0)
+            out = wait_subtitle(key, target, stream, timeout=8.0)
             try:
                 if not out:
                     raise ValueError("not found")

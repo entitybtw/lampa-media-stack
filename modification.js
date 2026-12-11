@@ -64,6 +64,7 @@
     localEpisodeCard: null,
     autoStage: null,
     autoMenuAt: 0,
+    titleAutoplayOpen: false,
     torrentItems: [],
     fileItems: [],
     torrentTimer: null,
@@ -1444,8 +1445,9 @@
     if (RUS_AUDIO_RE.test(raw)) score += 22;
     if (isRussianOrigin(card)) score += 8;
     // Use the saved autoplay quality instead of a fixed 1080p bias: a 4K
-    // preference must be able to pick a 4K season pack.
-    score += qualityPreferenceScore(text, autoplayPrefs().quality);
+    // preference must be able to pick a 4K season pack.  A per-series
+    // override wins over the global choice.
+    score += qualityPreferenceScore(text, autoplayPrefsFor(card).quality);
     if (/bdremux|bluray|web-?dl|bdrip|hdtv|dvdrip/i.test(text)) score += 5;
     if (/\b3d\b/i.test(text)) score -= 30;
     score += Math.min(28, Math.log(seeds + 1) * 7);
@@ -2482,6 +2484,164 @@
     return loadAutoplayPrefs() || defaultAutoplayPrefs();
   }
 
+  // ------------------------------------------------------------------
+  // per-title autoplay overrides
+  //
+  // The global wizard is fine for most titles, but one series may need a
+  // different voice-over, a 4K preference, or no automatic start at all.
+  // Overrides are keyed by TMDB id when it is known, otherwise by the same
+  // normalized title + year pair used by the local history cleanup.
+  // ------------------------------------------------------------------
+
+  var AUTOPLAY_TITLE_KEY = 'media_autoplay_titles_v1';
+  var autoplayTitleMap = null;
+
+  function autoplayAudioValid(value) {
+    value = String(value || '');
+    for (var i = 0; i < AUDIO_PREFS.length; i++) {
+      if (AUDIO_PREFS[i].value === value) return true;
+    }
+    return false;
+  }
+
+  function autoplayQualityValid(value) {
+    value = String(value || '');
+    for (var i = 0; i < QUALITY_PREFS.length; i++) {
+      if (QUALITY_PREFS[i].value === value) return true;
+    }
+    return false;
+  }
+
+  function loadAutoplayTitles() {
+    if (autoplayTitleMap) return autoplayTitleMap;
+    autoplayTitleMap = {};
+    try {
+      var raw = localStorage.getItem(AUTOPLAY_TITLE_KEY);
+      var parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        autoplayTitleMap = parsed;
+      }
+    } catch (e) {}
+    return autoplayTitleMap;
+  }
+
+  function saveAutoplayTitles() {
+    try {
+      localStorage.setItem(AUTOPLAY_TITLE_KEY, JSON.stringify(autoplayTitleMap || {}));
+    } catch (e) {}
+  }
+
+  function autoplayKindOf(card, kind) {
+    if (kind === 'series' || kind === 'movies') return kind;
+    card = card || {};
+    if (card._local && card._local.kind) return card._local.kind;
+    if (card.media_type === 'tv' || card.media_type === 'series' ||
+        card.name || card.first_air_date) return 'series';
+    return 'movies';
+  }
+
+  function autoplayTitleKeys(kind, card) {
+    card = card || {};
+    kind = autoplayKindOf(card, kind);
+    var tmdbid = String(
+      card.tmdbid ||
+      (String(card.source || '') === 'tmdb' ? card.id : '') ||
+      (card._local && card._local.tmdbid) || ''
+    ).replace(/\D/g, '');
+    var title = String(
+      card.title || card.name ||
+      (card._local && (card._local.title || card._local.name)) || ''
+    );
+    var year = String(
+      card.year || card.release_date || card.first_air_date ||
+      (card._local && card._local.year) || ''
+    ).match(/((?:19|20)\d{2})/);
+    var normalized = normalizeText(title);
+    var keys = [];
+    if (tmdbid) keys.push(kind + ':tmdb:' + tmdbid);
+    // Keep a title/year alias too: a library tile may not have a TMDB id
+    // while the online card does, and vice versa.  Both must edit the same
+    // series.
+    if (normalized) {
+      keys.push(kind + ':name:' + normalized + ':' + (year ? year[1] : ''));
+    }
+    return keys;
+  }
+
+  function autoplayTitleOverride(kind, card) {
+    var keys = autoplayTitleKeys(kind, card);
+    if (!keys.length) return null;
+    var map = loadAutoplayTitles();
+    for (var i = 0; i < keys.length; i++) {
+      var value = map[keys[i]];
+      if (value && typeof value === 'object') return value;
+    }
+    return null;
+  }
+
+  function autoplayTitleSet(kind, card, patch) {
+    var keys = autoplayTitleKeys(kind, card);
+    if (!keys.length) return false;
+    var map = loadAutoplayTitles();
+    patch = patch || {};
+    for (var k = 0; k < keys.length; k++) {
+      var key = keys[k];
+      var current = map[key] && typeof map[key] === 'object' ? map[key] : {};
+      if (Object.prototype.hasOwnProperty.call(patch, 'audio')) {
+        if (autoplayAudioValid(patch.audio)) current.audio = String(patch.audio);
+        else delete current.audio;
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'quality')) {
+        if (autoplayQualityValid(patch.quality)) current.quality = String(patch.quality);
+        else delete current.quality;
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'auto')) {
+        current.auto = Boolean(patch.auto);
+      }
+      if (current.audio || current.quality || typeof current.auto === 'boolean') {
+        map[key] = current;
+      } else {
+        delete map[key];
+      }
+    }
+    saveAutoplayTitles();
+    return true;
+  }
+
+  function autoplayTitleClear(kind, card) {
+    var keys = autoplayTitleKeys(kind, card);
+    if (!keys.length) return;
+    var map = loadAutoplayTitles();
+    var changed = false;
+    for (var i = 0; i < keys.length; i++) {
+      if (map[keys[i]]) {
+        delete map[keys[i]];
+        changed = true;
+      }
+    }
+    if (changed) saveAutoplayTitles();
+  }
+
+  // Effective settings for one card.  A missing override field inherits the
+  // global choice, so changing the global settings still affects every title
+  // that was not explicitly customized.
+  function autoplayPrefsFor(card, kind) {
+    var prefs = autoplayPrefs();
+    var override = autoplayTitleOverride(kind, card);
+    if (override) {
+      if (autoplayAudioValid(override.audio)) prefs.audio = String(override.audio);
+      if (autoplayQualityValid(override.quality)) prefs.quality = String(override.quality);
+    }
+    return prefs;
+  }
+
+  function seriesAutoplayEnabled(card) {
+    var override = autoplayTitleOverride('series', card);
+    if (override && typeof override.auto === 'boolean') return override.auto;
+    try { return localStorage.getItem('media_autoseries') !== 'false'; } catch (e) {}
+    return true;
+  }
+
   function audioPrefTitle(value) {
     for (var i = 0; i < AUDIO_PREFS.length; i++) {
       if (AUDIO_PREFS[i].value === value) return AUDIO_PREFS[i].title;
@@ -2574,6 +2734,11 @@
           action: 'quality'
         },
         {
+          title: 'Для конкретного сериала…',
+          subtitle: 'Своя озвучка, качество и автозапуск',
+          action: 'series'
+        },
+        {
           title: 'Приоритет поиска…',
           subtitle: 'Синонимы, транслитерация и порядок запросов',
           action: 'queries'
@@ -2603,6 +2768,8 @@
             }
             openAutoplaySettings();
           });
+        } else if (choice.action === 'series') {
+          openSeriesAutoplayPicker();
         } else if (choice.action === 'queries') {
           openQuerySettings();
         } else if (choice.action === 'reset') {
@@ -2612,6 +2779,176 @@
         }
       }
     );
+  }
+
+  function autoplayTitleText(kind, card) {
+    var title = String(
+      (card && (card.title || card.name)) ||
+      (card && card._local && (card._local.title || card._local.name)) || ''
+    );
+    return shortText(title || (kind === 'series' ? 'Сериал' : 'Фильм'), 42);
+  }
+
+  function openTitleAutoplaySettings(kind, card, done) {
+    kind = autoplayKindOf(card, kind);
+    card = card || {};
+    state.titleAutoplayOpen = true;
+    function finish() {
+      state.titleAutoplayOpen = false;
+      if (typeof done === 'function') done();
+    }
+    var override = autoplayTitleOverride(kind, card) || {};
+    var effective = autoplayPrefsFor(card, kind);
+    var auto = kind === 'series' ? seriesAutoplayEnabled(card) : true;
+    var items = [
+      {
+        title: 'Озвучка: ' + audioPrefTitle(effective.audio),
+        subtitle: autoplayAudioValid(override.audio)
+          ? 'Своя настройка для этого ' + (kind === 'series' ? 'сериала' : 'фильма')
+          : 'Как в общих настройках',
+        action: 'audio'
+      },
+      {
+        title: 'Качество: ' + qualityPrefTitle(effective.quality),
+        subtitle: autoplayQualityValid(override.quality)
+          ? 'Своя настройка для этого ' + (kind === 'series' ? 'сериала' : 'фильма')
+          : 'Как в общих настройках',
+        action: 'quality'
+      }
+    ];
+    if (kind === 'series') {
+      items.push({
+        title: 'Запускать автоматически: ' + (auto ? 'Да' : 'Нет'),
+        subtitle: auto
+          ? 'Карточка сразу ищет раздачу'
+          : 'Карточка откроется без автозапуска',
+        action: 'auto'
+      });
+    }
+    items.push(
+      {
+        title: 'Общие настройки…',
+        subtitle: 'Для всех фильмов и сериалов',
+        action: 'global'
+      },
+      {
+        title: 'Сбросить для этого ' + (kind === 'series' ? 'сериала' : 'фильма'),
+        subtitle: 'Вернуть общие озвучку и качество',
+        action: 'reset'
+      },
+      { title: 'Закрыть', action: 'close' }
+    );
+    var opened = showSelect(
+      'Автозапуск: ' + autoplayTitleText(kind, card),
+      items,
+      function (choice) {
+        if (!choice) { finish(); return; }
+        if (choice.action === 'audio') {
+          chooseAutoplayPref('audio', effective, function (ok) {
+            if (ok) {
+              autoplayTitleSet(kind, card, { audio: effective.audio });
+              toast('Озвучка для «' + autoplayTitleText(kind, card) + '»: ' +
+                audioPrefTitle(effective.audio), 3500);
+            }
+            openTitleAutoplaySettings(kind, card, done);
+          });
+          return;
+        }
+        if (choice.action === 'quality') {
+          chooseAutoplayPref('quality', effective, function (ok) {
+            if (ok) {
+              autoplayTitleSet(kind, card, { quality: effective.quality });
+              toast('Качество для «' + autoplayTitleText(kind, card) + '»: ' +
+                qualityPrefTitle(effective.quality), 3500);
+            }
+            openTitleAutoplaySettings(kind, card, done);
+          });
+          return;
+        }
+        if (choice.action === 'auto') {
+          autoplayTitleSet(kind, card, { auto: !auto });
+          toast(!auto ? 'Автозапуск сериала включён' : 'Автозапуск сериала выключен', 3500);
+          openTitleAutoplaySettings(kind, card, done);
+          return;
+        }
+        if (choice.action === 'global') {
+          finish();
+          openAutoplaySettings();
+          return;
+        }
+        if (choice.action === 'reset') {
+          autoplayTitleClear(kind, card);
+          toast('Для этого ' + (kind === 'series' ? 'сериала' : 'фильма') +
+            ' снова действуют общие настройки', 4000);
+          openTitleAutoplaySettings(kind, card, done);
+          return;
+        }
+        finish();
+      },
+      function () { finish(); }
+    );
+    if (!opened) finish();
+  }
+
+  function openSeriesAutoplayPicker() {
+    var token = getToken();
+    if (!token) {
+      ensureAuth(function () { openSeriesAutoplayPicker(); });
+      return;
+    }
+    function show(list) {
+      if (!list || !list.length) {
+        toast('В медиатеке пока нет сериалов', 4000);
+        openAutoplaySettings();
+        return;
+      }
+      var items = [];
+      for (var i = 0; i < list.length; i++) {
+        var item = list[i] || {};
+        var card = {
+          _local: { kind: 'series' },
+          media_type: 'tv',
+          title: item.title || item.name || '',
+          name: item.title || item.name || '',
+          tmdbid: item.tmdbid || '',
+          year: item.year || '',
+          videos: item.videos || 0
+        };
+        var prefs = autoplayPrefsFor(card, 'series');
+        var auto = seriesAutoplayEnabled(card);
+        var parts = [audioPrefTitle(prefs.audio), qualityPrefTitle(prefs.quality)];
+        if (!auto) parts.push('автозапуск выключен');
+        items.push({
+          title: item.title || item.name || 'Без названия',
+          subtitle: parts.join(' · '),
+          item: item
+        });
+      }
+      items.push({ title: 'Закрыть', action: 'close' });
+      showSelect(
+        'Автозапуск сериала',
+        items,
+        function (choice) {
+          if (!choice) return;
+          if (choice.item) openTitleAutoplaySettings('series', choice.item);
+        }
+      );
+    }
+    var cached = librarySectionsCache.series || [];
+    if (cached.length) {
+      show(cached.slice());
+      return;
+    }
+    getApi('/library?type=series', token, function (err, data) {
+      if (err) {
+        toast('Не удалось загрузить сериалы: ' + ((err && err.message) || 'ошибка'), 5000);
+        return;
+      }
+      var sections = (data && data.sections) || {};
+      var list = sections.series || sections[Object.keys(sections)[0]] || [];
+      librarySectionsCache.series = list;
+      show(list);
+    });
   }
 
   function defaultQueryVariants() {
@@ -4074,6 +4411,11 @@
     audio: [],
     subtitles: [],
     sidecars: [],
+    subtitleKey: '',
+    activeSubtitleKey: '',
+    subtitleLabel: '',
+    subtitleSession: 0,
+    localActive: false,
     voiceovers: null,
     quality: null,
     direct: false,
@@ -4087,6 +4429,321 @@
   // Kept in sync with MEDIA_TRANSCODE_WIDTH on the server; /probe also
   // reports the real value, this is only a fallback.
   var LOCAL_MAX_WIDTH = 1920;
+
+  // Remember which subtitle track was chosen for a title so the next episode
+  // uses the same language even when the sidecar filename or the embedded
+  // stream index changes.  This is deliberately separate from Lampa's own
+  // torrent memo: local playback has no torrent hash to key it by.
+  var LOCAL_SUBTITLE_MEMORY_KEY = 'media_dl_subtitle_memory_v1';
+  var localSubtitleMemory = {};
+  var localSubtitleMemoryLoaded = false;
+
+  function localSubtitleMemoryLoad() {
+    if (localSubtitleMemoryLoaded) return;
+    localSubtitleMemoryLoaded = true;
+    try {
+      var raw = localStorage.getItem(LOCAL_SUBTITLE_MEMORY_KEY);
+      var parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === 'object') localSubtitleMemory = parsed;
+    } catch (e) {}
+  }
+
+  function localSubtitleMemorySave() {
+    try {
+      localStorage.setItem(LOCAL_SUBTITLE_MEMORY_KEY, JSON.stringify(localSubtitleMemory));
+    } catch (e) {}
+  }
+
+  function localSubtitleMemoryKey(kind, meta, source) {
+    var card = (meta && meta.card) || {};
+    var title = card.title || card.name ||
+      (meta && (meta.fname || meta.title)) || '';
+    var key = normalizeText(title);
+    if (!key) key = String((source && source.rel) || (meta && meta.fname) || '');
+    return String(kind || 'movies') + '|' + key;
+  }
+
+  function localSubtitleLanguage(sub) {
+    var text = String(
+      (sub && (sub.lang || sub.language || sub.label || sub.name || sub.title)) || ''
+    ).toLowerCase();
+    if (/(?:^|[^a-zа-я])(?:rus|ru|russian|русск|рус)(?:[^a-zа-я]|$)/i.test(text)) return 'ru';
+    if (/(?:^|[^a-zа-я])(?:ukr|uk|ukrainian|укр)(?:[^a-zа-я]|$)/i.test(text)) return 'uk';
+    if (/(?:^|[^a-zа-я])(?:eng|en|english|англ)(?:[^a-zа-я]|$)/i.test(text)) return 'en';
+    return '';
+  }
+
+  function localSubtitleLooksForeign(sub) {
+    return localSubtitleLanguage(sub) === 'en';
+  }
+
+  // Return the track that should be selected when a local file starts.
+  // Russian/Ukrainian tracks win, then the last track remembered for this
+  // title, then Lampa's configured subtitle language.  An untagged single
+  // sidecar is treated as the file's own subtitle rather than ignored.
+  function localPickSubtitle(list) {
+    if (!list || !list.length) return -1;
+    localSubtitleMemoryLoad();
+    var remembered = localPlayback.subtitleKey
+      ? localSubtitleMemory[localPlayback.subtitleKey] : null;
+    var rememberedLabel = remembered && remembered.label
+      ? normalizeText(remembered.label) : '';
+    var i;
+    if (rememberedLabel) {
+      for (i = 0; i < list.length; i++) {
+        if (normalizeText(list[i] && list[i].label) === rememberedLabel) {
+          if (list[i] && list[i].forced) {
+            // An old build auto-selected a signs/forced track and remembered
+            // it.  Do not keep doing that while a full track exists.
+            var hasFull = false;
+            for (var j = 0; j < list.length; j++) {
+              if (!(list[j] && list[j].forced)) { hasFull = true; break; }
+            }
+            if (hasFull) break;
+          }
+          return i;
+        }
+      }
+    }
+    var firstRu = -1;
+    var firstUk = -1;
+    var firstUntagged = -1;
+    var firstForced = -1;
+    var firstText = -1;
+    for (i = 0; i < list.length; i++) {
+      if (list[i] && list[i].forced) {
+        if (firstForced < 0) firstForced = i;
+        continue;
+      }
+      if (firstText < 0) firstText = i;
+      var lang = localSubtitleLanguage(list[i]);
+      if (lang === 'ru' && firstRu < 0) firstRu = i;
+      else if (lang === 'uk' && firstUk < 0) firstUk = i;
+      else if (!lang && firstUntagged < 0) firstUntagged = i;
+    }
+    if (firstRu >= 0) return firstRu;
+    if (firstUk >= 0) return firstUk;
+    if (firstText < 0) {
+      // Only forced tracks: better than showing nothing at all, but do not
+      // auto-enable an English signs track for a Russian viewer.
+      if (firstForced >= 0 && !localSubtitleLooksForeign(list[firstForced])) {
+        return firstForced;
+      }
+      return -1;
+    }
+    if (list.length === 1 && firstUntagged === 0 && !localSubtitleLooksForeign(list[0])) {
+      return 0;
+    }
+    var start = false;
+    try { start = Boolean(Lampa.Storage.field('subtitles_start')); } catch (e) {}
+    if (!start) return -1;
+    var code = 'ru';
+    try { code = Lampa.Storage.field('subtitles_lang') || 'auto'; } catch (e) {}
+    if (code === 'auto') {
+      try { code = Lampa.Storage.get('language', 'ru'); } catch (e) {}
+    }
+    code = String(code || '').toLowerCase().slice(0, 2);
+    if (code === 'ru') return firstRu;
+    if (code === 'uk') return firstUk;
+    for (i = 0; i < list.length; i++) {
+      if (localSubtitleLanguage(list[i]) === code) return i;
+    }
+    return firstUntagged >= 0 ? firstUntagged : 0;
+  }
+
+  function localUnhideSubtitleCue() {
+    try {
+      Lampa.PlayerVideo.render().find('.player-video__subtitles').removeClass('hide');
+    } catch (e) {}
+  }
+
+  function localSubtitlesInstalled(subs, expected) {
+    if (!subs || !subs.length || !expected || !expected.length) return false;
+    if (subs.length !== expected.length) return false;
+    for (var i = 0; i < subs.length; i++) {
+      if (String(subs[i] && subs[i].url) !== String(expected[i] && expected[i].url)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function localAutoSelectSubtitle(list, expected) {
+    if (!list || !list.length) return;
+    expected = expected || list;
+    var target = localPickSubtitle(list);
+    if (target < 0) return;
+    var tries = 0;
+    function attempt() {
+      tries++;
+      var video = null;
+      try { video = Lampa.PlayerVideo.video(); } catch (e) {}
+      var subs = video && video.customSubs;
+      // Wait for Lampa to install *this* list.  During a playlist switch the
+      // old episode's customSubs are still attached for a moment; selecting
+      // an index there would be lost when the new list replaces them.
+      if (subs && subs.length && localSubtitlesInstalled(subs, expected)) {
+        // A track already selected by Lampa or by the user wins; never
+        // replace it a fraction of a second after the player starts.
+        if (localSelectedSub() < 0 && localSelectSub(list[target].index)) {
+          localUnhideSubtitleCue();
+          localPlayback.subtitleLabel = list[target].label || '';
+          return;
+        }
+        if (localSelectedSub() >= 0) {
+          localUnhideSubtitleCue();
+          return;
+        }
+      }
+      if (tries === 6) {
+        // The player may have started before data.subtitles was applied.
+        try { Lampa.Player.subtitles(list); } catch (e) {}
+      }
+      if (tries < 30) setTimeout(attempt, 250);
+    }
+    setTimeout(attempt, 100);
+  }
+
+  // Embedded tracks are extracted on the server by scanning the whole file.
+  // A 4K remux takes minutes, far beyond one HTTP request, so the track is
+  // selected immediately and a small poll activates it when the file is
+  // ready.  Sidecars are served directly and never need this.
+  var localSubtitleWatch = {};
+  var localSubtitleMonitor = null;
+
+  function localSubtitleByIndex(index) {
+    var list = localPlayback.subtitles || [];
+    for (var i = 0; i < list.length; i++) {
+      if (Number(list[i] && list[i].index) === Number(index)) return list[i];
+    }
+    return null;
+  }
+
+  function localSubtitleApiPath(url) {
+    url = String(url || '');
+    if (url.indexOf(API_BASE) === 0) return url.slice(API_BASE.length);
+    return url;
+  }
+
+  function localApplySubtitleSelection(index) {
+    try { Lampa.Player.subtitles(localPlayback.subtitles); } catch (e) { return false; }
+    if (!localSelectSub(index)) return false;
+    localUnhideSubtitleCue();
+    var item = localSubtitleByIndex(index);
+    if (item) localPlayback.subtitleLabel = item.label || '';
+    return true;
+  }
+
+  function localWatchEmbeddedSubtitle(index, session) {
+    index = Number(index);
+    if (!(index >= 2000)) return;
+    var item = localSubtitleByIndex(index);
+    var watch = { session: session };
+    if (!item || !item.embedded) return;
+    if (localSubtitleWatch[index] && localSubtitleWatch[index].session === session) return;
+    localSubtitleWatch[index] = watch;
+    var attempts = 0;
+    var announced = false;
+    function stop() {
+      // A previous episode may still have a watcher for the same embedded
+      // index; only the owner removes its entry.
+      if (localSubtitleWatch[index] === watch) delete localSubtitleWatch[index];
+    }
+    function check() {
+      if (session !== localPlayback.subtitleSession) { stop(); return; }
+      if (localSelectedSub() !== index) { stop(); return; }
+      var current = localSubtitleByIndex(index);
+      var token = localPlayback.token || getToken();
+      if (!current || !token) { stop(); return; }
+      getApi(
+        localSubtitleApiPath(current.url) +
+          (String(current.url).indexOf('?') >= 0 ? '&' : '?') + 'warm=1',
+        token,
+        function (err, data) {
+          if (session !== localPlayback.subtitleSession) { stop(); return; }
+          if (localSelectedSub() !== index) { stop(); return; }
+          if (!err && data && data.ready) {
+            if (localApplySubtitleSelection(index) && announced) {
+              toast('Субтитры включены', 2200);
+            }
+            stop();
+            return;
+          }
+          if (!err && data && data.failed) {
+            toast('Не удалось извлечь встроенные субтитры', 4000);
+            stop();
+            return;
+          }
+          attempts++;
+          // Explain the wait only after a short check: a cached track is
+          // ready immediately and must not flash a "preparing" toast.
+          if (!announced && attempts >= 2) {
+            announced = true;
+            toast('Субтитры готовятся…', 3500);
+          }
+          if (attempts >= 240 || (err && err.status === 401)) { stop(); return; }
+          setTimeout(check, 4000);
+        },
+        15000
+      );
+    }
+    setTimeout(check, 2500);
+  }
+
+  function localStartSubtitleMonitor(session) {
+    if (localSubtitleMonitor) clearInterval(localSubtitleMonitor);
+    // The old player has been destroyed by now.  Remember this episode's key
+    // before the next playlist transition changes subtitleKey.
+    localPlayback.activeSubtitleKey = localPlayback.subtitleKey;
+    localPlayback.localActive = true;
+    var last = -2;
+    var idle = 0;
+    localSubtitleMonitor = setInterval(function () {
+      if (session !== localPlayback.subtitleSession) {
+        clearInterval(localSubtitleMonitor);
+        localSubtitleMonitor = null;
+        return;
+      }
+      var video = null;
+      try { video = Lampa.PlayerVideo.video(); } catch (e) {}
+      if (!video) {
+        // Playlist transitions briefly destroy the element; only give up
+        // after the player has been closed for a while.
+        idle++;
+        if (idle > 30) {
+          clearInterval(localSubtitleMonitor);
+          localSubtitleMonitor = null;
+        }
+        return;
+      }
+      idle = 0;
+      var selected = localSelectedSub();
+      if (selected === last) return;
+      last = selected;
+      if (selected >= 2000) localWatchEmbeddedSubtitle(selected, session);
+    }, 1000);
+  }
+
+  function localRememberSubtitleChoice() {
+    try {
+      if (!localPlayback.localActive) return;
+      var video = Lampa.PlayerVideo.video();
+      var subs = video && video.customSubs;
+      var key = localPlayback.activeSubtitleKey || localPlayback.subtitleKey;
+      if (!subs || !key) return;
+      for (var i = 0; i < subs.length; i++) {
+        if (subs[i] && subs[i].selected) {
+          localSubtitleMemoryLoad();
+          localSubtitleMemory[key] = {
+            label: subs[i].label || '',
+            lang: localSubtitleLanguage(subs[i])
+          };
+          localSubtitleMemorySave();
+          return;
+        }
+      }
+    } catch (e) {}
+  }
 
   function localStreamUrl(kind, rel, token) {
     return API_BASE + '/stream?type=' + encodeURIComponent(kind) +
@@ -4533,14 +5190,17 @@
     });
     (embedded || []).forEach(function (sub, index) {
       var codec = String(sub.codec || '').toLowerCase();
-      if (codec.indexOf('pgs') >= 0 || codec.indexOf('dvd') >= 0 || codec.indexOf('xsub') >= 0) return;
+      if (/(?:pgs|pgssub|dvd|dvb|xsub|vobsub)/.test(codec)) return;
       var lang = String(sub.language || '').toUpperCase();
-      var title = String(sub.title || '').trim();
+      var title = String(sub.title || '').trim() ||
+        (sub.forced ? 'Forced' : '');
       add({
         index: 2000 + index,
         label: [lang, title].filter(Boolean).join(' · ') || ('Встроенные ' + (index + 1)),
         url: localSubtitleUrl(kind, rel, token, sub.index),
-        ass: codec === 'ass' || codec === 'ssa'
+        ass: codec === 'ass' || codec === 'ssa',
+        embedded: true,
+        forced: Boolean(sub.forced)
       });
     });
     return out;
@@ -4549,18 +5209,30 @@
   function warmLocalSubtitles(kind, rel, token, embedded) {
     // Extracting an embedded track from a large MKV scans the whole file.
     // Start it only after the first fragments have played, so it never
-    // competes with the transcode during startup.
-    (embedded || []).slice(0, 1).forEach(function (sub) {
-      var codec = String(sub.codec || '').toLowerCase();
-      if (codec.indexOf('pgs') >= 0 || codec.indexOf('dvd') >= 0 || codec.indexOf('xsub') >= 0) return;
-      setTimeout(function () {
-        try {
-          fetch(localSubtitleUrl(kind, rel, token, sub.index) + '&warm=1', {
-            headers: { Authorization: 'Bearer ' + token }
-          }).catch(function () {});
-        } catch (e) {}
-      }, 12000);
-    });
+    // competes with the transcode during startup.  Warm the track the
+    // auto-picker would choose, not the first one in the file: a remux often
+    // starts with a small "Forced" signs track.
+    if (!embedded || !embedded.length) return;
+    var list = localPlayback.subtitles || [];
+    var target = localPickSubtitle(list);
+    var item = target >= 0 ? list[target] : null;
+    if (!item || !item.embedded) {
+      item = null;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && list[i].embedded && !list[i].forced) {
+          item = list[i];
+          break;
+        }
+      }
+    }
+    if (!item || !item.embedded) return;
+    setTimeout(function () {
+      try {
+        fetch(item.url + (String(item.url).indexOf('?') >= 0 ? '&' : '?') + 'warm=1', {
+          headers: { Authorization: 'Bearer ' + token }
+        }).catch(function () {});
+      } catch (e) {}
+    }, 12000);
   }
 
   function buildLocalVoiceovers(audio, currentIndex) {
@@ -4639,7 +5311,12 @@
       try {
         if (localPlayback.subtitles && localPlayback.subtitles.length) {
           Lampa.Player.subtitles(localPlayback.subtitles);
-          if (selectedSub >= 0) localSelectSub(selectedSub);
+          if (selectedSub >= 0) {
+            localSelectSub(selectedSub);
+            localUnhideSubtitleCue();
+          } else {
+            localAutoSelectSubtitle(localPlayback.subtitles);
+          }
         }
       } catch (e) {}
     }
@@ -4851,20 +5528,48 @@
     return localPlayback.quality;
   }
 
-  function applyLocalPlaylistSource(item, source) {
+  function applyLocalPlaylistSource(item, source, activate) {
     if (!item) return;
+    // Keep the audio/subtitle context in sync with the episode that is about
+    // to play.  Without this the audio switch and the subtitle restore used
+    // the previous episode's file after a playlist transition.
+    var quality = applyLocalPlaybackSource(source);
     item.url = source.url;
     item.audio = source.audio;
     item.audioIndex = source.audioIndex;
-    item.subtitles = source.subtitles;
-    item.voiceovers = source.voiceovers || buildLocalVoiceovers(source.audio, source.audioIndex);
-    item.quality = source.quality || buildLocalQuality(source);
+    item.subtitles = localPlayback.subtitles;
+    item.voiceovers = localPlayback.voiceovers;
+    item.quality = quality;
     item.direct = source.direct;
     item._localSource = source;
     // Playlist rows are played directly by Lampa (next/previous episode), not
     // through startLocalLampa, so they need the same generous HLS timeouts.
     item.hls_manifest_timeout = 65000;
     item.hls_retry_timeout = 120000;
+    if (activate) {
+      localPlayback.subtitleKey = localSubtitleMemoryKey(source.kind, {
+        card: item.card,
+        title: item.title || item.fname || '',
+        fname: item.fname || item.title || ''
+      }, source);
+      localPlayback.subtitleSession++;
+      var session = localPlayback.subtitleSession;
+      var tries = 0;
+      function begin() {
+        tries++;
+        if (session !== localPlayback.subtitleSession) return;
+        var data = null;
+        try { data = Lampa.Player.playdata(); } catch (e) {}
+        if (data === item) {
+          localStartSubtitleMonitor(session);
+          localAutoSelectSubtitle(localPlayback.subtitles);
+          warmLocalSubtitles(source.kind, source.rel, source.token, source.embedded || []);
+          return;
+        }
+        if (tries < 40) setTimeout(begin, 250);
+      }
+      setTimeout(begin, 200);
+    }
   }
 
   function buildLocalPlaylist(card, season, episodes) {
@@ -4915,7 +5620,7 @@
         done();
         return;
       }
-      applyLocalPlaylistSource(item, source);
+      applyLocalPlaylistSource(item, source, true);
       done();
     });
   }
@@ -4923,6 +5628,7 @@
   function startLocalLampa(source, meta) {
     meta = meta || {};
     var quality = applyLocalPlaybackSource(source);
+    localPlayback.subtitleKey = localSubtitleMemoryKey(source.kind, meta, source);
     var data = {
       url: source.url,
       title: meta.title || meta.fname || '',
@@ -4952,6 +5658,8 @@
     }
     // Keep the preparation overlay visible until the player reports that it
     // has started.  installEntryStatusHooks() hides it on 'start'/'error'.
+    localPlayback.subtitleSession++;
+    var subtitleSession = localPlayback.subtitleSession;
     stopLampaPlayer();
     try {
       Lampa.Player.play(data);
@@ -4960,6 +5668,12 @@
       toast('Не удалось открыть плеер: ' + ((e && e.message) || 'ошибка'), 6000);
       return;
     }
+    // data.subtitles makes the tracks available, but Lampa's custom()
+    // deliberately does not auto-select them.  Pick the Russian track (or the
+    // one remembered for this title) ourselves so subtitles appear on TV,
+    // mobile and desktop alike.
+    localStartSubtitleMonitor(subtitleSession);
+    localAutoSelectSubtitle(localPlayback.subtitles);
     warmLocalSubtitles(source.kind, source.rel, source.token, source.embedded || []);
   }
 
@@ -6178,8 +6892,10 @@
         action: 'retype'
       });
       actions.push({
-        title: 'Настройки автозапуска…',
-        subtitle: 'Озвучка, качество и приоритет поиска',
+        title: kind === 'series' ? 'Автозапуск сериала…' : 'Настройки автозапуска…',
+        subtitle: kind === 'series'
+          ? 'Своя озвучка, качество и включение'
+          : 'Озвучка, качество и приоритет поиска',
         action: 'autoplay'
       });
     }
@@ -6258,7 +6974,8 @@
           return;
         }
         if (choice.action === 'autoplay') {
-          openAutoplaySettings();
+          if (kind === 'series') openTitleAutoplaySettings('series', item);
+          else openAutoplaySettings();
           return;
         }
         if (choice.action === 'subtitle') {
@@ -7084,19 +7801,26 @@
   // Remove a local-only history card and replace it with the canonical card.
   // The local payload stays in our own map, so "continue" still knows which
   // file and episode to resume.
-  function localHistoryMergeCard(localCard, canonicalCard, entry) {
+  var localHistoryMutating = 0;
+
+  function localHistoryMergeCard(localCard, canonicalCard, entry, where) {
     if (!canonicalCard) return false;
+    where = where || 'history';
     var oldId = String(localCard && localCard.id || '');
     var newId = String(canonicalCard.id || '');
     if (!newId) return false;
     entry = localHistoryCompact(entry);
     if (oldId && oldId !== newId) {
-      delete localHistoryCards[oldId];
+      // Only the history payload belongs to this category.  A bookmark/like
+      // merge must not drop the local resume data that history still uses.
+      if (where === 'history') delete localHistoryCards[oldId];
       if (window.Lampa && Lampa.Favorite && Lampa.Favorite.remove) {
-        try { Lampa.Favorite.remove('history', { id: oldId }); } catch (e) {}
+        localHistoryMutating++;
+        try { Lampa.Favorite.remove(where, { id: oldId }); } catch (e) {
+        } finally { localHistoryMutating--; }
       }
     }
-    if (entry.rel || entry.play_rel) {
+    if (where === 'history' && (entry.rel || entry.play_rel)) {
       localHistoryCards[newId] = entry;
       localHistoryStoreSave();
       if (entry.kind === 'series') {
@@ -7104,28 +7828,94 @@
       }
     }
     if (window.Lampa && Lampa.Favorite && Lampa.Favorite.add) {
-      try { Lampa.Favorite.add('history', canonicalCard, 100); } catch (e) {}
+      localHistoryMutating++;
+      try { Lampa.Favorite.add(where, canonicalCard, 100); } catch (e) {
+      } finally { localHistoryMutating--; }
     }
     return true;
   }
 
-  // One-time cleanup of history entries created before local playback started
-  // using the canonical card.  Without it an old "local-..." card and the new
-  // TMDB card both appear in "Продолжить просмотр".
-  var localHistoryCleanupDone = false;
+  function localFavoriteEntryFromCard(card) {
+    card = card || {};
+    var id = String(card.id || '');
+    var local = card._local || localHistoryCards[id] || null;
+    var kind = (card.media_type === 'tv' || card.media_type === 'series' || card.name)
+      ? 'series' : 'movies';
+    if (local && local.kind) kind = local.kind;
+    return localHistoryCompact(local || {
+      kind: kind,
+      rel: '',
+      play_rel: '',
+      title: card.title || card.name || '',
+      year: libraryTmdbItemYear(card),
+      tmdbid: /^\d+$/.test(id) ? id : ''
+    });
+  }
+
+  // A local-only card can be bookmarked, liked or marked as watched before
+  // its TMDB identity is known.  Fold those cards into the canonical card in
+  // every list, not just "Continue watching", so the same title never shows
+  // up twice because one copy came from the local library.
+  function localFavoritesDedupe(canonicalCards) {
+    if (!window.Lampa || !Lampa.Favorite || !Lampa.Favorite.get) return;
+    var categories = ['book', 'like', 'wath'];
+    for (var c = 0; c < categories.length; c++) {
+      var where = categories[c];
+      var cards = [];
+      try { cards = Lampa.Favorite.get({ type: where }) || []; } catch (e) { continue; }
+      if (!cards.length) continue;
+      var canonical = (canonicalCards || []).slice();
+      // A bookmark or like may exist without a matching history row (for
+      // example after the user cleared history), so include this list's own
+      // canonical cards in the twin search as well.
+      for (var n = 0; n < cards.length; n++) {
+        if (localHistoryIsCanonical(cards[n])) canonical.push(cards[n]);
+      }
+      for (var i = 0; i < cards.length; i++) {
+        var card = cards[i];
+        if (localHistoryIsCanonical(card)) continue;
+        var id = String(card.id || '');
+        var local = card._local || localHistoryCards[id] || null;
+        if (!local && id.indexOf('local-') !== 0 &&
+            String(card.source || '') !== LOCAL_FULL_SOURCE) {
+          continue;
+        }
+        var entry = localFavoriteEntryFromCard(card);
+        var twin = localHistoryFindCanonicalTwin(entry, canonical);
+        if (twin) localHistoryMergeCard(card, twin, entry, where);
+      }
+    }
+  }
+
+  // Cleanup runs after playback and after Lampa reloads its bookmarks, not
+  // once per session: a local card created ten minutes after startup used to
+  // stay duplicated until the next full reload.
+  var localHistoryCleanupRunning = false;
+  var localHistoryCleanupAgain = false;
+  var localHistoryCleanupTimer = null;
+  var localHistoryResolveCache = {};
+
+  function scheduleLocalHistoryCleanup(delay) {
+    clearTimeout(localHistoryCleanupTimer);
+    localHistoryCleanupTimer = setTimeout(localHistoryCleanup, delay || 1200);
+  }
 
   function localHistoryCleanup() {
-    if (localHistoryCleanupDone) return;
     if (!window.Lampa || !Lampa.Favorite || !Lampa.Favorite.get) return;
+    if (localHistoryCleanupRunning) {
+      localHistoryCleanupAgain = true;
+      return;
+    }
+    localHistoryCleanupRunning = true;
+    localHistoryCleanupAgain = false;
     localHistoryStoreLoad();
     var cards = [];
     try {
       cards = Lampa.Favorite.get({ type: 'history' }) || [];
     } catch (e) {
+      localHistoryCleanupRunning = false;
       return;
     }
-    if (!cards.length) return;
-    localHistoryCleanupDone = true;
     var canonical = [];
     for (var i = 0; i < cards.length; i++) {
       if (localHistoryIsCanonical(cards[i])) canonical.push(cards[i]);
@@ -7139,30 +7929,48 @@
           String(card.source || '') !== LOCAL_FULL_SOURCE) {
         return;
       }
-      var entry = localHistoryCompact(local || {
-        kind: (card.media_type === 'tv' || card.name) ? 'series' : 'movies',
-        rel: '',
-        play_rel: '',
-        title: card.title || card.name || '',
-        year: libraryTmdbItemYear(card),
-        tmdbid: /^\d+$/.test(id) ? id : ''
-      });
+      var entry = localFavoriteEntryFromCard(card);
       var twin = localHistoryFindCanonicalTwin(entry, canonical);
       if (twin) {
-        localHistoryMergeCard(card, twin, entry);
+        localHistoryMergeCard(card, twin, entry, 'history');
         return;
       }
       pending.push({ card: card, entry: entry });
     });
+    localFavoritesDedupe(canonical);
 
-    // Resolve the rest by title in the background.  Only a few requests are
-    // made, and each answer is cached by the poster resolver.
-    pending = pending.slice(0, 8);
+    var batch = pending.slice(0, 40);
     var index = 0;
-    function next() {
-      if (index >= pending.length) return;
-      var item = pending[index++];
+    function finish() {
+      localHistoryCleanupRunning = false;
+      if (localHistoryCleanupAgain) {
+        localHistoryCleanupAgain = false;
+        scheduleLocalHistoryCleanup(1500);
+      }
+    }
+    function resolveItem(item) {
+      var key = localHistoryTitleKey(
+        item.entry.kind, item.entry.title, item.entry.year
+      ) + '|' + String(item.entry.tmdbid || '');
+      if (Object.prototype.hasOwnProperty.call(localHistoryResolveCache, key)) {
+        var cachedId = localHistoryResolveCache[key];
+        if (cachedId) {
+          var cachedCard = libraryCanonicalCard(item.entry.kind, {
+            tmdbid: cachedId,
+            title: item.entry.title,
+            original_title: item.entry.original_title,
+            year: item.entry.year,
+            overview: item.entry.overview
+          }, item.entry);
+          if (cachedCard) {
+            localHistoryMergeCard(item.card, cachedCard, item.entry, 'history');
+            return true;
+          }
+        }
+        return false;
+      }
       libraryTmdbResolve(item.entry, function (method, id) {
+        localHistoryResolveCache[key] = id || '';
         if (id) {
           var canonicalCard = libraryCanonicalCard(item.entry.kind, {
             tmdbid: id,
@@ -7172,11 +7980,25 @@
             overview: item.entry.overview
           }, item.entry);
           if (canonicalCard) {
-            localHistoryMergeCard(item.card, canonicalCard, item.entry);
+            localHistoryMergeCard(item.card, canonicalCard, item.entry, 'history');
           }
         }
-        setTimeout(next, 150);
+        next();
       });
+      return null;
+    }
+    function next() {
+      if (index >= batch.length) {
+        // More local cards than one batch: let the next pass handle the
+        // tail instead of leaving duplicates until a full reload.
+        if (pending.length > batch.length) localHistoryCleanupAgain = true;
+        finish();
+        return;
+      }
+      var item = batch[index++];
+      var result = resolveItem(item);
+      if (result === null) return; // async callback calls next()
+      setTimeout(next, 50);
     }
     next();
   }
@@ -7340,6 +8162,21 @@
     var card = localHistoryCard(entry);
     var canonical = String(card.source || '') === 'tmdb' &&
       /^\d+$/.test(String(card.id || ''));
+    if (!canonical && window.Lampa && Lampa.Favorite && Lampa.Favorite.get) {
+      // Lampa's torrent/online flow may already have written the canonical
+      // card before our Player start hook runs.  Adopt it instead of adding
+      // a second, "local-" history card for the same title.
+      var existing = [];
+      try { existing = Lampa.Favorite.get({ type: 'history' }) || []; } catch (e) {}
+      var twin = localHistoryFindCanonicalTwin(entry, existing);
+      if (twin) {
+        card = twin;
+        canonical = true;
+        entry.tmdbid = String(twin.id);
+        if (!entry.title) entry.title = twin.title || twin.name || '';
+        if (!entry.year) entry.year = libraryTmdbItemYear(twin);
+      }
+    }
     if (canonical) {
       // A previous build may have stored the same file under a "local-" id.
       // Drop that stale duplicate now that we know the canonical card.
@@ -7367,6 +8204,10 @@
     if (window.Lampa && Lampa.Favorite && Lampa.Favorite.add) {
       try { Lampa.Favorite.add('history', card, 100); } catch (e) {}
     }
+    // Lampa writes its own history around the same 'start' event.  Dedupe
+    // again after both writes so a local card cannot survive as a twin until
+    // the next full reload.
+    scheduleLocalHistoryCleanup(2500);
   }
 
   function localPathUnder(value, root) {
@@ -7448,6 +8289,17 @@
     Lampa.Player.listener.__mediaLocalHistory = true;
     Lampa.Player.listener.follow('start', rememberLocalHistoryFromPlay);
     localHistoryStoreLoad();
+    // A local card can be bookmarked or liked after playback starts.  Those
+    // actions create another local copy in a different list, so react to
+    // Lampa's own favorite events instead of waiting for the next reload.
+    if (Lampa.Listener && Lampa.Listener.follow && !Lampa.Listener.__mediaLocalHistoryEvents) {
+      Lampa.Listener.__mediaLocalHistoryEvents = true;
+      Lampa.Listener.follow('state:changed', function (event) {
+        if (localHistoryMutating > 0) return;
+        if (!event || event.target !== 'favorite') return;
+        scheduleLocalHistoryCleanup(2500);
+      });
+    }
     // Lampa loads account bookmarks asynchronously.  Run the cleanup after
     // the first paint and again later, when a slow sync has filled history.
     setTimeout(localHistoryCleanup, 4000);
@@ -8257,6 +9109,31 @@
     );
   }
 
+  // A visible, per-series entry on the full card.  It sits next to Play and
+  // Options, so it is reachable with a remote, a phone tap and a desktop
+  // click, instead of hiding behind a long press in the library grid.
+  function addFullAutoplayButton(card, body) {
+    if (!body) return;
+    body.find('.button--autoplay-settings').remove();
+    if (autoplayKindOf(card) !== 'series') return;
+    var button = $(
+      '<div class="full-start__button selector button--autoplay-settings">' +
+        '<svg viewBox="0 0 24 24" fill="none">' +
+          '<use xlink:href="#sprite-edit"></use>' +
+        '</svg>' +
+        '<span>Автозапуск</span>' +
+      '</div>'
+    );
+    button.on('hover:enter', function (event) {
+      if (event && event.stopPropagation) event.stopPropagation();
+      if (event && event.preventDefault) event.preventDefault();
+      openTitleAutoplaySettings('series', card);
+    });
+    var options = body.find('.full-start-new__buttons .button--options');
+    if (options.length) options.before(button);
+    else body.find('.full-start-new__buttons').append(button);
+  }
+
   function bindLocalFullCard() {
     if (localFullBound || !window.Lampa || !Lampa.Listener) return;
     localFullBound = true;
@@ -8269,6 +9146,7 @@
       state.localEpisode = null;
       state.localEpisodeCard = null;
       var body = event.body || $(document);
+      addFullAutoplayButton(card, body);
       if (!card._local) {
         maybeAddLocalMatch(card, body);
         return;
@@ -9150,7 +10028,7 @@
     if (!results || !results.length) return false;
     var card = params.movie || {};
     var context = state.episodeContext;
-    var prefs = autoplayPrefs();
+    var prefs = autoplayPrefsFor(card);
     var strong = 0;
     var russianStrong = 0;
     var foreignStrong = 0;
@@ -9567,7 +10445,7 @@
     // important signal: without it a popular but unrelated rip can win.
     score += relevanceScore(element, card) * 140;
 
-    var prefs = autoplayPrefs();
+    var prefs = autoplayPrefsFor(card);
     score += qualityPreferenceScore(title, prefs.quality);
     if (/bdremux|bluray|webdl|webrip|bdrip|hdtv|dvdrip/.test(title)) score += 8;
 
@@ -9713,7 +10591,7 @@
     // because of its language tag.  For a Russian-made show the original
     // audio is already Russian, so requiring a "RUS"/"MVO" tag would throw
     // away the correct release.
-    var prefs = autoplayPrefs();
+    var prefs = autoplayPrefsFor(state.card);
     function usableAudio(item) {
       var text = normalizeText(item.element && item.element.Title);
       if (/\b(cam|hdcam|camrip|hdts|telesync|telecine|scr|screener)\b/.test(text)) return false;
@@ -10100,6 +10978,9 @@
         // binds its hover:enter handler.  Give it time, then click once.
         setTimeout(function () {
           if (activeComponent() !== 'full') return;
+          // The user opened the per-series autoplay dialog on the card; do
+          // not hijack the screen by starting playback underneath it.
+          if (state.titleAutoplayOpen) return;
           setStage('menu', 15000);
           state.autoMenuAt = Date.now();
           button.trigger('hover:enter');
@@ -10113,6 +10994,7 @@
   function startMovie(root) {
     setTimeout(function () {
       if (activeComponent() !== 'full') return;
+      if (state.titleAutoplayOpen) return;
       var button = root.find('.full-start-new__buttons .button--play');
       if (!button.length) button = $('.full-start-new__buttons .button--play');
       if (!button.length) return;
@@ -10180,9 +11062,7 @@
         if (found) return;
         ensureAutoplayPrefs(function () {
           if (isSeries(card)) {
-            var seriesAuto = true;
-            try { seriesAuto = localStorage.getItem('media_autoseries') !== 'false'; } catch (e) {}
-            if (seriesAuto) startSeries(body, card);
+            if (seriesAutoplayEnabled(card)) startSeries(body, card);
           } else {
             startMovie(body);
           }
@@ -10241,7 +11121,7 @@
       }
     });
 
-    Lampa.Player.listener.follow('start', function () {
+    Lampa.Player.listener.follow('start', function (data) {
       state.uiRetries = 0;
       bindSoundUnlock();
       setTimeout(function () {
@@ -10249,8 +11129,35 @@
         ensureSound();
       }, 500);
       setTimeout(ensureSound, 2000);
+      // A playlist row keeps its resolved URL, so Lampa can start it again
+      // without calling prepareLocalPlaylistItem.  Sync the audio/subtitle
+      // context when the user navigates back to such an episode.
+      if (data && data._localSource) {
+        var source = data._localSource;
+        if (localPlayback.kind !== source.kind || localPlayback.rel !== source.rel) {
+          applyLocalPlaybackSource(source);
+          var media = {
+            card: data.card,
+            title: data.title || data.fname || '',
+            fname: data.fname || data.title || ''
+          };
+          localPlayback.subtitleKey = localSubtitleMemoryKey(source.kind, media, source);
+          localPlayback.subtitleSession++;
+          var session = localPlayback.subtitleSession;
+          localStartSubtitleMonitor(session);
+          localAutoSelectSubtitle(localPlayback.subtitles);
+          warmLocalSubtitles(source.kind, source.rel, source.token, source.embedded || []);
+        }
+      }
     });
+    try { Lampa.PlayerVideo.listener.follow('pause', localRememberSubtitleChoice); } catch (e) {}
     Lampa.Player.listener.follow('destroy', removePlayerUi);
+    Lampa.Player.listener.follow('destroy', function () {
+      localRememberSubtitleChoice();
+      // A torrent or another player can be opened later; do not let its
+      // subtitle choice be written under the last local title.
+      localPlayback.localActive = false;
+    });
   }
 
   // ------------------------------------------------------------------

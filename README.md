@@ -88,6 +88,12 @@ to their respective rights holders and are shown for illustration only.*
   available and **any** (do not narrow the choice by resolution). Both can be
   changed later in **Автозапуск / Autoplay** in the main menu or from a
   library item’s action menu.
+* A series card has a visible **Автозапуск / Autoplay** button next to Play
+  and Options, so the setting is reachable with a remote, a phone tap or a
+  desktop click. It opens per-title voice-over, quality and a series
+  auto-start on/off switch. The override is keyed by TMDB id and by a
+  normalized title/year alias, so the library tile and the online card edit
+  the same series; the global choice stays the fallback for every title.
 * A configurable priority list controls the search variants: exact query,
   original title, localized title, synonyms, transliteration, Arabic/Roman
   numerals, articles, season and year. Variants can be disabled or reordered.
@@ -136,9 +142,11 @@ to their respective rights holders and are shown for illustration only.*
   button; on a local-only card Watch starts the single local source.
 * One title is one card everywhere. When a local file has a TMDB identity,
   the library, search, history and “Continue watching” all use that same TMDB
-  card, and the file is only a **Local** source. Older local-only history
-  entries are folded into the canonical card on startup, so the same film or
-  series never appears twice.
+  card, and the file is only a **Local** source. Local-only cards are folded
+  into the canonical card on startup, again after playback, and whenever
+  Lampa reloads bookmarks; the same cleanup runs over history, bookmarks,
+  likes and watched, so the same film or series stops appearing twice even
+  when a local card is created minutes after launch.
 * Browse folders recursively, play a video directly, or run actions on a
   folder/file with a long press (or right click).
 * Create, rename, move and delete folders and files, including cross-type
@@ -230,8 +238,15 @@ to their respective rights holders and are shown for illustration only.*
   at the same position instead of restarting from zero.
 * Sidecar subtitles (SRT/VTT/ASS/SSA) and embedded text tracks (SRT/ASS/
   WebVTT) appear in Lampa's subtitle menu. Embedded tracks are extracted on
-  the server in the background and cached per source file; image subtitles
-  (PGS/DVD) are skipped.
+  the server in the background and cached per source file. The player selects
+  the track immediately and enables it when extraction finishes, showing
+  “Субтитры готовятся…” meanwhile; a full 4K remux scan can take minutes on
+  first use, later openings are instant. A track that cannot be extracted is
+  not retried on every poll.
+* Russian is preferred for automatic subtitle selection, then Ukrainian, then
+  the track remembered for this title, then Lampa's configured language.
+  Forced/signs tracks stay in the menu but are not auto-selected while a full
+  track exists; image subtitles (PGS/DVD) are skipped.
 * `/player` and `player.html` remain available as a standalone fallback, but
   the plugin no longer uses them for local playback.
 
@@ -292,6 +307,9 @@ to their respective rights holders and are shown for illustration only.*
   official Compose plugin binary automatically.
 * Python **3.8+** for media-api and the helper scripts. No third-party Python
   packages are required.
+* `ffmpeg`/`ffprobe` for local playback and subtitle extraction. `mkvtoolnix`
+  (`mkvextract`, `mkvmerge`) is optional: when present, embedded MKV subtitle
+  extraction is roughly twice as fast and ffmpeg is used as the fallback.
 * A stable IP address or DNS name for the host. It can be a LAN address
   (192.168.x.x), a VPN address (10.x.x.x, 100.64.x.x) or a public
   address/DNS name. Lampa, TorrServer and Jellyfin must be reachable from
@@ -698,6 +716,7 @@ Optional local-playback settings (defaults shown):
 
 ```bash
 MEDIA_TRANSCODE_DIR=/opt/media/cache/transcode
+MEDIA_SUBTITLE_DIR=/opt/media/cache/subtitles
 MEDIA_TRANSCODE_WIDTH=1920
 MEDIA_TRANSCODE_CRF=24
 MEDIA_TRANSCODE_SEGMENT=4
@@ -1051,7 +1070,11 @@ Subtitles:
 * sidecar files are served by `/stream` and offered as `RU · name.srt`;
 * embedded text tracks are extracted by `/subtitle` (SRT/ASS/WebVTT) and
   cached by source file, so switching audio or reopening does not scan the
-  MKV again;
+  MKV again; `?warm=1` starts or checks extraction without holding a long
+  request open. `mkvextract` is used for MKV when installed, with ffmpeg as
+  the fallback;
+* forced/signs tracks are returned with `forced: true`; the client keeps them
+  in the subtitle menu but does not auto-select them while a full track exists;
 * PGS/DVD image subtitles are skipped because browsers cannot render them.
 
 The old standalone `/player` page still exists for diagnostics and uses the
@@ -1106,7 +1129,10 @@ cache clear or on another device.
   percent.
 * `GET /hls/subtitle?key=&index=&token=` extracts an embedded track from the
   session's source file; `/subtitle?type=&name=&index=&token=` does the same
-  for a file path. Both accept the token in the query string.
+  for a file path. Both accept the token in the query string. Add `warm=1`
+  to start or check extraction without waiting and receive
+  `{"ready": bool, "failed": bool}`. Extracted tracks are cached under
+  `MEDIA_SUBTITLE_DIR`, separately from the HLS session cache.
 * Output is fMP4 HLS (`init.mp4` + `seg_*.m4s`): H.264 1920-wide (or the
   source width, or an explicit full-resolution 4K entry), `ultrafast` CRF 24,
   AAC 160k, 4-second segments. The Russian audio track is preferred, then an
@@ -1296,8 +1322,9 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 * One audio track per HLS session. Switching audio starts a new session and
   keeps the current position; it cannot switch without a short re-buffer.
 * Embedded PGS/DVD image subtitles are skipped. Embedded SRT/ASS/WebVTT and
-  sidecar SRT/VTT/ASS/SSA are supported; extraction of a large MKV can take
-  up to ~20 seconds on first use and is cached afterwards.
+  sidecar SRT/VTT/ASS/SSA are supported. The first extraction from a large 4K
+  remux can take a few minutes because the server reads the whole file; a
+  toast shows the wait and the result is cached for later playback.
 * `/stream` is a plain HTTP file server; it does not remux or transcode.
 * Range requests are supported, so direct seeking is instant.
 
