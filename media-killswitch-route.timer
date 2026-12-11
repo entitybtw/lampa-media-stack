@@ -1,0 +1,13 @@
+[Unit]
+Description=Re-apply the torrent kill switch routes
+After=network-online.target
+
+[Timer]
+OnBootSec=30s
+OnActiveSec=10s
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=media-killswitch-route.service
+
+[Install]
+WantedBy=timers.target

@@ -57,7 +57,10 @@ services:
     ports:
       - "${TORRSERVER_PORT:-8090}:8090"
     networks:
-      - media-network
+      # Dedicated network so the optional L3 kill switch can policy-route
+      # every packet from this container through the gateway.  It has no
+      # media-network attachment: the default route must stay on this subnet.
+      - torrent-network
     logging:
       driver: json-file
       options:
@@ -164,7 +167,9 @@ services:
       - "6881:6881"
       - "6881:6881/udp"
     networks:
-      - media-network
+      # Dedicated network so the optional L3 kill switch can policy-route
+      # every packet from this container through the gateway.
+      - torrent-network
     logging:
       driver: json-file
       options:
@@ -174,3 +179,8 @@ services:
 networks:
   media-network:
     driver: bridge
+  torrent-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${TORRENT_SUBNET:-172.31.0.0/24}

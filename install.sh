@@ -80,6 +80,13 @@ GATEWAY_TORRSERVER="0"
 GATEWAY_MEDIA_API="0"
 GATEWAY_TIMEOUT="${GATEWAY_TIMEOUT:-20}"
 GATEWAY_BYPASS="${GATEWAY_BYPASS:-}"
+# L3 kill switch: only the torrent containers are policy-routed through a
+# gateway.  It does not need a proxy and works with a VPN router.
+KILLSWITCH_ROUTE="${KILLSWITCH_ROUTE:-0}"
+KILLSWITCH_GATEWAY="${KILLSWITCH_GATEWAY:-192.168.2.53}"
+TORRENT_SUBNET="${TORRENT_SUBNET:-172.31.0.0/24}"
+KILLSWITCH_LAN_SUBNET="${KILLSWITCH_LAN_SUBNET:-}"
+KILLSWITCH_PEER_PORT="${KILLSWITCH_PEER_PORT:-6881}"
 META_SEARCH_BASE=""
 META_SEARCH_NAME="Meta"
 INDEXER_ALLOWLIST=""
@@ -1977,6 +1984,12 @@ install_torrserver_binary() {
 # --------------------------------------------------------------------------
 
 write_compose_env() {
+  if [ "${KILLSWITCH_ROUTE:-0}" = "1" ]; then
+    # The L3 route already covers tracker, peer and DHT traffic; a proxy on
+    # top of it would only add another failure point.
+    TS_PROXYURL=""
+    TS_PROXYMODE="tracker"
+  fi
   cat >"$ROOT/.env" <<EOF
 MOVIES_PATH="$MOVIES_DIR"
 SERIES_PATH="$SERIES_DIR"
@@ -1995,6 +2008,12 @@ TORRSERVER_BINARY="$TORRSERVER_BINARY"
 TS_PROXYURL="${TS_PROXYURL:-}"
 TS_PROXYMODE="${TS_PROXYMODE:-tracker}"
 GATEWAY_KILL_SWITCH="${GATEWAY_KILL_SWITCH:-0}"
+
+TORRENT_SUBNET="${TORRENT_SUBNET:-172.31.0.0/24}"
+KILLSWITCH_ROUTE="${KILLSWITCH_ROUTE:-0}"
+KILLSWITCH_GATEWAY="${KILLSWITCH_GATEWAY:-}"
+KILLSWITCH_LAN_SUBNET="${KILLSWITCH_LAN_SUBNET:-}"
+KILLSWITCH_PEER_PORT="${KILLSWITCH_PEER_PORT:-6881}"
 EOF
   chmod 600 "$ROOT/.env"
 }
@@ -2527,6 +2546,7 @@ PY
 # be proxied; if the gateway is down, the connection fails closed instead of
 # leaking the real address.  Turning the switch off removes our proxy again.
 configure_qbt_proxy() {
+  _qbt_kill="${1:-$GATEWAY_KILL_SWITCH}"
   _qbt_base="http://127.0.0.1:${QBITTORRENT_PORT:-8080}"
   _qbt_tries=0
   while [ "$_qbt_tries" -lt 20 ]; do
@@ -2534,7 +2554,7 @@ configure_qbt_proxy() {
     _qbt_tries=$((_qbt_tries + 1))
     sleep 1
   done
-  python3 - "$_qbt_base" "$QBT_USER" "$QBT_PASS" "$GATEWAY_KILL_SWITCH" "$ROOT" <<'PY'
+  python3 - "$_qbt_base" "$QBT_USER" "$QBT_PASS" "$_qbt_kill" "$ROOT" <<'PY'
 import http.cookiejar
 import json
 import os
@@ -2642,6 +2662,15 @@ PY
   return 0
 }
 
+# In L3 mode the route already covers qBittorrent; only remove a leftover
+# dispatcher proxy.  Otherwise keep the proxy kill switch behaviour.
+apply_qbt_proxy() {
+  if [ "${KILLSWITCH_ROUTE:-0}" = "1" ]; then
+    configure_qbt_proxy 0
+  else
+    configure_qbt_proxy
+  fi
+}
 # Recreate the dispatcher so it picks up a rewritten gateway.env.
 compose_reload_gateway() {
   [ "$GATEWAY_ENABLED" = "1" ] || return 0
@@ -4114,6 +4143,138 @@ EOF
   chmod 600 "$_gfile"
 }
 
+valid_ipv4_addr() {
+  case "${1:-}" in
+    ''|.*|*.|*..*|*[!0-9.]*) return 1 ;;
+  esac
+  _via_old=$IFS
+  IFS=.
+  # shellcheck disable=SC2086
+  set -- $1
+  IFS=$_via_old
+  [ "$#" -eq 4 ] || return 1
+  for _via_octet in "$@"; do
+    case "$_via_octet" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_via_octet" -le 255 ] || return 1
+  done
+  return 0
+}
+
+valid_cidr_addr() {
+  case "${1:-}" in
+    */*) ;;
+    *) return 1 ;;
+  esac
+  _vca_addr=${1%/*}
+  _vca_bits=${1#*/}
+  valid_ipv4_addr "$_vca_addr" || return 1
+  case "$_vca_bits" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$_vca_bits" -ge 0 ] && [ "$_vca_bits" -le 32 ]
+}
+
+killswitch_lan_subnet() {
+  if [ -n "${KILLSWITCH_LAN_SUBNET:-}" ]; then
+    printf '%s\n' "$KILLSWITCH_LAN_SUBNET"
+    return 0
+  fi
+  printf '%s\n' "${LAN_IP:-}" | awk -F. 'NF == 4 {printf "%s.%s.%s.0/24\n", $1, $2, $3}'
+}
+
+write_killswitch_route_config() {
+  _ks_dir="$ROOT/secrets"
+  _ks_env="$_ks_dir/killswitch-route.env"
+  _ks_script="$ROOT/scripts/killswitch_route.sh"
+
+  if [ "${KILLSWITCH_ROUTE:-0}" != "1" ]; then
+    disable_killswitch_route
+    return 0
+  fi
+
+  # Enabling L3 needs the dedicated network in the compose file.  Settings
+  # reconfiguration keeps an existing compose file, so refresh it here when
+  # the network is missing; the backup is kept next to it.
+  _ks_compose="$ROOT/docker-compose.yml"
+  if [ -f "$_ks_compose" ] && ! grep -q 'torrent-network' "$_ks_compose"; then
+    if [ -f "$SRC/docker-compose.example.yml" ]; then
+      backup_file "$_ks_compose" || true
+      cp "$SRC/docker-compose.example.yml" "$_ks_compose"
+      log2 "docker-compose.yml обновлён для сети torrent-network" \
+        "docker-compose.yml updated for the torrent-network"
+    else
+      warn2 "В docker-compose.yml нет torrent-network, а шаблон не найден; контейнеры не попадут в L3-маршрут." \
+        "docker-compose.yml has no torrent-network and the template is missing; the containers will not use the L3 route."
+    fi
+  fi
+
+  if [ -f "$SRC/killswitch_route.sh" ]; then
+    mkdir -p "$ROOT/scripts"
+    cp "$SRC/killswitch_route.sh" "$_ks_script"
+    chmod 755 "$_ks_script"
+  elif [ ! -x "$_ks_script" ]; then
+    warn2 "Не найден killswitch_route.sh; L3 kill switch не установлен" \
+      "killswitch_route.sh not found; the L3 kill switch was not installed"
+    return 0
+  fi
+
+  _ks_lan=$(killswitch_lan_subnet)
+  [ -n "$_ks_lan" ] || _ks_lan="192.168.2.0/24"
+  _ks_old=""
+  [ -f "$_ks_env" ] && _ks_old=$(cat "$_ks_env" 2>/dev/null || true)
+  mkdir -p "$_ks_dir"
+  cat >"$_ks_env" <<EOF
+KILLSWITCH_GATEWAY=$KILLSWITCH_GATEWAY
+KILLSWITCH_SUBNET=$TORRENT_SUBNET
+KILLSWITCH_LAN_SUBNET=$_ks_lan
+KILLSWITCH_PEER_PORT=$KILLSWITCH_PEER_PORT
+EOF
+  chmod 600 "$_ks_env"
+
+  _ks_mode=apply
+  if [ -n "$_ks_old" ] && [ "$_ks_old" != "$(cat "$_ks_env")" ]; then
+    _ks_mode=reset
+  fi
+
+  if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
+    if [ -f "$SRC/media-killswitch-route.service" ]; then
+      sed "s|/opt/media|$ROOT|g" "$SRC/media-killswitch-route.service" \
+        >/etc/systemd/system/media-killswitch-route.service
+    fi
+    if [ -f "$SRC/media-killswitch-route.timer" ]; then
+      sed "s|/opt/media|$ROOT|g" "$SRC/media-killswitch-route.timer" \
+        >/etc/systemd/system/media-killswitch-route.timer
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now media-killswitch-route.timer >/dev/null 2>&1 || true
+  fi
+
+  KILLSWITCH_CONF="$_ks_env" "$_ks_script" "$_ks_mode" || \
+    warn2 "Не удалось применить L3 kill switch; проверьте права и шлюз $KILLSWITCH_GATEWAY" \
+      "Could not apply the L3 kill switch; check permissions and gateway $KILLSWITCH_GATEWAY"
+}
+
+disable_killswitch_route() {
+  if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
+    systemctl disable --now media-killswitch-route.timer >/dev/null 2>&1 || true
+    systemctl stop media-killswitch-route.service >/dev/null 2>&1 || true
+  fi
+  if [ -x "$ROOT/scripts/killswitch_route.sh" ]; then
+    if [ -f "$ROOT/secrets/killswitch-route.env" ]; then
+      KILLSWITCH_CONF="$ROOT/secrets/killswitch-route.env" \
+        "$ROOT/scripts/killswitch_route.sh" off >/dev/null 2>&1 || true
+    else
+      "$ROOT/scripts/killswitch_route.sh" off >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -f /etc/systemd/system/media-killswitch-route.service \
+        /etc/systemd/system/media-killswitch-route.timer \
+        "$ROOT/secrets/killswitch-route.env"
+  command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
 select_gateway_indexers() {
   _list=$(list_indexers)
   if [ -z "$_list" ]; then
@@ -4636,6 +4797,7 @@ fresh_questionnaire() {
   ask_pin_session
 
   step_gateway
+  step_killswitch
 
   # Indexers are chosen after Jackett starts, from its live catalogue: the
   # installer prints the list and asks for numbers.  Meta-search stays in
@@ -4680,6 +4842,17 @@ load_existing_settings() {
   [ -n "$_meta" ] && META_SEARCH_BASE="$_meta"
   _meta_name=$(env_get "$_envfile" META_SEARCH_NAME)
   [ -n "$_meta_name" ] && META_SEARCH_NAME="$_meta_name"
+
+  _ks_route=$(env_get "$_compose_env" KILLSWITCH_ROUTE)
+  [ -n "$_ks_route" ] && KILLSWITCH_ROUTE="$_ks_route"
+  _ks_gateway=$(env_get "$_compose_env" KILLSWITCH_GATEWAY)
+  [ -n "$_ks_gateway" ] && KILLSWITCH_GATEWAY="$_ks_gateway"
+  _ks_subnet=$(env_get "$_compose_env" TORRENT_SUBNET)
+  [ -n "$_ks_subnet" ] && TORRENT_SUBNET="$_ks_subnet"
+  _ks_lan=$(env_get "$_compose_env" KILLSWITCH_LAN_SUBNET)
+  [ -n "$_ks_lan" ] && KILLSWITCH_LAN_SUBNET="$_ks_lan"
+  _ks_peer=$(env_get "$_compose_env" KILLSWITCH_PEER_PORT)
+  [ -n "$_ks_peer" ] && KILLSWITCH_PEER_PORT="$_ks_peer"
 
   INDEXER_ALLOWLIST=$(env_get "$_envfile" INDEXER_ALLOWLIST)
   INDEXER_PRIORITY=$(env_get "$_envfile" INDEXER_PRIORITY)
@@ -4786,6 +4959,12 @@ load_existing_settings() {
         log2 "Найден старый глобальный прокси Jackett: $GATEWAY_UPSTREAM" "Found the old global Jackett proxy: $GATEWAY_UPSTREAM"
       fi
     fi
+  fi
+
+  # The L3 route and the proxy kill switch are alternatives.  Keep the
+  # indexer proxy, but do not make it fail closed when L3 routing is active.
+  if [ "${KILLSWITCH_ROUTE:-0}" = "1" ]; then
+    GATEWAY_KILL_SWITCH="0"
   fi
 
   TS_PROXYMODE=$(env_get "$ROOT/.env" TS_PROXYMODE)
@@ -5001,6 +5180,63 @@ step_gateway() {
   ask_gateway
 }
 
+step_killswitch() {
+  section "Kill switch: торрент-трафик через шлюз" "Kill switch: torrent traffic through a gateway"
+  lprintf '  qBittorrent и TorrServer получают отдельную Docker-сеть, которая\n' \
+    '  qBittorrent and TorrServer get a dedicated Docker network that is\n'
+  lprintf '  маршрутизируется через VPN-роутер. Если роутер недоступен, торренты\n' \
+    '  routed through the VPN router. If the router is down, torrents\n'
+  lprintf '  блокируются и не выходят напрямую. Остальные сервисы не затрагиваются.\n\n' \
+    '  are blocked instead of leaking. Other services are not affected.\n\n'
+
+  _ks_default="n"
+  [ "${KILLSWITCH_ROUTE:-0}" = "1" ] && _ks_default="y"
+  if ! confirm2 \
+    "  Включить L3 kill switch для торрентов?" \
+    "  Enable the L3 kill switch for torrents?" \
+    "$_ks_default"; then
+    KILLSWITCH_ROUTE="0"
+    log2 "L3 kill switch выключен" "The L3 kill switch is disabled"
+    return 0
+  fi
+
+  KILLSWITCH_ROUTE="1"
+  KILLSWITCH_GATEWAY="${KILLSWITCH_GATEWAY:-192.168.2.53}"
+  while :; do
+    ask2 "  IP шлюза/VPN-роутера [$KILLSWITCH_GATEWAY]: " \
+      "  Gateway/VPN router IP [$KILLSWITCH_GATEWAY]: " "$KILLSWITCH_GATEWAY"
+    _ks_gw=${ANSWER:-$KILLSWITCH_GATEWAY}
+    if valid_ipv4_addr "$_ks_gw"; then
+      KILLSWITCH_GATEWAY="$_ks_gw"
+      break
+    fi
+    warn2 "Нужен IPv4-адрес шлюза" "Enter the gateway IPv4 address"
+  done
+
+  TORRENT_SUBNET="${TORRENT_SUBNET:-172.31.0.0/24}"
+  while :; do
+    ask2 "  Подсеть торрент-контейнеров [$TORRENT_SUBNET]: " \
+      "  Torrent container subnet [$TORRENT_SUBNET]: " "$TORRENT_SUBNET"
+    _ks_subnet=${ANSWER:-$TORRENT_SUBNET}
+    if valid_cidr_addr "$_ks_subnet"; then
+      TORRENT_SUBNET="$_ks_subnet"
+      break
+    fi
+    warn2 "Нужна подсеть в формате 172.31.0.0/24" "Enter a subnet like 172.31.0.0/24"
+  done
+
+  if command -v ping >/dev/null 2>&1 && \
+     ! ping -c 1 -W 2 "$KILLSWITCH_GATEWAY" >/dev/null 2>&1; then
+    warn2 "Шлюз $KILLSWITCH_GATEWAY не ответил на ping. Торренты будут заблокированы, пока он недоступен." \
+      "Gateway $KILLSWITCH_GATEWAY did not answer ping. Torrents stay blocked while it is unreachable."
+  fi
+
+  # The proxy kill switch and the L3 kill switch are alternatives.
+  GATEWAY_KILL_SWITCH="0"
+  log2 "L3 kill switch: $TORRENT_SUBNET -> $KILLSWITCH_GATEWAY" \
+    "L3 kill switch: $TORRENT_SUBNET -> $KILLSWITCH_GATEWAY"
+}
+
 step_indexers() {
   select_indexers "$INDEXER_ALLOWLIST"
   if [ "$GATEWAY_ENABLED" = "1" ] && [ "$GATEWAY_MODE" = "selected" ]; then
@@ -5025,9 +5261,10 @@ existing_advanced_menu() {
 8|$(pick 'Срок сессии PIN' 'PIN session lifetime')|$(pick 'Сколько действует вход по PIN' 'How long a PIN login lasts')|0
 9|$(pick 'Мета-поиск' 'Meta-search')|$(pick 'Дополнительный источник результатов' 'An extra results source')|0
 10|$(pick 'Gateway/прокси' 'Gateway/proxy')|$(pick 'Маршрутизация индексов и TorrServer; можно отключить' 'Routing for indexers and TorrServer; can be disabled')|0
-11|$(pick 'Индексы Jackett' 'Jackett indexers')|$(pick 'Выбрать активные индексы галочками' 'Tick the active indexers')|0
-12|$(pick 'Добавить индекс из каталога Jackett' 'Add an indexer from the Jackett catalogue')|$(pick 'Каталог с поиском' 'Searchable catalogue')|0
-13|$(pick 'Внешние адреса (DDNS/домен)' 'External addresses (DDNS/domain)')|$(pick 'Несколько имён для доступа из интернета и проброс портов' 'Several internet names and port forwarding')|0
+11|$(pick 'Kill switch (L3)' 'Kill switch (L3)')|$(pick 'Весь торрент-трафик через VPN-роутер, без утечек' 'All torrent traffic through a VPN router, fail closed')|0
+12|$(pick 'Индексы Jackett' 'Jackett indexers')|$(pick 'Выбрать активные индексы галочками' 'Tick the active indexers')|0
+13|$(pick 'Добавить индекс из каталога Jackett' 'Add an indexer from the Jackett catalogue')|$(pick 'Каталог с поиском' 'Searchable catalogue')|0
+14|$(pick 'Внешние адреса (DDNS/домен)' 'External addresses (DDNS/domain)')|$(pick 'Несколько имён для доступа из интернета и проброс портов' 'Several internet names and port forwarding')|0
 0|$(pick 'Готово, применить' 'Done, apply')||0
 EOF
     case "${TUI_RESULT:-0}" in
@@ -5041,9 +5278,10 @@ EOF
       8) step_pin_session ;;
       9) step_meta ;;
       10) step_gateway ;;
-      11) step_indexers ;;
-      12) indexer_add_menu ;;
-      13) step_external ;;
+      11) step_killswitch ;;
+      12) step_indexers ;;
+      13) indexer_add_menu ;;
+      14) step_external ;;
       0|q|Q) break ;;
       *) warn2 "Неизвестный шаг: $TUI_RESULT" "Unknown step: $TUI_RESULT" ;;
     esac
@@ -5086,6 +5324,7 @@ EOF
       step_pin_session
       step_meta
       step_gateway
+      step_killswitch
       step_indexers
       ;;
   esac
@@ -5166,6 +5405,7 @@ fresh_install() {
   write_secrets
   write_qbt_config
   write_gateway_env
+  write_killswitch_route_config
 
   compose_up || die2 "docker compose завершился с ошибкой" "docker compose failed"
 
@@ -5207,7 +5447,7 @@ fresh_install() {
 
   start_media_api || true
   configure_torrserver_torznab
-  configure_qbt_proxy
+  apply_qbt_proxy
   configure_external_firewall
 
   ensure_jackett_ready
@@ -5269,6 +5509,7 @@ existing_install() {
   write_systemd_units
   write_jackett_config || warn2 "Не удалось записать конфигурацию Jackett" "Could not write the Jackett configuration"
   write_gateway_env
+  write_killswitch_route_config
 
   normalize_indexer_configs
 
@@ -5303,7 +5544,7 @@ existing_install() {
   fi
   start_media_api || true
   configure_torrserver_torznab
-  configure_qbt_proxy
+  apply_qbt_proxy
   configure_external_firewall
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
@@ -5364,6 +5605,7 @@ settings_install() {
   write_systemd_units
   write_jackett_config || warn2 "Не удалось записать конфигурацию Jackett" "Could not write the Jackett configuration"
   write_gateway_env
+  write_killswitch_route_config
 
   normalize_indexer_configs
 
@@ -5382,7 +5624,7 @@ settings_install() {
   fi
   start_media_api || true
   configure_torrserver_torznab
-  configure_qbt_proxy
+  apply_qbt_proxy
   configure_external_firewall
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
@@ -5465,6 +5707,7 @@ update_install() {
   install_torrserver_binary
 
   write_systemd_units
+  write_killswitch_route_config
   normalize_indexer_configs
 
   _update_rebuild="0"
@@ -5488,7 +5731,7 @@ update_install() {
   fi
   start_media_api || true
   configure_torrserver_torznab
-  configure_qbt_proxy
+  apply_qbt_proxy
   configure_external_firewall
 
   log2 "Генерирую setup.js..." "Generating setup.js..."
@@ -5642,6 +5885,10 @@ EOF
     if [ "$GATEWAY_MODE" = "selected" ]; then
       kv2 "Gateway hosts:" "Gateway hosts:" "${GATEWAY_HOSTS:-—}"
     fi
+  fi
+  if [ "${KILLSWITCH_ROUTE:-0}" = "1" ]; then
+    kv2 "Kill switch:" "Kill switch:" \
+      "$(pick "L3: $TORRENT_SUBNET -> $KILLSWITCH_GATEWAY" "L3: $TORRENT_SUBNET -> $KILLSWITCH_GATEWAY")"
   fi
   if [ -n "$INDEXER_ALLOWLIST" ]; then
     kv2 "Индексы:" "Indexers:" "$INDEXER_ALLOWLIST"

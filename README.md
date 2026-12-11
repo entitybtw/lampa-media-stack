@@ -721,6 +721,48 @@ GATEWAY_KILL_SWITCH=0
 * A loopback upstream address is rewritten to the configured server IP
   address, because a container cannot reach the host's `127.0.0.1`.
 
+### L3 kill switch (torrent traffic)
+
+When the gateway is a VPN **router** rather than an HTTP/SOCKS proxy, the
+installer can route torrent traffic at layer 3 instead.  qBittorrent and
+TorrServer join a dedicated `torrent-network` and every packet from that
+subnet is policy-routed through the gateway; the rest of the stack keeps the
+normal route.
+
+```bash
+TORRENT_SUBNET=172.31.0.0/24
+KILLSWITCH_ROUTE=1
+KILLSWITCH_GATEWAY=192.168.2.53
+KILLSWITCH_LAN_SUBNET=192.168.2.0/24
+KILLSWITCH_PEER_PORT=6881
+```
+
+The installed script reads `secrets/killswitch-route.env` (mode 600) and is
+re-applied by `media-killswitch-route.timer` every five minutes, so a reboot
+or a network change cannot silently drop the rules.
+
+* Traffic from `TORRENT_SUBNET` goes to table `100` (`default via
+  KILLSWITCH_GATEWAY`).  A blackhole in table `101` catches anything that
+  escapes, so a dead gateway **blocks** torrents instead of leaking through
+  the home connection.
+* LAN, Docker-internal and the gateway itself are reached directly.
+* Replies to connections that arrived through a published port (Lampa,
+  TorrServer, qBittorrent WebUI) are marked from conntrack and use the main
+  table, so streaming and the web UI keep working with asymmetric routing.
+* Incoming peer connections on `KILLSWITCH_PEER_PORT` are dropped: an
+  inbound connection would expose the real address even though outgoing
+  peers use the tunnel.  Outgoing peer traffic still works.
+* The containers are attached **only** to `torrent-network`; that keeps their
+  source address on the routed subnet and makes the default route
+  unambiguous.  They reach media-api and Jackett through the host ports.
+* `KILLSWITCH_ROUTE=1` turns off the proxy kill switch
+  (`GATEWAY_KILL_SWITCH=0`), because the L3 route already covers tracker,
+  peer and DHT traffic.  Indexer routing through `gateway-proxy` can stay
+  enabled.
+* Run `/opt/media/scripts/killswitch_route.sh apply|reset|off` to re-apply,
+  recreate the rules after a gateway/subnet change, or remove them.  The
+  installer does this automatically and installs the systemd units.
+
 ### 5. media-api environment
 
 ```bash
