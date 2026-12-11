@@ -3964,6 +3964,22 @@ update_lampa_nginx_slugs() {
         proxy_send_timeout 3600s;
         client_max_body_size 1024m;
     }
+    # TorrServer's HLS master playlist links to /gst/<hash>/video.m3u8
+    # absolutely.  Through the slug that URL would leave the /torr prefix and
+    # hit the Lampa site root, so keep it working there as well.  LAN players
+    # talk to TorrServer directly and do not need this route.
+    location ^~ /gst/ {
+        proxy_pass http://$LAN_IP:$TORRSERVER_PORT/gst/;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
     location = $EXTERNAL_SLUG_JACKETT { return 301 $EXTERNAL_SLUG_JACKETT/; }
     # Jackett's own UI calls /api/v2.0/ absolutely, while media-api lives
     # under the /api prefix.  The longer prefix wins, so the UI works too.
