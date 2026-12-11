@@ -62,6 +62,9 @@
     episodeContext: null,
     localEpisode: null,
     localEpisodeCard: null,
+    // The user reached another card button (Download/Autoplay) before the
+    // delayed one-click Play fired; do not hijack the screen afterwards.
+    autoStartCanceled: false,
     autoStage: null,
     autoMenuAt: 0,
     titleAutoplayOpen: false,
@@ -1850,7 +1853,7 @@
     });
   }
 
-  function startSeriesDownload(payload, card) {
+  function startSeriesDownload(payload, card, fromCard) {
     if (state.searchingPacks || state.downloading) return;
     state.searchingPacks = true;
     toast('Ищу полный сериал…', 4000);
@@ -1858,7 +1861,9 @@
       state.searchingPacks = false;
       var plan = buildSeriesPlan(candidates, total);
       if (!plan) {
-        toast('Полный сериал не найден. Можно скачать текущую серию.', 7000);
+        toast(fromCard
+          ? 'Полный сериал не найден. Выберите сезон в меню «Скачать».'
+          : 'Полный сериал не найден. Можно скачать текущую серию.', 7000);
         return;
       }
       showSeriesPlan(plan, function (chosen) {
@@ -1930,7 +1935,7 @@
     });
   }
 
-  function startSeasonDownload(payload, card, season) {
+  function startSeasonDownload(payload, card, season, fromCard) {
     var number = parseInt(season, 10) || 1;
     if (state.searchingPacks || state.downloading) return;
     state.searchingPacks = true;
@@ -1939,7 +1944,9 @@
       state.searchingPacks = false;
       var plan = buildSeasonPlan(candidates, number);
       if (!plan) {
-        toast('Пакет сезона ' + number + ' не найден. Можно скачать текущую серию.', 7000);
+        toast(fromCard
+          ? 'Пакет сезона ' + number + ' не найден. Попробуйте другой сезон.'
+          : 'Пакет сезона ' + number + ' не найден. Можно скачать текущую серию.', 7000);
         return;
       }
       showSeasonPlan(plan, function (chosen) {
@@ -2044,6 +2051,234 @@
       return;
     }
     showDownloadMenu(payload, card);
+  }
+
+  // ------------------------------------------------------------------
+  // download straight from a movie/series card
+  // ------------------------------------------------------------------
+
+  // A card opened from the catalogue has no selected release, so the player's
+  // buildPayload() cannot be used there.  This payload carries the identity
+  // and the search replaces magnet/title with the chosen release.
+  function cardDownloadPayload(card) {
+    card = card || {};
+    return {
+      magnet: '',
+      title: card.title || card.name || '',
+      file: '',
+      season: null,
+      episode: null,
+      card: {
+        id: card.id,
+        source: card.source,
+        imdb_id: card.imdb_id,
+        title: card.title,
+        name: card.name,
+        original_title: card.original_title,
+        original_name: card.original_name,
+        release_date: card.release_date,
+        first_air_date: card.first_air_date,
+        number_of_seasons: card.number_of_seasons,
+        original_language: card.original_language,
+        origin_country: card.origin_country,
+        media_type: card.media_type
+      }
+    };
+  }
+
+  function downloadSearchQueries(card) {
+    var queries = [];
+    function add(value) {
+      value = String(value || '').replace(/\s+/g, ' ').trim();
+      if (!value) return;
+      var key = value.toLowerCase();
+      for (var i = 0; i < queries.length; i++) {
+        if (queries[i].toLowerCase() === key) return;
+      }
+      queries.push(value);
+    }
+    var title = card.title || card.name || '';
+    var original = card.original_title || card.original_name || '';
+    var year = String(card.release_date || card.first_air_date || '').slice(0, 4);
+    add(title);
+    if (original && original.toLowerCase() !== String(title).toLowerCase()) add(original);
+    if (year) {
+      if (title) add(title + ' ' + year);
+      if (original) add(original + ' ' + year);
+    }
+    return queries.slice(0, 4);
+  }
+
+  // The same junk filter used for pack searches.  scoreTorrent() penalises
+  // these, but a well-seeded audiobook can still out-score a real release in
+  // a standalone search, so they are excluded outright here.
+  function downloadJunkRelease(element) {
+    var raw = String(element && element.Title || '');
+    var text = normalizeText(raw);
+    if (/\b(cam|hdcam|camrip|hdts|telesync|telecine|scr|screener)\b/.test(text)) return true;
+    if (/\b(mp3|flac|lossless|audiobook|fb2|pdf|epub|djvu|soundtrack|ost)\b/.test(text) ||
+        /(?:аудиокниг|дискографи|саундтрек)/i.test(raw)) return true;
+    if (/\b(sample|trailer|teaser|featurette|interview|bonus|extras?)\b/.test(text)) return true;
+    return false;
+  }
+
+  // Search the configured indexers for one movie and return the release the
+  // same scoring would pick for autoplay.  Whole-series/season downloads
+  // already have their own pack search; this is only for a single movie.
+  function findMovieDownloadRelease(card, done) {
+    var queries = downloadSearchQueries(card);
+    if (!queries.length) {
+      done(null);
+      return;
+    }
+    var groups = [];
+    var pending = queries.length;
+    var finished = false;
+    var timer = null;
+
+    function finish() {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      var merged = mergeTorrentResults(groups);
+      var best = null;
+      var bestScore = -Infinity;
+      for (var i = 0; i < merged.length; i++) {
+        var element = merged[i] || {};
+        if (!torrentSource(element)) continue;
+        if (downloadJunkRelease(element)) continue;
+        if (relevanceScore(element, card) < 0.55) continue;
+        // CAM/TS, samples, audiobooks and soundtracks score far below zero.
+        var score = scoreTorrent({ element: element }, card, null);
+        if (score <= -150) continue;
+        if (score > bestScore) {
+          bestScore = score;
+          best = element;
+        }
+      }
+      done(best);
+    }
+
+    function settle() {
+      pending--;
+      if (pending <= 0) finish();
+    }
+
+    for (var i = 0; i < queries.length; i++) {
+      (function (query) {
+        try {
+          Lampa.Parser.get(
+            { movie: parserCard(card), search: query, __mediaNoExpand: true },
+            function (data) {
+              groups.push((data && data.Results) || []);
+              settle();
+            },
+            settle
+          );
+        } catch (e) {
+          settle();
+        }
+      })(queries[i]);
+    }
+    // A slow indexer should not keep the card without any feedback.
+    timer = setTimeout(finish, 30000);
+  }
+
+  function showMovieDownloadPlan(card, element) {
+    var seeds = parseInt(element.Seeders, 10) || 0;
+    var subtitle = [
+      element.size || formatSize(element.Size),
+      seeds ? seeds + ' ' + plural(seeds, 'сид', 'сида', 'сидов') : '',
+      String(element.Tracker || '')
+    ].filter(Boolean).join(' · ');
+    Lampa.Select.show({
+      title: 'Скачать фильм',
+      items: [
+        {
+          title: String(element.Title || card.title || card.name || ''),
+          subtitle: subtitle,
+          action: 'download'
+        },
+        { title: 'Отмена', action: 'cancel' }
+      ],
+      onSelect: function (item) {
+        if (!item || item.action !== 'download') return;
+        var payload = cardDownloadPayload(card);
+        payload.magnet = torrentSource(element);
+        payload.title = element.Title || payload.title;
+        payload.scope = 'movie';
+        sendDownloads(
+          [payload],
+          'Скачиваю фильм: ' + shortText(card.title || card.name || payload.title, 52)
+        );
+      },
+      onBack: function () {}
+    });
+  }
+
+  function showCardDownloadMenu(card) {
+    if (state.searchingPacks || state.downloading) return;
+    card = card || {};
+    var payload = cardDownloadPayload(card);
+
+    if (!isSeries(card)) {
+      // Searching a title that is still only a local filename would pick a
+      // random release; the same rule hides the button on such cards.
+      state.searchingPacks = true;
+      toast('Ищу раздачу: ' + shortText(card.title || card.name || '', 40) + '…', 4000);
+      findMovieDownloadRelease(card, function (element) {
+        state.searchingPacks = false;
+        if (!element) {
+          toast('Не нашёл раздачу для скачивания', 6000);
+          return;
+        }
+        showMovieDownloadPlan(card, element);
+      });
+      return;
+    }
+
+    var total = totalSeasons(card);
+    var byNumber = {};
+    for (var i = 0; i < (card.seasons || []).length; i++) {
+      var season = card.seasons[i] || {};
+      var number = parseInt(season.season_number, 10) || 0;
+      if (number > 0) byNumber[number] = season;
+    }
+    var items = [{
+      title: 'Весь сериал',
+      subtitle: total ? 'Все сезоны (' + total + ')' : 'Найти полный пакет сезонов',
+      action: 'series'
+    }];
+    if (total && total > 0) {
+      for (var n = 1; n <= total; n++) {
+        var info = byNumber[n] || {};
+        var count = parseInt(info.episode_count || info.episodes, 10) || 0;
+        items.push({
+          title: 'Сезон ' + n,
+          subtitle: count
+            ? count + ' ' + plural(count, 'серия', 'серии', 'серий')
+            : 'Все серии сезона ' + n,
+          action: 'season',
+          season: n
+        });
+      }
+    }
+    items.push({ title: 'Отмена', action: 'cancel' });
+    Lampa.Select.show({
+      title: 'Скачать: ' + shortText(card.title || card.name || '', 36),
+      items: items,
+      onSelect: function (item) {
+        if (!item) return;
+        if (item.action === 'series') {
+          startSeriesDownload(payload, card, true);
+          return;
+        }
+        if (item.action === 'season') {
+          startSeasonDownload(payload, card, item.season, true);
+        }
+      },
+      onBack: function () {}
+    });
   }
 
   // ------------------------------------------------------------------
@@ -9124,10 +9359,48 @@
         '<span>Автозапуск</span>' +
       '</div>'
     );
+    button.on('hover:focus', cancelCardAutostart);
     button.on('hover:enter', function (event) {
+      cancelCardAutostart();
       if (event && event.stopPropagation) event.stopPropagation();
       if (event && event.preventDefault) event.preventDefault();
       openTitleAutoplaySettings('series', card);
+    });
+    var options = body.find('.full-start-new__buttons .button--options');
+    if (options.length) options.before(button);
+    else body.find('.full-start-new__buttons').append(button);
+  }
+
+  // Downloading used to require opening a release and entering an episode.
+  // The card itself now offers a release search: one movie, one season or the
+  // whole series, using the saved voice-over/quality preferences.
+  function addFullDownloadButton(card, body) {
+    if (!body) return;
+    body.find('.button--download-media').remove();
+    if (!card || !(card.title || card.name)) return;
+    // A local-only tile has no catalogue identity; searching its filename
+    // would download an unrelated release.
+    if (String(card.source || '') === LOCAL_FULL_SOURCE ||
+        String(card.id || '').indexOf('local-') === 0) return;
+    // Collections and other non-title cards share the full screen; do not
+    // offer a release search for them.
+    if (card.media_type !== 'movie' && card.media_type !== 'tv' &&
+        !isSeries(card) && !card.release_date) return;
+    var button = $(
+      '<div class="full-start__button selector button--download-media">' +
+        '<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+          '<path d="M12 3v10m0 0 4-4m-4 4-4-4M5 17v1.5A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V17" ' +
+          'stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '</svg>' +
+        '<span>Скачать</span>' +
+      '</div>'
+    );
+    button.on('hover:focus', cancelCardAutostart);
+    button.on('hover:enter', function (event) {
+      cancelCardAutostart();
+      if (event && event.stopPropagation) event.stopPropagation();
+      if (event && event.preventDefault) event.preventDefault();
+      showCardDownloadMenu(card);
     });
     var options = body.find('.full-start-new__buttons .button--options');
     if (options.length) options.before(button);
@@ -9145,8 +9418,10 @@
       // A fresh card must not reuse the episode captured on a previous one.
       state.localEpisode = null;
       state.localEpisodeCard = null;
+      state.autoStartCanceled = false;
       var body = event.body || $(document);
       addFullAutoplayButton(card, body);
+      addFullDownloadButton(card, body);
       if (!card._local) {
         maybeAddLocalMatch(card, body);
         return;
@@ -10434,11 +10709,12 @@
     return score;
   }
 
-  function scoreTorrent(item) {
+  function scoreTorrent(item, cardOverride, contextOverride) {
     var element = item.element || {};
     var raw = String(element.Title || '');
     var title = normalizeText(raw);
-    var card = state.card || {};
+    var card = cardOverride || state.card || {};
+    var context = contextOverride !== undefined ? contextOverride : state.episodeContext;
     var score = 0;
 
     // How well the release name matches the card.  This is the single most
@@ -10463,7 +10739,6 @@
     // is almost never what one-click playback should open.
     var pack = /\b(pack|collection|trilogy|quadrilogy|anthology|trilogiya|kollekciya|antologiya)\b/.test(title) ||
                /\b\d{1,2}\s*-\s*\d{1,2}\b/.test(title);
-    var context = state.episodeContext;
     if (pack && !(context && context.season)) score -= 90;
 
     // The voice-over chosen during the first-run wizard wins over the
@@ -10966,6 +11241,14 @@
     return { season: latest.season, episode: latest.episode };
   }
 
+  function cancelCardAutostart() {
+    state.autoStartCanceled = true;
+    state.autoMenuAt = 0;
+    if (state.autoStage === 'menu' || state.autoStage === 'torrents') {
+      state.autoStage = null;
+    }
+  }
+
   function startSeries(root, card) {
     state.episodeContext = resolveSeriesTarget(card);
     var started = Date.now();
@@ -10980,7 +11263,7 @@
           if (activeComponent() !== 'full') return;
           // The user opened the per-series autoplay dialog on the card; do
           // not hijack the screen by starting playback underneath it.
-          if (state.titleAutoplayOpen) return;
+          if (state.titleAutoplayOpen || state.autoStartCanceled) return;
           setStage('menu', 15000);
           state.autoMenuAt = Date.now();
           button.trigger('hover:enter');
@@ -10994,7 +11277,7 @@
   function startMovie(root) {
     setTimeout(function () {
       if (activeComponent() !== 'full') return;
-      if (state.titleAutoplayOpen) return;
+      if (state.titleAutoplayOpen || state.autoStartCanceled) return;
       var button = root.find('.full-start-new__buttons .button--play');
       if (!button.length) button = $('.full-start-new__buttons .button--play');
       if (!button.length) return;
@@ -11052,6 +11335,7 @@
       state.fullCard = card;
       state.card = card;
       state.episodeContext = null;
+      state.autoStartCanceled = false;
       state.torrentItems = [];
       state.fileItems = [];
 
@@ -11561,6 +11845,9 @@
       removePlayerUi: removePlayerUi,
       ensureSound: ensureSound,
       requestDownload: requestDownload,
+      showCardDownloadMenu: showCardDownloadMenu,
+      addFullDownloadButton: addFullDownloadButton,
+      findMovieDownloadRelease: findMovieDownloadRelease,
       parseEpisodeName: parseEpisodeName,
       parseEpisodePath: parseEpisodePath,
       torrentPackInfo: torrentPackInfo,

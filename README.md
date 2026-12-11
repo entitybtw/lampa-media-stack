@@ -117,6 +117,11 @@ to their respective rights holders and are shown for illustration only.*
   * `episode` — the current episode only, even from a season pack;
   * `season` — every episode of one season;
   * `series` — the whole series, as one pack or as a plan of season packs.
+* A visible **Download** button on a movie or series card: for a movie it
+  searches the indexers with the saved voice-over/quality preferences and
+  asks to confirm the release; for a series it offers the whole series or any
+  single season, so nothing has to be opened episode by episode. The player
+  panel keeps its own **Download** button for the release currently playing.
 * Live qBittorrent progress, pause/resume, cancel, reclassify movie ↔ series,
   and move to another library folder.
 * qBittorrent file priorities are used so an episode/season download does not
