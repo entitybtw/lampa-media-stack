@@ -979,9 +979,10 @@ LAMPA_EXTERNAL_SLUGS=/api,/torr,/jackett \
 `secrets/external-slugs.conf`.
 
 Если публичный порт принимает другой хост (обратный прокси или отдельный
-веб-сервер), проксируйте те же три пути на
-`http://LAMPA_HOST:80/api/`, `http://LAMPA_HOST:80/torr/` и
-`http://LAMPA_HOST:80/jackett/`.
+веб-сервер), установщик создаёт
+`/opt/media/secrets/external-proxy.conf` — готовый блок `server {}`,
+который целиком проксирует сайт на Lampa. Подключите его на том хосте,
+перезагрузите nginx и оставьте домен указывать на его публичный адрес.
 
 Перезагрузите Lampa и откройте `http://YOUR_SERVER_IP/` или внешнее имя.
 

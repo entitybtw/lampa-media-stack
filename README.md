@@ -985,9 +985,10 @@ disables the mode. For a manual `prepare-lampa.py` run, pass
 script read `secrets/external-slugs.conf`.
 
 If the public port terminates on another host (for example a reverse proxy or
-a separate web server), proxy the same three paths to
-`http://LAMPA_HOST:80/api/`, `http://LAMPA_HOST:80/torr/` and
-`http://LAMPA_HOST:80/jackett/`.
+a separate web server), the installer writes
+`/opt/media/secrets/external-proxy.conf`: a ready `server {}` block that
+forwards the whole site to Lampa. Include it on that host, reload nginx, and
+keep the domain pointing at its public address.
 
 Restart/reload Lampa and open `http://YOUR_SERVER_IP/` or the external name.
 
