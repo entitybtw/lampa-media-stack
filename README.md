@@ -1130,8 +1130,10 @@ cache clear or on another device.
 * `GET /hls/subtitle?key=&index=&token=` extracts an embedded track from the
   session's source file; `/subtitle?type=&name=&index=&token=` does the same
   for a file path. Both accept the token in the query string. Add `warm=1`
-  to start or check extraction without waiting and receive
-  `{"ready": bool, "failed": bool}`. Extracted tracks are cached under
+  to `/subtitle` to start or check extraction without waiting and receive
+  `{"ready": bool, "failed": bool}` (the native player uses this for both
+  direct and HLS playback); `/hls/subtitle` serves the track and waits a few
+  seconds for a small file. Extracted tracks are cached under
   `MEDIA_SUBTITLE_DIR`, separately from the HLS session cache.
 * Output is fMP4 HLS (`init.mp4` + `seg_*.m4s`): H.264 1920-wide (or the
   source width, or an explicit full-resolution 4K entry), `ultrafast` CRF 24,
