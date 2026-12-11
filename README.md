@@ -1043,6 +1043,7 @@ file. The plugin’s Library screen and direct playback do not depend on it.
 | `TORRSERVER_BASE` | `http://127.0.0.1:8090` | TorrServer API |
 | `TORZNAB_TIMEOUT` | `9` | Per-indexer timeout, seconds |
 | `TORZNAB_WORKERS` | `6` | Parallel indexer workers |
+| `TORZNAB_EARLY_GRACE` | `0.9` | Extra wait before returning partial indexer results, seconds |
 | `INDEXER_CACHE_TTL` | `180` | Per-indexer result cache, seconds |
 | `INDEXER_ALLOWLIST` | empty (all) | Comma-separated Jackett indexer ids to use |
 | `INDEXER_PRIORITY` | empty | Same ids, in query priority order |

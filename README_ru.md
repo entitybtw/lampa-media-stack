@@ -1038,6 +1038,7 @@ cat /opt/media/api/indexer-warm.json
 | `TORRSERVER_BASE` | `http://127.0.0.1:8090` | TorrServer API |
 | `TORZNAB_TIMEOUT` | `9` | Таймаут одного индекса, секунды |
 | `TORZNAB_WORKERS` | `6` | Параллельные воркеры |
+| `TORZNAB_EARLY_GRACE` | `0.9` | Доп. ожидание перед частичным ответом индексов, секунды |
 | `INDEXER_CACHE_TTL` | `180` | Кэш результатов индекса, секунды |
 | `INDEXER_ALLOWLIST` | пусто (все) | Список id индексов Jackett через запятую |
 | `INDEXER_PRIORITY` | пусто | Те же id в порядке приоритета запросов |

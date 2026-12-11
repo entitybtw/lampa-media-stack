@@ -142,6 +142,11 @@ INDEXER_ALLOWLIST = set(_env_list("INDEXER_ALLOWLIST"))
 INDEXER_PRIORITY = _env_list("INDEXER_PRIORITY")
 TORZNAB_WORKERS = int(os.environ.get("TORZNAB_WORKERS", "6"))
 TORZNAB_EARLY_INDEXERS = int(os.environ.get("TORZNAB_EARLY_INDEXERS", "3"))
+# Once enough indexers have answered, keep collecting for a short grace
+# period.  Without it a fast set of indexers cancels slower ones (often the
+# largest Russian catalogue), so their releases silently vanish from the
+# results even though they answered well within the deadline.
+TORZNAB_EARLY_GRACE = float(os.environ.get("TORZNAB_EARLY_GRACE", "0.9"))
 
 # Optional per-indexer timeouts, e.g. INDEXER_TIMEOUTS=id1=4,id2=6.
 INDEXER_TIMEOUTS = {}
@@ -5502,39 +5507,66 @@ def aggregate_torznab(query):
             max(1, TORZNAB_EARLY_INDEXERS),
         )
         deadline = started + TORZNAB_TIMEOUT + 0.5
+        early_ready_at = None
+        wait_pending = set(jobs)
         try:
-            for future in concurrent.futures.as_completed(jobs, timeout=TORZNAB_TIMEOUT + 0.5):
-                kind, name = jobs[future]
-                completed.add(name)
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    log.info("torznab %s failed: %s", name, str(exc)[:160])
-                    # A cold indexer can be slow for a moment; do not throw it
-                    # out of the rotation just because it missed one deadline.
-                    if kind == "jackett" and not _is_timeout(exc):
-                        _indexer_failed(name)
+            while wait_pending:
+                now_ts = time.time()
+                if now_ts >= deadline:
+                    log.info("torznab deadline reached for %r", query)
+                    break
+                wait_for = deadline - now_ts
+                if early_ready_at is not None:
+                    # Enough indexers answered: give the stragglers a short
+                    # grace period instead of cancelling them immediately.
+                    wait_for = min(
+                        wait_for,
+                        max(0.0, TORZNAB_EARLY_GRACE - (now_ts - early_ready_at)),
+                    )
+                    if wait_for <= 0:
+                        break
+                done, _ = concurrent.futures.wait(
+                    wait_pending,
+                    timeout=wait_for,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                if not done:
                     continue
-                if kind == "jackett":
-                    _, items = result
-                    _indexer_ok(name)
-                    if items:
-                        _indexer_cache_put(name, query, items)
-                        blocks.extend(items)
-                else:
-                    items = result or []
-                    if items:
-                        _meta_cache_put(query, items)
-                        blocks.extend(items)
-                if time.time() - started > 2.0:
-                    log.info("torznab %s answered after %.1fs (%d items)",
-                             name, time.time() - started, len(blocks))
-                # Return early once enough indexers and releases are in hand;
-                # one slow indexer must not add seconds to every first search.
-                if len(completed) >= target_done and len(blocks) >= 40:
-                    break
-                if time.time() >= deadline:
-                    break
+                for future in done:
+                    wait_pending.discard(future)
+                    kind, name = jobs[future]
+                    completed.add(name)
+                    try:
+                        result = future.result()
+                    except Exception as exc:
+                        log.info("torznab %s failed: %s", name, str(exc)[:160])
+                        # A cold indexer can be slow for a moment; do not throw
+                        # it out of the rotation just because it missed one
+                        # deadline.
+                        if kind == "jackett" and not _is_timeout(exc):
+                            _indexer_failed(name)
+                        continue
+                    if kind == "jackett":
+                        _, items = result
+                        _indexer_ok(name)
+                        if items:
+                            _indexer_cache_put(name, query, items)
+                            blocks.extend(items)
+                    else:
+                        items = result or []
+                        if items:
+                            _meta_cache_put(query, items)
+                            blocks.extend(items)
+                    if time.time() - started > 2.0:
+                        log.info("torznab %s answered after %.1fs (%d items)",
+                                 name, time.time() - started, len(blocks))
+                    # Start the grace period once enough indexers and
+                    # releases are in hand; the loop above returns when it
+                    # expires so one slow indexer cannot add seconds to
+                    # every first search.
+                    if (len(completed) >= target_done and len(blocks) >= 40
+                            and early_ready_at is None):
+                        early_ready_at = time.time()
         except concurrent.futures.TimeoutError:
             log.info("torznab deadline reached for %r", query)
         finally:
